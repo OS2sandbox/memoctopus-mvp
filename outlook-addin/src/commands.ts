@@ -27,6 +27,6 @@ office?.actions?.associate?.('insertOs2Meeting', (event) => {
     return;
   }
   insertMeeting(office, item)
-    .then((outcome) => event.completed({ allowEvent: outcome === 'armed' || outcome === 'already_ours' }))
+    .then((outcome) => event.completed({ allowEvent: ['armed', 'already_ours', 'invited'].includes(outcome) }))
     .catch(() => event.completed({ allowEvent: false }));
 });

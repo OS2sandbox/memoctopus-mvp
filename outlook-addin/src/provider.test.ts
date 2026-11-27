@@ -4,14 +4,16 @@ vi.mock('./auth', () => ({ getBearerToken: vi.fn(), loadConfig: vi.fn() }));
 vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   armMeeting: vi.fn(),
+  checkReady: vi.fn(),
 }));
 
-import { ApiError, armMeeting } from './api';
+import { ApiError, armMeeting, checkReady } from './api';
 import { getBearerToken, loadConfig } from './auth';
 import { insertMeeting } from './provider';
-import type { AsyncResult, CustomProperties, OfficeApi, ProviderItem } from './office';
+import type { AsyncResult, CustomProperties, EmailAddressDetails, OfficeApi, ProviderItem } from './office';
 
 const JOIN = 'https://teams.microsoft.com/meet/376860952372406?p=s5vL7jGrR2tPM32ZFk';
+const INVITE = 'os2taletiltekst@kommune.dk';
 const START = '2026-11-03T09:00:00.000Z';
 /** The block Outlook's own Teams toggle writes into the invitation. */
 const OUTLOOK_TEAMS_BODY = `<a id="meet_invite_block.action.join_link" href="${JOIN}">Deltag</a>`;
@@ -20,7 +22,10 @@ const OUTLOOK_TEAMS_BODY = `<a id="meet_invite_block.action.join_link" href="${J
 const note = (id: string, joinUrl = JOIN, start = START) => JSON.stringify({ id, joinUrl, start });
 
 /** An appointment on Outlook's form. `saveAsync` is there to prove it is never called. */
-function fake(body: string, { armedNote = null as string | null } = {}) {
+function fake(
+  body: string,
+  { armedNote = null as string | null, required = [] as EmailAddressDetails[], optional = [] as EmailAddressDetails[] } = {},
+) {
   const notices: { type: string; message: string }[] = [];
   const store = new Map<string, unknown>(armedNote ? [['os2taletiltekstMeetingId', armedNote]] : []);
   const ok = <T>(value: T): AsyncResult<T> => ({ status: 'succeeded', value });
@@ -31,7 +36,18 @@ function fake(body: string, { armedNote = null as string | null } = {}) {
     saveAsync: (cb) => cb({ status: 'succeeded', value: undefined }),
   };
   const saveAsync = vi.fn();
+  const attendees = { required: [...required], optional: [...optional] };
+  const recipients = (list: keyof typeof attendees) => ({
+    getAsync: (cb: (r: AsyncResult<EmailAddressDetails[]>) => void) => cb(ok([...attendees[list]])),
+    addAsync: (add: EmailAddressDetails[], cb: (r: AsyncResult<void>) => void) => {
+      attendees[list].push(...add);
+      cb(ok(undefined));
+    },
+    setAsync: vi.fn(),
+  });
   const item = {
+    requiredAttendees: recipients('required'),
+    optionalAttendees: recipients('optional'),
     start: { getAsync: (cb: (r: AsyncResult<Date>) => void) => cb(ok(new Date(START))) },
     end: { getAsync: (cb: (r: AsyncResult<Date>) => void) => cb(ok(new Date('2026-11-03T09:30:00Z'))) },
     body: { getAsync: (_c: string, cb: (r: AsyncResult<string>) => void) => cb(ok(body)) },
@@ -45,7 +61,7 @@ function fake(body: string, { armedNote = null as string | null } = {}) {
     CoercionType: { Html: 'html', Text: 'text' },
     AsyncResultStatus: { Succeeded: 'succeeded', Failed: 'failed' },
   } as unknown as OfficeApi;
-  return { item, office, notices, saveAsync, store };
+  return { item, office, notices, saveAsync, store, attendees };
 }
 
 const ARMED = {
@@ -57,6 +73,7 @@ beforeEach(() => {
   vi.mocked(loadConfig).mockResolvedValue({} as never);
   vi.mocked(getBearerToken).mockResolvedValue('token');
   vi.mocked(armMeeting).mockReset().mockResolvedValue(ARMED);
+  vi.mocked(checkReady).mockReset().mockResolvedValue({ ready: true });
 });
 
 describe('insertMeeting ("Teams-møde med referat")', () => {
@@ -109,5 +126,55 @@ describe('insertMeeting ("Teams-møde med referat")', () => {
     const { item, office, notices } = fake(OUTLOOK_TEAMS_BODY);
     expect(await insertMeeting(office, item)).toBe('failed');
     expect(notices.at(-1)!.message).toMatch(/Log ind i OS2taletiltekst/);
+  });
+
+  describe('on a meeting with no Teams link yet, when the server has an invite address', () => {
+    beforeEach(() => {
+      vi.mocked(loadConfig).mockResolvedValue({ inviteAddress: INVITE } as never);
+    });
+
+    it('checks the user can be switched on, then adds OS2taletiltekst as an optional attendee', async () => {
+      const { item, office, notices, saveAsync, attendees } = fake('<p>Dagsorden</p>');
+      expect(await insertMeeting(office, item)).toBe('invited');
+      expect(checkReady).toHaveBeenCalledWith('token');
+      expect(attendees.optional).toEqual([{ emailAddress: INVITE, displayName: 'OS2taletiltekst' }]);
+      expect(armMeeting).not.toHaveBeenCalled();
+      expect(saveAsync).not.toHaveBeenCalled();
+      expect(notices.at(-1)).toMatchObject({
+        type: 'informationalMessage',
+        message: 'OS2taletiltekst er tilføjet. Husk Teams-møde, og send.',
+      });
+    });
+
+    it.each<[string, { required?: EmailAddressDetails[]; optional?: EmailAddressDetails[] }]>([
+      ['required', { required: [{ emailAddress: INVITE.toUpperCase(), displayName: 'OS2' }] }],
+      ['optional', { optional: [{ emailAddress: INVITE, displayName: 'OS2taletiltekst' }] }],
+    ])('does not add it again when it is already among the %s attendees', async (_list, lists) => {
+      const { item, office, notices, attendees } = fake('<p>Dagsorden</p>', lists);
+      const before = structuredClone(attendees);
+      expect(await insertMeeting(office, item)).toBe('invited');
+      expect(attendees).toEqual(before);
+      expect(notices.at(-1)!.message).toBe('OS2taletiltekst er tilføjet. Husk Teams-møde, og send.');
+    });
+
+    it('shows the server\'s reason and adds nothing when the user cannot be switched on', async () => {
+      const reason = 'Du skal logge ind på OS2taletiltekst med Microsoft én gang, før du kan bruge knappen i Outlook.';
+      vi.mocked(checkReady).mockRejectedValue(new ApiError(reason, 'no_account', 403));
+      const { item, office, notices, attendees } = fake('<p>Dagsorden</p>');
+      expect(await insertMeeting(office, item)).toBe('failed');
+      expect(attendees.optional).toEqual([]);
+      expect(notices.at(-1)).toMatchObject({ type: 'errorMessage' });
+      expect(notices.at(-1)!.message).toContain(reason);
+      expect(notices.every((n) => n.message.length <= 150)).toBe(true);
+    });
+  });
+
+  it('keeps the send-and-reopen notice when the server has no invite address', async () => {
+    vi.mocked(loadConfig).mockResolvedValue({ inviteAddress: null } as never);
+    const { item, office, notices, attendees } = fake('<p>Dagsorden</p>');
+    expect(await insertMeeting(office, item)).toBe('no_link');
+    expect(checkReady).not.toHaveBeenCalled();
+    expect(attendees.optional).toEqual([]);
+    expect(notices.at(-1)!.message).toMatch(/send invitationen/);
   });
 });

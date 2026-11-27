@@ -1,5 +1,5 @@
 /**
- * The add-in's two calls to OS2taletiltekst. Same origin as the pane, so no CORS;
+ * The add-in's calls to OS2taletiltekst. Same origin as the pane, so no CORS;
  * authenticated by the NAA token alone (no cookies are sent or needed).
  */
 
@@ -65,4 +65,13 @@ export function armMeeting(
 
 export function disarmMeeting(id: string, token: string): Promise<{ ok: true; disarmed: boolean }> {
   return call(`/api/outlook/meetings/${encodeURIComponent(id)}`, { method: 'DELETE' }, token);
+}
+
+/**
+ * Whether the server could switch this user's meeting on now. Asked before the
+ * invite address is added, since nobody hears it when the mailbox poller fails to
+ * arm the meeting later. Throws ApiError with the reason otherwise.
+ */
+export function checkReady(token: string): Promise<{ ready: true }> {
+  return call('/api/outlook/ready', { method: 'GET' }, token);
 }

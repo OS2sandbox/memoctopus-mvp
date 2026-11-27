@@ -21,6 +21,7 @@ function enable() {
   process.env.MICROSOFT_TENANT_ID = TENANT;
   delete process.env.TEAMS_DELETE_RECORDING;
   delete process.env.TEAMS_ARTIFACT_MODE;
+  delete process.env.TEAMS_INVITE_MAILBOX;
 }
 
 describe('GET /api/outlook/config', () => {
@@ -41,6 +42,7 @@ describe('GET /api/outlook/config', () => {
       token: 'api',
       scopes: [`api://${CLIENT}/access_as_user`],
       deletesRecording: true,
+      inviteAddress: null,
     });
     expect(text).not.toContain('not-sent-anywhere');
   });
@@ -55,6 +57,7 @@ describe('GET /api/outlook/config', () => {
       token: 'id',
       scopes: ['openid', 'profile'],
       deletesRecording: true,
+      inviteAddress: null,
     });
   });
 
@@ -84,5 +87,19 @@ describe('GET /api/outlook/config', () => {
     enable();
     process.env.TEAMS_ARTIFACT_MODE = 'transcript-only';
     expect(await (await GET()).json()).toMatchObject({ deletesRecording: false });
+  });
+
+  // The add-in adds this address to a meeting that has no Teams link yet.
+  it('names the invite mailbox when TEAMS_INVITE_MAILBOX is set', async () => {
+    enable();
+    process.env.TEAMS_INVITE_MAILBOX = 'OS2taletiltekst@kommune.dk';
+    expect(await (await GET()).json()).toMatchObject({ inviteAddress: 'os2taletiltekst@kommune.dk' });
+  });
+
+  it('names no invite mailbox when TEAMS_INVITE_MAILBOX is not an address', async () => {
+    enable();
+    process.env.TEAMS_INVITE_MAILBOX = 'not-an-address';
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await (await GET()).json()).toMatchObject({ inviteAddress: null });
   });
 });
