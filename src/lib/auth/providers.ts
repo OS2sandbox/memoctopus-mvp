@@ -165,7 +165,7 @@ const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * When the flag is set but the rest is not, the add-in stays off and the only
  * symptom is a 404 on its manifest, so the reason is logged, once per process.
  */
-export interface OutlookAddinConfig {
+interface OutlookAddinConfig {
   /** The app registration the add-in signs in with. */
   clientId: string;
   tenantId: string;

@@ -9,7 +9,6 @@ import {
   saveInvite,
   userIdForEmail,
   type InviteRow,
-  type InviteStatus,
 } from './invite-store';
 
 usePgliteDb();
@@ -72,7 +71,7 @@ describe('saveInvite / listInvites', () => {
   });
 
   it('refuses a status outside armed/refused/done', async () => {
-    await expect(saveInvite(invite({ status: 'pending' as InviteStatus }))).rejects.toThrow();
+    await expect(saveInvite(invite({ status: 'pending' as InviteRow['status'] }))).rejects.toThrow();
     expect(await listInvites()).toEqual([]);
   });
 });

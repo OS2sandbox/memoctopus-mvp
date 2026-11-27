@@ -8,7 +8,7 @@ import { pool } from '@/lib/db';
  * `armed` holds an armed Teams meeting, `refused` was turned down (see `reason`)
  * and may be retried, `done` needs nothing more.
  */
-export type InviteStatus = 'armed' | 'refused' | 'done';
+type InviteStatus = 'armed' | 'refused' | 'done';
 
 export interface InviteRow {
   eventId: string;

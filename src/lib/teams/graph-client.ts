@@ -13,7 +13,7 @@ import { getAppAccessToken } from './app-token';
 // customer set this up with one "Grant admin consent" click instead of the
 // per-user `New-CsApplicationAccessPolicy` PowerShell dance that application
 // permissions require. The one exception is reading the invite mailbox's
-// calendar, which belongs to no user: graphAppFetch, with app-token.ts.
+// calendar, which belongs to no user: graphAppJson, with app-token.ts.
 
 /** Scopes an OIDC login gives us for free — never part of a consent gap. */
 const OIDC_SCOPES = new Set(['openid', 'profile', 'email', 'offline_access']);
@@ -474,15 +474,6 @@ export async function graphFetch(
   return fetchWithToken(delegatedToken(userId), path, init, options);
 }
 
-/** {@link graphFetch} as the app itself (app-token.ts), for the invite mailbox. */
-export async function graphAppFetch(
-  path: string,
-  init: RequestInit = {},
-  options: { timeoutMs?: number } = {},
-): Promise<Response> {
-  return fetchWithToken(getAppAccessToken, path, init, options);
-}
-
 async function fetchWithToken(
   tokenFor: TokenSource,
   path: string,
@@ -572,9 +563,12 @@ export async function graphJson<T>(
   return readJson<T>(await graphFetch(userId, path, init));
 }
 
-/** graphAppFetch + JSON. Paging (`@odata.nextLink`) is the caller's business. */
+/**
+ * {@link graphJson} as the app itself (app-token.ts), for the invite mailbox.
+ * Paging (`@odata.nextLink`) is the caller's business.
+ */
 export async function graphAppJson<T>(path: string, init: RequestInit = {}): Promise<T> {
-  return readJson<T>(await graphAppFetch(path, init));
+  return readJson<T>(await fetchWithToken(getAppAccessToken, path, init, {}));
 }
 
 async function readJson<T>(res: Response): Promise<T> {

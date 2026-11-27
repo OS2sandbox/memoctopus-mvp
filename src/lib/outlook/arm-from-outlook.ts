@@ -20,7 +20,7 @@ import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/st
  * Throws GraphError / ResolveError for the caller's error mapping.
  */
 
-export interface ArmFromOutlookInput {
+interface ArmFromOutlookInput {
   joinUrl: string;
   /** The appointment's own times; null when unknown or not a window. */
   occurrenceStart: Date | null;
@@ -44,7 +44,7 @@ export interface ArmFromOutlookResult {
 const ACTIVE = (row: TeamsMeetingRow) => row.state !== 'ready' && row.state !== 'failed';
 
 /** An ISO instant from the pane, or null. Anything unparseable is ignored. */
-export function parseInstant(value: unknown): Date | null {
+function parseInstant(value: unknown): Date | null {
   if (typeof value !== 'string' || value.length > 40) return null;
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? null : d;
@@ -98,7 +98,7 @@ export async function armFromOutlook(userId: string, input: ArmFromOutlookInput)
     keepState: reuse != null,
   });
 
-  console.log(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
+  console.info(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
 
   return {
     id: row.id,

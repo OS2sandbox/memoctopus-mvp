@@ -32,7 +32,7 @@ import { getTeamsMeeting, refreshTeamsMeetingSchedule } from './store';
  */
 
 /** An event of the invite mailbox's calendar, as everything past the parse sees it. */
-export interface InviteEvent {
+interface InviteEvent {
   id: string;
   /** `seriesMasterId ?? iCalUId`: the key the forwarding verdict is kept under. */
   verdictKey: string;

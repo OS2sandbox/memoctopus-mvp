@@ -923,7 +923,7 @@ describe('graphAppJson — Graph as the app itself', () => {
 
   it('carries the bearer onto an absolute Graph @odata.nextLink', async () => {
     route(appTokens('app-1'), () => jsonResponse(200, {}));
-    await client.graphAppFetch('https://graph.microsoft.com/v1.0/users/m/calendarView?$skiptoken=abc');
+    await client.graphAppJson('https://graph.microsoft.com/v1.0/users/m/calendarView?$skiptoken=abc');
     expect(bearer(0)).toBe('Bearer app-1');
   });
 });
