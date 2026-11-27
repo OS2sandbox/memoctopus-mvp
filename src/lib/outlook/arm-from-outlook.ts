@@ -7,7 +7,7 @@ import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/st
  * as the dashboard's "Mødelink" box, marked `origin = 'outlook'` so the storage
  * rule applies (the recording stays in Teams until the user opens the meeting in
  * OS2taletiltekst). Shared by POST /api/outlook/meetings (the link read from the
- * invitation) and POST /api/outlook/online-meetings (a meeting the add-in created).
+ * invitation) and the invite mailbox (src/lib/teams/invite-mailbox.ts).
  *
  * There is no browser meeting yet, so the id is minted here, and the dashboard
  * imports the meeting from GET /api/teams/meetings the next time it loads.
