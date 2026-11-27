@@ -145,15 +145,13 @@ CREATE TABLE "role_assignments" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"directory_user_uuid" uuid NOT NULL,
 	"role_key" text NOT NULL,
-	"scope_org_unit_uuid" uuid,
-	"include_descendants" boolean DEFAULT true NOT NULL,
 	"source" text NOT NULL,
 	"start_date" timestamp with time zone,
 	"stop_date" timestamp with time zone,
 	"created_by_user_id" text,
 	"synced_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "role_assignments_user_role_scope_source_unique" UNIQUE NULLS NOT DISTINCT("directory_user_uuid","role_key","scope_org_unit_uuid","source"),
+	CONSTRAINT "role_assignments_user_role_source_unique" UNIQUE("directory_user_uuid","role_key","source"),
 	CONSTRAINT "role_assignments_source_check" CHECK ("source" in ('local', 'rollekatalog', 'claims')),
 	CONSTRAINT "role_assignments_dates_check" CHECK ("role_assignments"."start_date" is null or "role_assignments"."stop_date" is null or "role_assignments"."stop_date" > "role_assignments"."start_date")
 );
@@ -193,7 +191,6 @@ ALTER TABLE "org_unit_members" ADD CONSTRAINT "org_unit_members_directory_user_u
 ALTER TABLE "org_unit_members" ADD CONSTRAINT "org_unit_members_org_unit_uuid_org_units_uuid_fk" FOREIGN KEY ("org_unit_uuid") REFERENCES "public"."org_units"("uuid") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "org_units" ADD CONSTRAINT "org_units_parent_uuid_org_units_uuid_fk" FOREIGN KEY ("parent_uuid") REFERENCES "public"."org_units"("uuid") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "role_assignments" ADD CONSTRAINT "role_assignments_directory_user_uuid_directory_users_uuid_fk" FOREIGN KEY ("directory_user_uuid") REFERENCES "public"."directory_users"("uuid") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "role_assignments" ADD CONSTRAINT "role_assignments_scope_org_unit_uuid_org_units_uuid_fk" FOREIGN KEY ("scope_org_unit_uuid") REFERENCES "public"."org_units"("uuid") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "user_external_roles" ADD CONSTRAINT "user_external_roles_user_id_users_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."users"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "user_external_roles" ADD CONSTRAINT "user_external_roles_role_fk" FOREIGN KEY ("kind","identifier") REFERENCES "public"."external_roles"("kind","identifier") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "audit_events_occurred_at_idx" ON "audit_events" USING btree ("occurred_at");--> statement-breakpoint
@@ -211,7 +208,6 @@ CREATE INDEX "directory_users_email_lower_idx" ON "directory_users" USING btree 
 CREATE INDEX "external_identities_user_id_idx" ON "external_identities" USING btree ("user_id");--> statement-breakpoint
 CREATE INDEX "org_unit_members_org_unit_idx" ON "org_unit_members" USING btree ("org_unit_uuid");--> statement-breakpoint
 CREATE INDEX "org_units_parent_uuid_idx" ON "org_units" USING btree ("parent_uuid");--> statement-breakpoint
-CREATE INDEX "role_assignments_scope_idx" ON "role_assignments" USING btree ("scope_org_unit_uuid");--> statement-breakpoint
 CREATE INDEX "user_external_roles_role_idx" ON "user_external_roles" USING btree ("kind","identifier");
 --> statement-breakpoint
 -- Hand-appended (drizzle-kit cannot express triggers). audit_events is append-only:

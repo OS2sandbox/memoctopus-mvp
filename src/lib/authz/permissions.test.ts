@@ -11,7 +11,7 @@ function principalFor(role: RoleKey, disabled = false): Principal {
     userId: 'u1',
     directoryUserUuid: 'd1',
     disabled,
-    assignments: [{ roleKey: role, scopeOrgUnitUuid: null, includeDescendants: true }],
+    assignments: [{ roleKey: role }],
     now: new Date('2026-06-15T12:00:00Z'),
     requireRoleToLogin: true,
   });

@@ -20,13 +20,13 @@ There are three roles, matching the OS2ai roles Admin / Bygger / Bruger. They ar
 | Bygger | `bygger` | `template.use`, `template.manage` | creates central templates, shares them with any unit (or role/group), and manages the templates they created (`templates.md`) |
 | Bruger | `bruger` | `template.use` | no Administration area |
 
-**No role is tied to org units.** A grant that names a unit is refused (`scope_forbidden`), and in Rollekatalog mode a constraint on a role is ignored. Org units exist for the audience of a central template only. Global-only capabilities (`GLOBAL_ONLY_CAPABILITIES`): `template.manage_all`, `audit.read`, `audit.export`, `access.manage`, `sync.run` take effect only from a GLOBAL assignment, so an older role row that still names a unit grants none of them. `role_assignments.role_key` is free text on purpose: a row with an unknown key grants nothing.
+**No role is tied to org units.** `role_assignments` has no unit column, and in Rollekatalog mode a constraint on a role is ignored. Org units exist for the audience of a central template only. `role_assignments.role_key` is free text on purpose: a row with an unknown key grants nothing.
 
 ## Fail-closed rules
 
-- Each role has one `scope` in `ROLE_DEFINITIONS`: `none` (`bruger`, `bygger`) or `global-only` (`admin`). Rollekatalog's `deriveScope` reads that field: a `none` role is granted whatever its constraints, `admin` only when it is in `ROLLEKATALOG_GLOBAL_ROLES`. `template.manage_all`, `access.manage`, `sync.run`, `audit.read` and `audit.export` need a GLOBAL assignment whatever the role.
+- Rollekatalog's `deriveScope` grants `bruger` and `bygger` whatever their constraints, `admin` only when it is in `ROLLEKATALOG_GLOBAL_ROLES`.
 - An assignment is active in `[start_date, stop_date)`. Unknown role keys, expired and future rows grant nothing.
-- **Last-administrator guard** (`admin-sql.ts`, used by revoke and bootstrap). An administrator counts as "another administrator" only with a local, global, started, **permanent** (`stop_date IS NULL`) assignment of an enabled, login-capable person. A grant with a `stop_date` is allowed but never makes the last permanent administrator expendable, so the only administrator cannot hand over to a colleague whose role lapses and then lock the system out.
+- **Last-administrator guard** (`admin-sql.ts`, used by revoke and bootstrap). An administrator counts as "another administrator" only with a local, started, **permanent** (`stop_date IS NULL`) assignment of an enabled, login-capable person. A grant with a `stop_date` is allowed but never makes the last permanent administrator expendable, so the only administrator cannot hand over to a colleague whose role lapses and then lock the system out.
 - A disabled directory user has no roles and no capabilities, not even the baseline.
 - Baseline: unless `REQUIRE_ROLE_TO_LOGIN=true`, every non-disabled principal implicitly holds `bruger`, also users with no directory row.
 - Org-tree reads (the template audience in `resolve.ts`) are cycle-safe: recursive CTEs use `UNION` and a depth cap `MAX_ORG_DEPTH` (64, `scope.ts`); deeper counts as not covered.

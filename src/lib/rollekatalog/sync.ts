@@ -68,8 +68,6 @@ interface ExistingAssignment {
   id: string;
   directoryUserUuid: string;
   roleKey: string;
-  scopeOrgUnitUuid: string | null;
-  includeDescendants: boolean;
 }
 /** A directory row (any source) that holds the ext_uuid of a user in this fetch. */
 interface ExtHolder {
@@ -93,7 +91,6 @@ interface MirrorPlan {
   members: { insert: MirrorMember[]; remove: MirrorMember[] };
   assignments: {
     insert: MirrorAssignment[];
-    updateIncludeDescendants: Array<{ id: string; includeDescendants: boolean }>;
     remove: string[];
   };
   counts: SyncCounts;
@@ -192,23 +189,13 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorP
   const oldMembers = new Set(existing.members.map(memberKey));
 
   // ── role assignments ──
-  const aKey = (userUuid: string, role: string, scope: string | null) => pairKey(userUuid, role, scope);
-  const existingAssignments = new Map(existing.assignments.map((a) => [aKey(a.directoryUserUuid, a.roleKey, a.scopeOrgUnitUuid), a]));
-  const newKeys = new Set<string>();
-  const aInsert: MirrorAssignment[] = [];
-  const aUpdate: Array<{ id: string; includeDescendants: boolean }> = [];
-  for (const a of mirror.assignments) {
-    const key = aKey(a.directoryUserUuid, a.roleKey, a.scopeOrgUnitUuid);
-    newKeys.add(key);
-    const old = existingAssignments.get(key);
-    if (!old) aInsert.push(a);
-    else if (old.includeDescendants !== a.includeDescendants) aUpdate.push({ id: old.id, includeDescendants: a.includeDescendants });
-  }
-  const aRemove = existing.assignments
-    .filter((a) => !newKeys.has(aKey(a.directoryUserUuid, a.roleKey, a.scopeOrgUnitUuid)))
-    .map((a) => a.id);
+  const aKey = (a: { directoryUserUuid: string; roleKey: string }) => pairKey(a.directoryUserUuid, a.roleKey);
+  const existingKeys = new Set(existing.assignments.map(aKey));
+  const newKeys = new Set(mirror.assignments.map(aKey));
+  const aInsert = mirror.assignments.filter((a) => !existingKeys.has(aKey(a)));
+  const aRemove = existing.assignments.filter((a) => !newKeys.has(aKey(a))).map((a) => a.id);
   const removeIds = new Set(aRemove);
-  counts.assignmentsUpserted = aInsert.length + aUpdate.length;
+  counts.assignmentsUpserted = aInsert.length;
   counts.assignmentsRemoved = aRemove.length;
 
   return {
@@ -218,7 +205,7 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorP
       insert: mirror.members.filter((m) => !oldMembers.has(memberKey(m))),
       remove: existing.members.filter((m) => !newMembers.has(memberKey(m))),
     },
-    assignments: { insert: aInsert, updateIncludeDescendants: aUpdate, remove: aRemove },
+    assignments: { insert: aInsert, remove: aRemove },
     counts,
     removal: {
       users: {
@@ -285,11 +272,8 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
     id: string;
     user_uuid: string;
     role_key: string;
-    scope: string | null;
-    include_descendants: boolean;
   }>(
-    `SELECT id::text AS id, directory_user_uuid::text AS user_uuid, role_key,
-            scope_org_unit_uuid::text AS scope, include_descendants
+    `SELECT id::text AS id, directory_user_uuid::text AS user_uuid, role_key
        FROM ${t('role_assignments')} WHERE source = 'rollekatalog'`,
   );
   // org_unit_members has no source column: a row is ours when its user is.
@@ -322,8 +306,6 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
       id: r.id,
       directoryUserUuid: r.user_uuid,
       roleKey: r.role_key,
-      scopeOrgUnitUuid: r.scope,
-      includeDescendants: r.include_descendants,
     })),
     members: members.rows.map((r) => ({ directoryUserUuid: r.u, orgUnitUuid: r.o })),
     extHolders: holders.rows.map((r) => ({ uuid: r.uuid, extUuid: r.ext_uuid, source: r.source })),
@@ -438,31 +420,14 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
       plan.assignments.remove,
     ]);
   }
-  if (plan.assignments.updateIncludeDescendants.length > 0) {
-    await tx.query(
-      `UPDATE ${t('role_assignments')} r SET include_descendants = v.inc
-         FROM unnest($1::uuid[], $2::boolean[]) AS v(id, inc)
-        WHERE r.id = v.id AND r.source = 'rollekatalog'`,
-      [
-        plan.assignments.updateIncludeDescendants.map((a) => a.id),
-        plan.assignments.updateIncludeDescendants.map((a) => a.includeDescendants),
-      ],
-    );
-  }
   if (plan.assignments.insert.length > 0) {
     await tx.query(
       `INSERT INTO ${t('role_assignments')}
-         (directory_user_uuid, role_key, scope_org_unit_uuid, include_descendants, source, synced_at)
-       SELECT v.u, v.r, v.s, v.inc, 'rollekatalog', $5::timestamptz
-         FROM unnest($1::uuid[], $2::text[], $3::uuid[], $4::boolean[]) AS v(u, r, s, inc)
-       ON CONFLICT ON CONSTRAINT role_assignments_user_role_scope_source_unique DO NOTHING`,
-      [
-        plan.assignments.insert.map((a) => a.directoryUserUuid),
-        plan.assignments.insert.map((a) => a.roleKey),
-        plan.assignments.insert.map((a) => a.scopeOrgUnitUuid),
-        plan.assignments.insert.map((a) => a.includeDescendants),
-        now,
-      ],
+         (directory_user_uuid, role_key, source, synced_at)
+       SELECT v.u, v.r, 'rollekatalog', $3::timestamptz
+         FROM unnest($1::uuid[], $2::text[]) AS v(u, r)
+       ON CONFLICT ON CONSTRAINT role_assignments_user_role_source_unique DO NOTHING`,
+      [plan.assignments.insert.map((a) => a.directoryUserUuid), plan.assignments.insert.map((a) => a.roleKey), now],
     );
   }
   // Every rollekatalog row left now is in this fetch, so all of them are fresh. The

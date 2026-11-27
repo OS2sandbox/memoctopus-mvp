@@ -165,12 +165,10 @@ async function ensureDirectoryUser(tx: SqlQueryable, userId: string): Promise<st
 }
 
 async function grantAdmin(tx: SqlQueryable, directoryUuid: string): Promise<string> {
-  // An expired/future leftover row would collide with the unique key, so revive it
-  // instead of inserting. Explicit lookup (not ON CONFLICT) keeps NULL-scope handling obvious.
+  // An expired/future leftover row would collide with the unique key, so revive it instead of inserting.
   const old = await tx.query<{ id: string }>(
     `SELECT id FROM public.role_assignments
-      WHERE directory_user_uuid = $1 AND role_key = '${ADMIN_ROLE}'
-        AND scope_org_unit_uuid IS NULL AND source = 'local'`,
+      WHERE directory_user_uuid = $1 AND role_key = '${ADMIN_ROLE}' AND source = 'local'`,
     [directoryUuid],
   );
   if (old.rows[0]) {
@@ -182,8 +180,8 @@ async function grantAdmin(tx: SqlQueryable, directoryUuid: string): Promise<stri
   }
   const inserted = await tx.query<{ id: string }>(
     `INSERT INTO public.role_assignments
-       (directory_user_uuid, role_key, scope_org_unit_uuid, include_descendants, source, created_by_user_id)
-     VALUES ($1, '${ADMIN_ROLE}', NULL, true, 'local', NULL)
+       (directory_user_uuid, role_key, source, created_by_user_id)
+     VALUES ($1, '${ADMIN_ROLE}', 'local', NULL)
      RETURNING id`,
     [directoryUuid],
   );

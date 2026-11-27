@@ -88,7 +88,6 @@ describe('RoleGrantDialog — submit', () => {
     expect(body()).toEqual({
       appUserId: 'user-9',
       roleKey: 'bygger',
-      scopeOrgUnitUuid: null,
       startDate: '2026-01-01',
       stopDate: '2026-12-31',
     });

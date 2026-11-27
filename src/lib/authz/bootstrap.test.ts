@@ -181,7 +181,6 @@ describe('maybeBootstrapAdmin', () => {
     expect(sql).toContain('du.disabled = false');
     expect(sql).toContain('du.app_user_id IS NOT NULL');
     expect(sql).toContain("ra.source = 'local'");
-    expect(sql).toContain('ra.scope_org_unit_uuid IS NULL');
   });
 
   it('reads only SSO identities backed by an existing account', async () => {
@@ -213,7 +212,7 @@ describe('maybeBootstrapAdmin', () => {
     expect(recordEvent).not.toHaveBeenCalled();
   });
 
-  it('writes created_by_user_id NULL, scope NULL and source local', async () => {
+  it('writes created_by_user_id NULL and source local', async () => {
     const { runner, calls } = makeFakeRunner((sql) => {
       if (sql.includes('LIMIT 1')) return [];
       if (sql.includes('external_identities')) return [{ provider_id: 'oidc', claims: oidcIdentity[0].claims }];
@@ -225,7 +224,7 @@ describe('maybeBootstrapAdmin', () => {
     await maybeBootstrapAdmin('u1', runner);
     const insert = calls.find((c) => c.sql.includes('INSERT INTO public.role_assignments'))!;
     expect(insert.tx).toBe(true);
-    expect(insert.sql).toMatch(/VALUES \(\$1, 'admin', NULL, true, 'local', NULL\)/);
+    expect(insert.sql).toMatch(/VALUES \(\$1, 'admin', 'local', NULL\)/);
     const sqls = calls.map((c) => c.sql);
     expect(sqls.findIndex((s) => s.includes('pg_advisory_xact_lock'))).toBeLessThan(
       sqls.findIndex((s) => s.includes('INSERT INTO public.role_assignments')),

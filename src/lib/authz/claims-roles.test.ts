@@ -258,7 +258,7 @@ describe('applyClaimsLogin', () => {
     expect(inserts).toHaveLength(3); // admin, su and the group g-log
     expect(inserts.every((i) => i > del)).toBe(true);
     expect(calls[inserts[0]].params).toEqual(['D1', expect.stringMatching(/^(bruger|bygger|admin)$/)]);
-    expect(sqls[inserts[0]]).toContain("NULL, true, 'claims', now()"); // global scope, claims source, fresh synced_at
+    expect(sqls[inserts[0]]).toContain("VALUES ($1, $2, 'claims', now(), NULL)"); // global scope, claims source, fresh synced_at
     // Only values that are in the (active) catalogue are stored.
     const ext = calls.find((c) => c.sql.includes('INSERT INTO public.user_external_roles'))!;
     expect(ext.sql).toMatch(/FROM\s+public\.external_roles/);

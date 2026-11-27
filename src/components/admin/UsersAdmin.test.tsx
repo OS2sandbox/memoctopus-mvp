@@ -10,9 +10,6 @@ const UNIT = '11111111-1111-4111-8111-111111111111';
 const assignment = (over: Record<string, unknown> = {}) => ({
   id: 'a-1',
   roleKey: 'bygger',
-  scopeOrgUnitUuid: UNIT,
-  scopeOrgUnitName: 'Børn',
-  includeDescendants: true,
   startDate: null,
   stopDate: null,
   source: 'local',
@@ -28,7 +25,7 @@ const USERS = {
       email: 'bo@example.dk',
       directoryUserUuid: null,
       disabled: false,
-      roles: [assignment(), assignment({ id: 'a-2', roleKey: 'admin', scopeOrgUnitUuid: null, scopeOrgUnitName: null, source: 'rollekatalog' })],
+      roles: [assignment(), assignment({ id: 'a-2', roleKey: 'admin', source: 'rollekatalog' })],
     },
     { id: 'u-2', name: 'Carla Ny', email: 'carla@example.dk', directoryUserUuid: null, disabled: false, roles: [] },
     { id: 'u-3', name: 'Dan Deaktiv', email: 'dan@example.dk', directoryUserUuid: 'x', disabled: true, roles: [] },
@@ -208,7 +205,7 @@ describe('UsersAdmin — write controls by mode and role', () => {
 
   it('names claims-sourced assignments as coming from the identity provider', async () => {
     setup(CLAIMS_ME, {
-      'GET /api/admin/access/users': () => json({ users: [{ ...USERS.users[0], roles: [assignment({ source: 'claims', roleKey: 'admin', scopeOrgUnitUuid: null, scopeOrgUnitName: null })] }] }),
+      'GET /api/admin/access/users': () => json({ users: [{ ...USERS.users[0], roles: [assignment({ source: 'claims', roleKey: 'admin' })] }] }),
     });
     renderWithToasts(<UsersAdmin />);
     await screen.findByText('Bo Bruger');

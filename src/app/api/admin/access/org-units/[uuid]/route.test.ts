@@ -109,12 +109,10 @@ describe('DELETE /api/admin/access/org-units/[uuid] (access.manage)', () => {
     expect((await del('nope')).status).toBe(400);
   });
 
-  it('404 for an unknown unit; 409 when it has children or role assignments', async () => {
+  it('404 for an unknown unit; 409 when it has children', async () => {
     mockDelete.mockRejectedValueOnce(new NotFoundError('Enheden findes ikke'));
     expect((await del()).status).toBe(404);
     mockDelete.mockRejectedValueOnce(new ConflictError('Enheden har underenheder', 'has_children'));
-    expect((await del()).status).toBe(409);
-    mockDelete.mockRejectedValueOnce(new ConflictError('Enheden har rolletildelinger', 'has_role_assignments'));
     expect((await del()).status).toBe(409);
   });
 });

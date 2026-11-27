@@ -27,9 +27,6 @@ const MAX_NAME_LENGTH = 200;
 interface AssignmentView {
   id: string;
   roleKey: string;
-  scopeOrgUnitUuid: string | null;
-  scopeOrgUnitName: string | null;
-  includeDescendants: boolean;
   startDate: string | null;
   stopDate: string | null;
   source: string;
@@ -101,21 +98,14 @@ function assertLocalRow(source: unknown, message: string): void {
 
 interface GrantShape {
   roleKey: string;
-  scopeOrgUnitUuid: string | null;
   startDate: Date | null;
   stopDate: Date | null;
 }
 
-/**
- * Role/date rules. No role takes an org unit (`scope` in capabilities.ts is 'none' or
- * 'global-only' for every role), so any unit is refused.
- */
+/** Role/date rules. */
 export function validateGrantShape(input: GrantShape): RoleKey {
-  const { roleKey, scopeOrgUnitUuid, startDate, stopDate } = input;
+  const { roleKey, startDate, stopDate } = input;
   if (!isRoleKey(roleKey)) throw new ValidationError('Ukendt rolle', 'unknown_role');
-  if (scopeOrgUnitUuid !== null) {
-    throw new ValidationError('Rollen kan ikke begrænses til en organisationsenhed', 'scope_forbidden');
-  }
 
   for (const d of [startDate, stopDate]) {
     if (d !== null && Number.isNaN(d.getTime())) throw new ValidationError('Ugyldig dato', 'invalid_date');
@@ -156,13 +146,11 @@ export async function listAppUsersWithRoles(
      )
      SELECT p.id, p.name, p.email,
             du.uuid AS directory_user_uuid, du.disabled,
-            ra.id AS assignment_id, ra.role_key, ra.scope_org_unit_uuid, ou.name AS scope_name,
-            ra.include_descendants, ra.start_date, ra.stop_date, ra.source AS assignment_source,
+            ra.id AS assignment_id, ra.role_key, ra.start_date, ra.stop_date, ra.source AS assignment_source,
             (ra.id IS NOT NULL AND ${activeSql('ra')}) AS active
        FROM page p
        LEFT JOIN public.directory_users du ON du.app_user_id = p.id
        LEFT JOIN public.role_assignments ra ON ra.directory_user_uuid = du.uuid
-       LEFT JOIN public.org_units ou ON ou.uuid = ra.scope_org_unit_uuid
       ORDER BY lower(p.name), p.id, ra.role_key, ra.id`,
     // One user more than asked for: its presence is the "there is more" signal.
     [q ? likePattern(q) : null, limit + 1],
@@ -193,9 +181,6 @@ function toAssignmentView(r: Record<string, unknown>): AssignmentView {
   return {
     id: String(r.assignment_id),
     roleKey: String(r.role_key),
-    scopeOrgUnitUuid: (r.scope_org_unit_uuid as string | null) ?? null,
-    scopeOrgUnitName: (r.scope_name as string | null) ?? null,
-    includeDescendants: r.include_descendants === true,
     startDate: iso(r.start_date),
     stopDate: iso(r.stop_date),
     source: String(r.assignment_source),
@@ -205,10 +190,9 @@ function toAssignmentView(r: Record<string, unknown>): AssignmentView {
 
 async function assignmentView(tx: SqlQueryable, id: string): Promise<AssignmentView> {
   const { rows } = await tx.query<Record<string, unknown>>(
-    `SELECT ra.id AS assignment_id, ra.role_key, ra.scope_org_unit_uuid, ou.name AS scope_name, ra.include_descendants,
-            ra.start_date, ra.stop_date, ra.source AS assignment_source, (${activeSql('ra')}) AS active
+    `SELECT ra.id AS assignment_id, ra.role_key, ra.start_date, ra.stop_date, ra.source AS assignment_source,
+            (${activeSql('ra')}) AS active
        FROM public.role_assignments ra
-       LEFT JOIN public.org_units ou ON ou.uuid = ra.scope_org_unit_uuid
       WHERE ra.id = $1::uuid`,
     [id],
   );
@@ -246,8 +230,6 @@ async function ensureDirectoryUsers(
 interface GrantRoleInput {
   appUserId: string;
   roleKey: string;
-  /** Always refused when set: no role is tied to an org unit (validateGrantShape). */
-  scopeOrgUnitUuid?: string | null;
   startDate?: Date | null;
   stopDate?: Date | null;
   actorUserId: string;
@@ -257,12 +239,7 @@ export async function grantRole(input: GrantRoleInput, runner: SqlRunner = defau
   assertLocalMode();
   const startDate = input.startDate ?? null;
   const stopDate = input.stopDate ?? null;
-  const roleKey = validateGrantShape({
-    roleKey: input.roleKey,
-    scopeOrgUnitUuid: input.scopeOrgUnitUuid ?? null,
-    startDate,
-    stopDate,
-  });
+  const roleKey = validateGrantShape({ roleKey: input.roleKey, startDate, stopDate });
 
   return inTx(runner, async (tx) => {
     const user = await tx.query('SELECT 1 FROM public.users WHERE id = $1', [input.appUserId]);
@@ -272,7 +249,7 @@ export async function grantRole(input: GrantRoleInput, runner: SqlRunner = defau
     if (!dir) throw new NotFoundError('Brugeren findes ikke', 'user_not_found');
     if (dir.disabled) throw new ConflictError('Brugeren er deaktiveret', 'user_disabled');
 
-    // DO NOTHING covers the NULLS NOT DISTINCT key, so a repeated global grant conflicts too.
+    // DO NOTHING on the (person, role, source) key: a repeated grant conflicts.
     const inserted = await tx.query<{ id: string }>(
       `INSERT INTO public.role_assignments
          (directory_user_uuid, role_key, source, start_date, stop_date, created_by_user_id)
@@ -304,7 +281,7 @@ export async function revokeAssignment(
     await advisoryLock(tx, ADMIN_LOCK_NAME);
 
     const found = await tx.query<Record<string, unknown>>(
-      `SELECT ra.id, ra.role_key, ra.source, ra.directory_user_uuid, ra.scope_org_unit_uuid,
+      `SELECT ra.id, ra.role_key, ra.source, ra.directory_user_uuid,
               du.app_user_id, (${activeSql('ra')}) AS active
          FROM public.role_assignments ra
          JOIN public.directory_users du ON du.uuid = ra.directory_user_uuid
@@ -316,8 +293,7 @@ export async function revokeAssignment(
     if (!row) throw new NotFoundError('Rolletildelingen findes ikke');
     assertLocalRow(row.source, 'Rolletildelingen styres af Rollekatalog og kan ikke fjernes her');
 
-    // A scoped admin row (legacy or synced) grants no access.manage, so removing it cannot lock anyone out.
-    if (row.role_key === ADMIN_ROLE && row.active === true && row.scope_org_unit_uuid === null) {
+    if (row.role_key === ADMIN_ROLE && row.active === true) {
       // Same definition of "usable administrator" as the bootstrap check
       // (admin-sql.ts): that is the set that can still reach this UI after the
       // revoke. A synced admin may vanish with the next sync, and a local one
@@ -497,7 +473,7 @@ export async function deleteOrgUnit(
   const id = uuid.toLowerCase();
 
   await inTx(runner, async (tx) => {
-    // FOR UPDATE first: concurrent grants/creates under this unit take FOR SHARE
+    // FOR UPDATE first: concurrent creates under this unit take FOR SHARE
     // and wait, so the two checks below cannot be invalidated before the DELETE.
     const cur = await tx.query<{ source: string }>(
       'SELECT source FROM public.org_units WHERE uuid = $1::uuid FOR UPDATE',
@@ -508,15 +484,6 @@ export async function deleteOrgUnit(
 
     const children = await tx.query('SELECT 1 FROM public.org_units WHERE parent_uuid = $1::uuid LIMIT 1', [id]);
     if (children.rows.length > 0) throw new ConflictError('Enheden har underenheder', 'has_children');
-    // The FK would cascade-delete these (possibly an administrator's own scope), so refuse instead.
-    const assigned = await tx.query(
-      'SELECT 1 FROM public.role_assignments WHERE scope_org_unit_uuid = $1::uuid LIMIT 1',
-      [id],
-    );
-    if (assigned.rows.length > 0) {
-      throw new ConflictError('Enheden har rolletildelinger. Fjern dem først.', 'has_role_assignments');
-    }
-
     // The targets FK CASCADES: deleting the unit would silently drop it from every central template that is
     // aimed at it, with no version row recording the change. Retarget (or archive) the template first.
     const targeted = await tx.query(

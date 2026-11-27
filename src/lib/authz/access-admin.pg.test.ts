@@ -73,21 +73,15 @@ describe.skipIf(!hasPg)('access-admin (real Postgres)', () => {
         await close();
       }));
 
-    it('lists users with their roles and org unit names', () =>
+    it('lists users with their roles', () =>
       withFreshSchema(async (c, schema) => {
         const { runner, close } = schemaRunner(c, schema);
         await addUser(c, 'u1');
         await addUser(c, 'u2');
-        const unit = await createOrgUnit({ name: 'Borgerservice', actorUserId: 'x' }, runner);
-        const granted = await grantRole({ appUserId: 'u1', roleKey: 'bygger', actorUserId: 'x' }, runner);
-        // No grant takes a unit any more; a row that names one is from an older version, and is still listed with its name.
-        await c.query(
-          `UPDATE role_assignments SET scope_org_unit_uuid = $1 WHERE id = $2`,
-          [unit.uuid, granted.id],
-        );
+        await grantRole({ appUserId: 'u1', roleKey: 'bygger', actorUserId: 'x' }, runner);
         const { users } = await listAppUsersWithRoles({}, runner);
         expect(users.map((u) => [u.id, u.roles.length])).toEqual([['u1', 1], ['u2', 0]]);
-        expect(users[0].roles[0]).toMatchObject({ scopeOrgUnitName: 'Borgerservice', active: true, source: 'local' });
+        expect(users[0].roles[0]).toMatchObject({ roleKey: 'bygger', active: true, source: 'local' });
         expect((await listAppUsersWithRoles({ q: 'U2' }, runner)).users.map((u) => u.id)).toEqual(['u2']);
         const capped = await listAppUsersWithRoles({ limit: 1 }, runner);
         expect(capped.users.map((u) => u.id)).toEqual(['u1']);
@@ -290,20 +284,12 @@ describe.skipIf(!hasPg)('access-admin (real Postgres)', () => {
         await close();
       }));
 
-    it('refuses to delete a unit with children or with role assignments scoped to it', () =>
+    it('refuses to delete a unit with children', () =>
       withFreshSchema(async (c, schema) => {
         const { runner, close } = schemaRunner(c, schema);
         const { a, b, c: leaf } = await chain(runner);
         await expect(deleteOrgUnit(a, 'x', runner)).rejects.toMatchObject({ code: 'has_children' });
 
-        await addUser(c, 'm1');
-        // A role row scoped to a unit can only come from an older version (no grant takes a unit now).
-        const granted = await grantRole({ appUserId: 'm1', roleKey: 'bygger', actorUserId: 'x' }, runner);
-        await c.query('UPDATE role_assignments SET scope_org_unit_uuid = $1 WHERE id = $2', [leaf, granted.id]);
-        await expect(deleteOrgUnit(leaf, 'x', runner)).rejects.toMatchObject({ code: 'has_role_assignments' });
-        expect((await c.query('SELECT count(*)::int AS n FROM role_assignments')).rows[0].n).toBe(1);
-
-        await c.query('DELETE FROM role_assignments');
         await deleteOrgUnit(leaf, 'x', runner);
         await deleteOrgUnit(b, 'x', runner);
         await deleteOrgUnit(a, 'x', runner);
@@ -322,18 +308,6 @@ describe.skipIf(!hasPg)('access-admin (real Postgres)', () => {
         await close();
       }));
 
-    it('a grant that names a unit is refused and writes nothing (no role is tied to org units)', () =>
-      withFreshSchema(async (c, schema) => {
-        const { runner, close } = schemaRunner(c, schema);
-        await addUser(c, 'm1');
-        const u = (await createOrgUnit({ name: 'U', actorUserId: 'x' }, runner)).uuid;
-        await expect(
-          grantRole({ appUserId: 'm1', roleKey: 'bygger', scopeOrgUnitUuid: u, actorUserId: 'x' }, runner),
-        ).rejects.toMatchObject({ code: 'scope_forbidden' });
-        expect((await c.query('SELECT count(*)::int AS n FROM role_assignments')).rows[0].n).toBe(0);
-        await deleteOrgUnit(u, 'x', runner);
-        await close();
-      }));
   });
 
   describe('members', () => {

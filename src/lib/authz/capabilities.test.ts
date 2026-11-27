@@ -1,14 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import {
-  GLOBAL_ONLY_CAPABILITIES,
-  ROLE_DEFINITIONS,
-  buildPrincipalFromAssignments,
-} from './capabilities';
+import { ROLE_DEFINITIONS, buildPrincipalFromAssignments } from './capabilities';
 import { CAPABILITIES, ROLE_KEYS, type RoleAssignmentRow } from './types';
 
 const NOW = new Date('2026-06-15T12:00:00Z');
-const OU_A = 'aaaa0000-0000-4000-8000-000000000001';
-const OU_B = 'bbbb0000-0000-4000-8000-000000000002';
 
 function build(
   assignments: Array<Partial<RoleAssignmentRow> & { roleKey: string }>,
@@ -19,7 +13,6 @@ function build(
     directoryUserUuid: 'd1',
     disabled: opts.disabled ?? false,
     assignments: assignments.map((a) => ({
-      scopeOrgUnitUuid: null,
       includeDescendants: true,
       ...a,
     })),
@@ -30,7 +23,7 @@ function build(
 
 describe('role matrix tripwire', () => {
   // Pinned as literals on purpose: changing the matrix must be a conscious edit here too.
-  it('pins roles, capabilities and the global-only capabilities', () => {
+  it('pins roles and capabilities', () => {
     expect([...ROLE_KEYS]).toEqual([
       'bruger',
       'bygger',
@@ -45,22 +38,12 @@ describe('role matrix tripwire', () => {
       'access.manage',
       'sync.run',
     ]);
-    expect([...GLOBAL_ONLY_CAPABILITIES].sort()).toEqual([
-      'access.manage',
-      'audit.export',
-      'audit.read',
-      'sync.run',
-      'template.manage_all',
-    ]);
   });
 
   it('pins the full role -> capabilities matrix', () => {
     expect(ROLE_DEFINITIONS).toEqual({
-      'bruger': { capabilities: ['template.use'], scope: 'none' },
-      'bygger': {
-        capabilities: ['template.use', 'template.manage'],
-        scope: 'none',
-      },
+      'bruger': { capabilities: ['template.use'] },
+      'bygger': { capabilities: ['template.use', 'template.manage'] },
       'admin': {
         capabilities: [
           'template.use',
@@ -71,7 +54,6 @@ describe('role matrix tripwire', () => {
           'access.manage',
           'sync.run',
         ],
-        scope: 'global-only',
       },
     });
   });
@@ -98,49 +80,11 @@ describe('buildPrincipalFromAssignments', () => {
   });
 
   it('bygger manages its own templates (template.manage), never all of them, access or the log', () => {
-    const p = build([{ roleKey: 'bygger', scopeOrgUnitUuid: null }]);
-    expect(p.capabilities).toEqual(['template.use', 'template.manage']);
+    expect(build([{ roleKey: 'bygger' }]).capabilities).toEqual(['template.use', 'template.manage']);
   });
 
-  it('a bygger row from an older version that names a unit grants the same as an unscoped one', () => {
-    const p = build([{ roleKey: 'bygger', scopeOrgUnitUuid: OU_A, includeDescendants: false }]);
-    expect(p.capabilities).toEqual(['template.use', 'template.manage']);
-  });
-
-  it('bruger with a NULL scope adds nothing beyond template.use', () => {
-    const p = build([{ roleKey: 'bruger', scopeOrgUnitUuid: null }]);
-    expect(p.capabilities).toEqual(['template.use']);
-  });
-
-  it('a NULL-scoped admin holds every capability, template.manage_all included', () => {
-    const admin = build([{ roleKey: 'admin' }]);
-    expect(admin.capabilities).toEqual([...CAPABILITIES]);
-    expect(admin.capabilities).toContain('template.manage_all');
-  });
-
-  it('a unit-scoped admin gets NO global-only capability (no self-promotion to global admin)', () => {
-    const p = build([{ roleKey: 'admin', scopeOrgUnitUuid: OU_A }]);
-    expect(p.capabilities).not.toContain('access.manage');
-    expect(p.capabilities).not.toContain('sync.run');
-    expect(p.capabilities).not.toContain('audit.export');
-    expect(p.capabilities).not.toContain('template.manage_all');
-    expect(p.capabilities).toEqual(['template.use', 'template.manage']);
-  });
-
-  it('a unit-scoped admin can neither read nor export the log', () => {
-    const p = build([{ roleKey: 'admin', scopeOrgUnitUuid: OU_A }]);
-    expect(p.capabilities).not.toContain('audit.read');
-    expect(p.capabilities).not.toContain('audit.export');
-  });
-
-  it('a global grant elsewhere still unlocks the global-only capabilities', () => {
-    const p = build([{ roleKey: 'admin', scopeOrgUnitUuid: OU_A }, { roleKey: 'admin' }]);
-    expect(p.capabilities).toContain('audit.export');
-  });
-
-  it('a bygger contributes no global-only capability', () => {
-    const p = build([{ roleKey: 'bygger', scopeOrgUnitUuid: null }]);
-    for (const cap of GLOBAL_ONLY_CAPABILITIES) expect(p.capabilities).not.toContain(cap);
+  it('admin holds every capability, template.manage_all included', () => {
+    expect(build([{ roleKey: 'admin' }]).capabilities).toEqual([...CAPABILITIES]);
   });
 
   it('keeps template.use for a bygger when REQUIRE_ROLE_TO_LOGIN removes the baseline', () => {
@@ -172,22 +116,9 @@ describe('buildPrincipalFromAssignments', () => {
   });
 
   it('merges duplicate grants without duplicate roles or capabilities', () => {
-    const p = build([
-      { roleKey: 'bygger', scopeOrgUnitUuid: OU_A, includeDescendants: false },
-      { roleKey: 'bygger', scopeOrgUnitUuid: OU_B },
-      { roleKey: 'bygger' },
-      { roleKey: 'admin' },
-    ]);
+    const p = build([{ roleKey: 'bygger' }, { roleKey: 'bygger' }, { roleKey: 'admin' }]);
     expect(p.roles).toEqual(['bruger', 'bygger', 'admin']);
     expect(p.capabilities).toEqual([...CAPABILITIES]);
-  });
-
-  it('bygger rows that name units never reach the log, access administration or every template', () => {
-    const p = build([
-      { roleKey: 'bygger', scopeOrgUnitUuid: OU_A },
-      { roleKey: 'bygger', scopeOrgUnitUuid: OU_B, includeDescendants: false },
-    ]);
-    expect(p.capabilities).toEqual(['template.use', 'template.manage']);
   });
 
   it('ignores unknown role keys', () => {

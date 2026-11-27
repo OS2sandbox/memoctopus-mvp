@@ -88,7 +88,7 @@ async function snapshot(c: Client) {
     members: await rows(c, `SELECT directory_user_uuid, org_unit_uuid, is_primary, title FROM org_unit_members ORDER BY 1, 2`),
     assignments: await rows(
       c,
-      `SELECT id, directory_user_uuid, role_key, scope_org_unit_uuid, include_descendants, source FROM role_assignments ORDER BY directory_user_uuid, role_key, scope_org_unit_uuid`,
+      `SELECT id, directory_user_uuid, role_key, source FROM role_assignments ORDER BY directory_user_uuid, role_key, source`,
     ),
   };
 }
@@ -114,7 +114,7 @@ async function linkWithSessions(h: { c: Client }, links: Array<[appUser: string,
 }
 
 const roleRows = (c: Client, userUuid: string) =>
-  rows(c, `SELECT role_key, scope_org_unit_uuid, include_descendants FROM role_assignments WHERE directory_user_uuid = $1 ORDER BY role_key, scope_org_unit_uuid`, [userUuid]);
+  rows(c, `SELECT role_key FROM role_assignments WHERE directory_user_uuid = $1 ORDER BY role_key`, [userUuid]);
 
 const ZERO: SyncCounts = {
   usersUpserted: 0,
@@ -174,12 +174,11 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
 
       // Byggere are not tied to org units: anne's two unit constraints become one unscoped row.
       expect(await roleRows(h.c, U(3))).toEqual([
-        { role_key: 'bruger', scope_org_unit_uuid: null, include_descendants: true },
-        { role_key: 'bygger', scope_org_unit_uuid: null, include_descendants: true },
+        { role_key: 'bruger' },
+        { role_key: 'bygger' },
       ]);
-      expect(await roleRows(h.c, U(7))).toEqual([{ role_key: 'bygger', scope_org_unit_uuid: null, include_descendants: true }]); // ida: no constraint
-      expect(await count(h.c, 'role_assignments', 'scope_org_unit_uuid IS NOT NULL')).toBe(0);
-      expect(await roleRows(h.c, U(9))).toEqual([{ role_key: 'admin', scope_org_unit_uuid: null, include_descendants: true }]);
+      expect(await roleRows(h.c, U(7))).toEqual([{ role_key: 'bygger' }]); // ida: no constraint
+      expect(await roleRows(h.c, U(9))).toEqual([{ role_key: 'admin' }]);
 
       // The run is recorded, counts only.
       const latest = await getLatestSyncRun(h.env);
@@ -493,7 +492,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
           [E(1)],
         )
       )[0].uuid;
-      await h.c.query(`INSERT INTO role_assignments (directory_user_uuid, role_key, scope_org_unit_uuid, source) VALUES ($1, 'bygger', $2, 'local')`, [localUser, localUnit]);
+      await h.c.query(`INSERT INTO role_assignments (directory_user_uuid, role_key, source) VALUES ($1, 'bygger', 'local')`, [localUser]);
       await h.c.query(`INSERT INTO org_unit_members (directory_user_uuid, org_unit_uuid) VALUES ($1, $2)`, [localUser, localUnit]);
       const localBefore = {
         user: await rows(h.c, 'SELECT * FROM directory_users WHERE uuid = $1', [localUser]),
@@ -816,7 +815,6 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
         expect(r.counts.orgUnitsUpserted).toBe(1);
         expect((await rows(h.c, 'SELECT parent_uuid FROM org_units WHERE uuid = $1', [O(5)]))[0].parent_uuid).toBe(O(2));
         expect(await count(h.c, 'org_units', `uuid = '${O(4)}'`)).toBe(1);
-        expect(await count(h.c, 'role_assignments', `scope_org_unit_uuid = '${O(4)}'`)).toBe(0);
         // Not refreshed, so its synced_at stays behind the rest.
         const t = await rows(h.c, 'SELECT uuid, synced_at FROM org_units');
         const stale = t.find((u) => u.uuid === O(4));
@@ -846,7 +844,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
         const r = await h.run();
         expect(r.counts.assignmentsUpserted).toBe(0);
         expect(r.counts.assignmentsRemoved).toBe(0);
-        expect(await roleRows(h.c, U(2))).toEqual([{ role_key: 'bygger', scope_org_unit_uuid: null, include_descendants: true }]);
+        expect(await roleRows(h.c, U(2))).toEqual([{ role_key: 'bygger' }]);
         expect(await snapshot(h.c)).toEqual(before);
       }));
 
@@ -854,7 +852,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
       withHarness(async (h) => {
         vi.stubEnv('ROLLEKATALOG_GLOBAL_ROLES', 'admin');
         await h.run();
-        expect(await roleRows(h.c, U(7))).toEqual([{ role_key: 'bygger', scope_org_unit_uuid: null, include_descendants: true }]);
+        expect(await roleRows(h.c, U(7))).toEqual([{ role_key: 'bygger' }]);
       }));
 
     it('ROLLEKATALOG_GLOBAL_ROLES=none leaves the administrators without a row', () =>

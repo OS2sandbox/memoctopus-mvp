@@ -154,9 +154,8 @@ export function maxResponseBytes(): number {
 }
 
 /**
- * Roles that Rollekatalog may grant as GLOBAL roles; only the administrator role
- * (`global-only` in capabilities.ts) depends on it, bruger and bygger are never tied to
- * units. Default admin only. 'none' means no role. Unknown tokens are dropped; an
+ * Roles that Rollekatalog may grant; only the administrator role depends on it (bruger
+ * and bygger are always granted). Default admin only. 'none' means no role. Unknown tokens are dropped; an
  * unset or empty variable gives the default.
  */
 export function globalRoles(): RoleKey[] {

@@ -60,8 +60,6 @@ export async function resolvePrincipal(userId: string): Promise<Principal> {
       directoryUserUuid: directoryUsers.uuid,
       disabled: directoryUsers.disabled,
       roleKey: roleAssignments.roleKey,
-      scopeOrgUnitUuid: roleAssignments.scopeOrgUnitUuid,
-      includeDescendants: roleAssignments.includeDescendants,
       startDate: roleAssignments.startDate,
       stopDate: roleAssignments.stopDate,
       source: roleAssignments.source,
@@ -77,13 +75,11 @@ export async function resolvePrincipal(userId: string): Promise<Principal> {
   const now = new Date();
   const assignments = dropStaleAssignments(
     rows.flatMap((r) =>
-      r.roleKey === null || r.includeDescendants === null || r.source === null
+      r.roleKey === null || r.source === null
         ? []
         : [
             {
               roleKey: r.roleKey,
-              scopeOrgUnitUuid: r.scopeOrgUnitUuid,
-              includeDescendants: r.includeDescendants,
               startDate: r.startDate,
               stopDate: r.stopDate,
               source: r.source,

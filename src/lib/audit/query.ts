@@ -2,7 +2,7 @@
 // table name, which is a trusted constant (overridden only by the Postgres test
 // lane, which runs in a throwaway schema, like scope.ts's orgUnitsTable).
 //
-// audit.read is global-only (GLOBAL_ONLY_CAPABILITIES), so whoever reaches this sees every row.
+// Only admin holds audit.read, and there is no per-unit view, so whoever reaches this sees every row.
 import { pool } from '@/lib/db';
 import { EVENT_TYPES } from './events';
 import type { EventOutcome, EventSource } from './events/types';

@@ -79,8 +79,8 @@ describe.skipIf(!hasPg)('claims roles (real Postgres)', () => {
 
       expect((await c.query(`SELECT source, disabled FROM directory_users WHERE app_user_id = 'u1'`)).rows).toEqual([{ source: 'claims', disabled: false }]);
       expect(await claimRoles(c, 'u1')).toEqual(['admin', 'bruger']);
-      const rows = (await c.query(`SELECT scope_org_unit_uuid, include_descendants, start_date, stop_date, synced_at FROM role_assignments`)).rows;
-      expect(rows.every((r) => r.scope_org_unit_uuid === null && r.start_date === null && r.stop_date === null && r.synced_at instanceof Date)).toBe(true);
+      const rows = (await c.query(`SELECT start_date, stop_date, synced_at FROM role_assignments`)).rows;
+      expect(rows.every((r) => r.start_date === null && r.stop_date === null && r.synced_at instanceof Date)).toBe(true);
       // 'unknown', 'g-none' and the INACTIVE catalogue entry 'old' are not stored; 'admin' as a GROUP is a different key.
       expect(await external(c, 'u1')).toEqual(['group:g-log', 'role:admin']);
       await close();

@@ -61,7 +61,7 @@ const assignment = (n: number, ...roles: Array<{ id: string; units?: number[] }>
 const rolesOf = (set: MirrorSet, userUuid: string) =>
   set.assignments
     .filter((a) => a.directoryUserUuid === userUuid)
-    .map((a) => `${a.roleKey}@${a.scopeOrgUnitUuid ?? 'null'}`)
+    .map((a) => a.roleKey)
     .sort();
 
 describe('mapToMirror with the fixtures', () => {
@@ -98,15 +98,15 @@ describe('mapToMirror with the fixtures', () => {
   it('maps role assignments per the fixture cases', () => {
     // bygger is not tied to org units: whatever its constraints (two KOMBIT units, KLE, an unknown unit,
     // none), it becomes one NULL-scope row.
-    expect(rolesOf(set, U(3))).toEqual(['bruger@null', 'bygger@null']); // anne: two KOMBIT units
-    expect(rolesOf(set, U(2))).toEqual(['bygger@null']); // jens: internal type plus KLE
-    expect(rolesOf(set, U(6))).toEqual(['bygger@null']); // peter: duplicate entries unioned
-    expect(rolesOf(set, U(5))).toEqual(['bruger@null']); // disabled user keeps the row; the principal checks `disabled`
-    expect(rolesOf(set, U(4))).toEqual(['bruger@null', 'bygger@null']); // lars: unknown unit
-    expect(rolesOf(set, U(1))).toEqual(['admin@null']); // mette: constraint on admin ignored
-    expect(rolesOf(set, U(9))).toEqual(['admin@null']);
-    expect(rolesOf(set, U(7))).toEqual(['bygger@null']); // ida: bygger without constraint
-    expect(rolesOf(set, U(8))).toEqual(['bygger@null']); // ole: bygger with only an unknown unit
+    expect(rolesOf(set, U(3))).toEqual(['bruger', 'bygger']); // anne: two KOMBIT units
+    expect(rolesOf(set, U(2))).toEqual(['bygger']); // jens: internal type plus KLE
+    expect(rolesOf(set, U(6))).toEqual(['bygger']); // peter: duplicate entries unioned
+    expect(rolesOf(set, U(5))).toEqual(['bruger']); // disabled user keeps the row; the principal checks `disabled`
+    expect(rolesOf(set, U(4))).toEqual(['bruger', 'bygger']); // lars: unknown unit
+    expect(rolesOf(set, U(1))).toEqual(['admin']); // mette: constraint on admin ignored
+    expect(rolesOf(set, U(9))).toEqual(['admin']);
+    expect(rolesOf(set, U(7))).toEqual(['bygger']); // ida: bygger without constraint
+    expect(rolesOf(set, U(8))).toEqual(['bygger']); // ole: bygger with only an unknown unit
     expect(set.assignments).toHaveLength(11);
   });
 
@@ -116,12 +116,8 @@ describe('mapToMirror with the fixtures', () => {
     expect(set.stats.assignmentsWithoutScope).toBe(0);
   });
 
-  it('every row is unscoped and covers descendants', () => {
-    expect(set.assignments.every((a) => a.scopeOrgUnitUuid === null && a.includeDescendants)).toBe(true);
-  });
-
-  it('never produces more than one row per (user, role, scope)', () => {
-    const keys = set.assignments.map((a) => `${a.directoryUserUuid}|${a.roleKey}|${a.scopeOrgUnitUuid}`);
+  it('never produces more than one row per (user, role)', () => {
+    const keys = set.assignments.map((a) => `${a.directoryUserUuid}|${a.roleKey}`);
     expect(new Set(keys).size).toBe(keys.length);
   });
 
@@ -135,7 +131,7 @@ describe('mapToMirror: GLOBAL_ROLES on the fixtures', () => {
     const set = mapToMirror(fixtureInput(), { globalRoles: [] });
     expect(rolesOf(set, U(1))).toEqual([]);
     expect(rolesOf(set, U(9))).toEqual([]);
-    expect(rolesOf(set, U(7))).toEqual(['bygger@null']);
+    expect(rolesOf(set, U(7))).toEqual(['bygger']);
     expect(set.stats.assignmentsWithoutScope).toBe(2);
   });
 });
@@ -289,7 +285,7 @@ describe('mapToMirror: assignment edge cases', () => {
       }),
       DEFAULTS,
     );
-    expect(rolesOf(set, U(2))).toEqual(['admin@null', 'bruger@null']);
+    expect(rolesOf(set, U(2))).toEqual(['admin', 'bruger']);
     // user1 and USER1 collide case-insensitively: not guessed.
     expect(rolesOf(set, U(1))).toEqual([]);
     expect(rolesOf(set, U(3))).toEqual([]);
@@ -320,7 +316,7 @@ describe('mapToMirror: assignment edge cases', () => {
       }),
       DEFAULTS,
     );
-    expect(rolesOf(set, U(1))).toEqual(['bruger@null']);
+    expect(rolesOf(set, U(1))).toEqual(['bruger']);
     expect(set.stats.assignmentsIgnoredRole).toBe(3);
   });
 
@@ -332,7 +328,7 @@ describe('mapToMirror: assignment edge cases', () => {
       }),
       DEFAULTS,
     );
-    expect(rolesOf(set, U(1))).toEqual(['bygger@null']);
+    expect(rolesOf(set, U(1))).toEqual(['bygger']);
   });
 
   it('an admin not in GLOBAL_ROLES gets no row and is counted; bygger needs no GLOBAL_ROLES', () => {
@@ -340,7 +336,7 @@ describe('mapToMirror: assignment edge cases', () => {
     const set = mapToMirror(input({ ...base, assignments: [assignment(1, { id: 'bygger' }), assignment(2, { id: 'admin' })] }), {
       globalRoles: roles,
     });
-    expect(rolesOf(set, U(1))).toEqual(['bygger@null']);
+    expect(rolesOf(set, U(1))).toEqual(['bygger']);
     expect(rolesOf(set, U(2))).toEqual([]);
     expect(set.stats.assignmentsWithoutScope).toBe(1);
   });
@@ -367,8 +363,8 @@ describe('mapToMirror: assignment edge cases', () => {
         { ...DEFAULTS, globalRoles: ['admin', 'bygger'] },
       );
       expect(rolesOf(set, U(1))).toEqual([]);
-      expect(rolesOf(set, U(2))).toEqual(['bygger@null']);
-      expect(rolesOf(set, U(3))).toEqual(['bygger@null']);
+      expect(rolesOf(set, U(2))).toEqual(['bygger']);
+      expect(rolesOf(set, U(3))).toEqual(['bygger']);
       expect(set.stats.assignmentsWithoutScope).toBe(1);
     });
 
@@ -423,8 +419,8 @@ describe('mapToMirror: assignment edge cases', () => {
         }),
         DEFAULTS,
       );
-      expect(rolesOf(set, U(1))).toEqual(['bruger@null']);
-      expect(rolesOf(set, U(2))).toEqual(['bygger@null']);
+      expect(rolesOf(set, U(1))).toEqual(['bruger']);
+      expect(rolesOf(set, U(2))).toEqual(['bygger']);
     });
 
     it('applies across rows that resolve to the same user, and to a group whose only entry was the broken one', () => {
@@ -451,7 +447,7 @@ describe('mapToMirror: assignment edge cases', () => {
         }),
         DEFAULTS,
       );
-      expect(rolesOf(set, U(1))).toEqual(['bygger@null']);
+      expect(rolesOf(set, U(1))).toEqual(['bygger']);
     });
   });
 
@@ -460,7 +456,7 @@ describe('mapToMirror: assignment edge cases', () => {
       input({ ...base, assignments: [assignment(1, { id: 'bygger', units: [1] }), assignment(1, { id: 'bygger', units: [2] })] }),
       DEFAULTS,
     );
-    expect(rolesOf(set, U(1))).toEqual(['bygger@null']);
+    expect(rolesOf(set, U(1))).toEqual(['bygger']);
   });
 });
 
@@ -492,9 +488,9 @@ describe('privacy: nothing personal beyond the whitelist survives mapping', () =
     expect(out).not.toContain('Kommunaldirektør'); // job titles are not stored
     expect([...new Set(keys)].sort()).toEqual(
       [
-        'assignments', 'directoryUserUuid', 'disabled', 'email', 'extUserId', 'extUuid', 'includeDescendants',
+        'assignments', 'directoryUserUuid', 'disabled', 'email', 'extUserId', 'extUuid',
         'members', 'name', 'orgUnitCyclesBroken', 'orgUnitUuid', 'orgUnits', 'orgUnitsOrphaned', 'parentUuid', 'roleKey',
-        'scopeOrgUnitUuid', 'stats', 'assignmentsIgnoredRole',
+        'stats', 'assignmentsIgnoredRole',
         'assignmentsSkippedUnknownUser', 'assignmentsWithoutScope', 'users', 'uuid',
         'usersSkippedInvalid', 'orgUnitsSkippedInvalid', 'assignmentRowsSkippedInvalid', 'membershipsSkippedInvalid',
       ].sort(),

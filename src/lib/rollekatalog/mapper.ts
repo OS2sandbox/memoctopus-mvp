@@ -32,9 +32,6 @@ export interface MirrorMember {
 export interface MirrorAssignment {
   directoryUserUuid: string;
   roleKey: RoleKey;
-  /** NULL = no org unit (global, or bruger). */
-  scopeOrgUnitUuid: string | null;
-  includeDescendants: boolean;
 }
 
 type MapperStats = Pick<
@@ -243,7 +240,7 @@ function mapAssignments(
       globalRoles: config.globalRoles,
     });
     if (scope.kind === 'none') withoutScope++;
-    else rows.push({ directoryUserUuid: g.user, roleKey: g.role, scopeOrgUnitUuid: null, includeDescendants: true });
+    else rows.push({ directoryUserUuid: g.user, roleKey: g.role });
   }
   return { rows, ignoredRole, skippedUnknownUser, withoutScope };
 }

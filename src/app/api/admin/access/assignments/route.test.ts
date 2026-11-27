@@ -18,13 +18,9 @@ const mockResolve = vi.mocked(resolvePrincipal);
 const mockGrant = vi.mocked(grantRole);
 const post = (body?: unknown) => POST(makeJsonReq('http://localhost/api/admin/access/assignments', 'POST', body), NO_PARAMS);
 
-const UNIT = '11111111-1111-4111-8111-111111111111';
 const VIEW = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   roleKey: 'admin',
-  scopeOrgUnitUuid: null,
-  scopeOrgUnitName: null,
-  includeDescendants: true,
   startDate: null,
   stopDate: null,
   source: 'local',
@@ -76,7 +72,6 @@ describe('POST /api/admin/access/assignments (access.manage)', () => {
     const res = await post({
       appUserId: 'app-1',
       roleKey: 'bygger',
-      scopeOrgUnitUuid: UNIT,
       startDate: '2026-01-01',
       stopDate: '2027-01-01T00:00:00Z',
     });
@@ -85,15 +80,14 @@ describe('POST /api/admin/access/assignments (access.manage)', () => {
     expect(mockGrant).toHaveBeenCalledWith({
       appUserId: 'app-1',
       roleKey: 'bygger',
-      scopeOrgUnitUuid: UNIT,
       startDate: new Date('2026-01-01'),
       stopDate: new Date('2027-01-01T00:00:00Z'),
       actorUserId: FAKE_SESSION.user.id,
     });
   });
 
-  it('accepts null scope and null dates', async () => {
-    const res = await post({ appUserId: 'app-1', roleKey: 'admin', scopeOrgUnitUuid: null, startDate: null, stopDate: null });
+  it('accepts null dates', async () => {
+    const res = await post({ appUserId: 'app-1', roleKey: 'admin', startDate: null, stopDate: null });
     expect(res.status).toBe(201);
   });
 
@@ -102,7 +96,7 @@ describe('POST /api/admin/access/assignments (access.manage)', () => {
     ['unknown role', { appUserId: 'u', roleKey: 'tt-god' }],
     ['missing user', { roleKey: 'bruger' }],
     ['empty user', { appUserId: '', roleKey: 'bruger' }],
-    ['bad scope uuid', { appUserId: 'u', roleKey: 'admin', scopeOrgUnitUuid: 'not-a-uuid' }],
+    ['an org unit (no role is tied to org units)', { appUserId: 'u', roleKey: 'admin', scopeOrgUnitUuid: null }],
     ['numeric date', { appUserId: 'u', roleKey: 'bruger', startDate: 12345 }],
     ['free-text date', { appUserId: 'u', roleKey: 'bruger', startDate: 'next tuesday' }],
     ['descendants flag (no role takes a unit)', { appUserId: 'u', roleKey: 'admin', includeDescendants: true }],
@@ -124,11 +118,11 @@ describe('POST /api/admin/access/assignments (access.manage)', () => {
     expect(JSON.stringify(await res.json())).not.toContain('hunter2');
   });
 
-  it('maps the scope rules of the service to 400', async () => {
-    mockGrant.mockRejectedValue(new ValidationError('Rollen kan ikke begrænses til en organisationsenhed', 'scope_forbidden'));
+  it('maps a validation error of the service to 400', async () => {
+    mockGrant.mockRejectedValue(new ValidationError('Slutdato skal ligge efter startdato', 'invalid_date_range'));
     const res = await post({ appUserId: 'u', roleKey: 'bruger' });
     expect(res.status).toBe(400);
-    expect((await res.json()).code).toBe('scope_forbidden');
+    expect((await res.json()).code).toBe('invalid_date_range');
   });
 
   it('maps not-found and conflict from the service to 404 and 409', async () => {

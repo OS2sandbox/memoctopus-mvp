@@ -22,15 +22,12 @@ import { loginRefusal } from './guard';
 import { dropStaleAssignments, resolvePrincipal, type AssignmentSourceRow } from './principal';
 
 const DU = 'dddd0000-0000-4000-8000-000000000001';
-const OU = 'aaaa0000-0000-4000-8000-000000000001';
 
 function row(over: Record<string, unknown> = {}) {
   return {
     directoryUserUuid: DU,
     disabled: false,
     roleKey: 'admin',
-    scopeOrgUnitUuid: null,
-    includeDescendants: true,
     startDate: null,
     stopDate: null,
     source: 'local',
@@ -80,12 +77,6 @@ describe('resolvePrincipal', () => {
     expect(p.capabilities).toContain('audit.read');
     expect(p.capabilities).toContain('template.manage_all');
     expect(p.source).toBe('local');
-  });
-
-  it('a bygger row that names an org unit (older version) still grants template.manage only', async () => {
-    rowsRef.rows = [row({ roleKey: 'bygger', scopeOrgUnitUuid: OU, includeDescendants: false })];
-    const p = await resolvePrincipal('u1');
-    expect(p.capabilities).toEqual(['template.use', 'template.manage']);
   });
 
   it('a disabled directory user yields a disabled principal without roles', async () => {
@@ -141,8 +132,6 @@ const NOW = new Date('2026-01-10T12:00:00.000Z');
 const ago = (seconds: number) => new Date(NOW.getTime() - seconds * 1000);
 const r = (source: string, roleKey: string, syncedAt: Date | null | undefined): AssignmentSourceRow => ({
   roleKey,
-  scopeOrgUnitUuid: null,
-  includeDescendants: true,
   source,
   syncedAt,
 });

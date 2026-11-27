@@ -175,11 +175,6 @@ export const roleAssignments = pgTable(
       .references(() => directoryUsers.uuid, { onDelete: 'cascade' }),
     // Free text on purpose: unknown keys synced from Rollekatalog are ignored by the resolver.
     roleKey: text('role_key').notNull(),
-    // NULL = no org-unit scope (global only for roles that allow it; see authz/capabilities.ts).
-    scopeOrgUnitUuid: uuid('scope_org_unit_uuid').references(() => orgUnits.uuid, {
-      onDelete: 'cascade',
-    }),
-    includeDescendants: boolean('include_descendants').notNull().default(true),
     source: text('source').notNull(),
     startDate: timestamp('start_date', { withTimezone: true }),
     stopDate: timestamp('stop_date', { withTimezone: true }),
@@ -188,13 +183,8 @@ export const roleAssignments = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    // NULLS NOT DISTINCT: two global grants of the same role would otherwise both be allowed.
-    unique('role_assignments_user_role_scope_source_unique')
-      .on(t.directoryUserUuid, t.roleKey, t.scopeOrgUnitUuid, t.source)
-      .nullsNotDistinct(),
-    // The unique constraint above already leads with directory_user_uuid (user lookups).
-    // This one covers scope lookups and the ON DELETE CASCADE scan from org_units.
-    index('role_assignments_scope_idx').on(t.scopeOrgUnitUuid),
+    // One grant per person, role and source; it also serves the per-person lookups.
+    unique('role_assignments_user_role_source_unique').on(t.directoryUserUuid, t.roleKey, t.source),
     check('role_assignments_source_check', sourceIn('source')),
     check(
       'role_assignments_dates_check',

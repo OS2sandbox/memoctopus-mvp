@@ -49,38 +49,14 @@ function respondBy(rules: Array<[needle: string, rows: Array<Record<string, unkn
 }
 
 describe('validateGrantShape', () => {
-  const base = { scopeOrgUnitUuid: null, startDate: null, stopDate: null };
+  const base = { startDate: null, stopDate: null };
 
   it('rejects an unknown role key', () => {
     expect(() => validateGrantShape({ ...base, roleKey: 'tt-god' })).toThrow(ValidationError);
   });
 
-  it('forbids a scope on bruger', () => {
-    expect(() => validateGrantShape({ ...base, roleKey: 'bruger', scopeOrgUnitUuid: U1 })).toThrow(/begrænses/);
-    expect(validateGrantShape({ ...base, roleKey: 'bruger' })).toBe('bruger');
-  });
-
-  it('allows bygger without a unit, and refuses it with one (no role is tied to org units)', () => {
-    expect(validateGrantShape({ ...base, roleKey: 'bygger' })).toBe('bygger');
-    expect(() => validateGrantShape({ ...base, roleKey: 'bygger', scopeOrgUnitUuid: U1 })).toThrow(
-      expect.objectContaining({ code: 'scope_forbidden' }),
-    );
-    expect(() => validateGrantShape({ ...base, roleKey: 'bruger', scopeOrgUnitUuid: U1 })).toThrow(
-      expect.objectContaining({ code: 'scope_forbidden' }),
-    );
-  });
-
-  it('forbids a scope on admin: its access.manage/sync.run cannot be narrowed to a unit', () => {
-    expect(validateGrantShape({ ...base, roleKey: 'admin' })).toBe('admin');
-    expect(() => validateGrantShape({ ...base, roleKey: 'admin', scopeOrgUnitUuid: U1 })).toThrow(
-      expect.objectContaining({ code: 'scope_forbidden' }),
-    );
-  });
-
-  it('rejects a malformed scope uuid as well', () => {
-    expect(() => validateGrantShape({ ...base, roleKey: 'bygger', scopeOrgUnitUuid: 'nope' })).toThrow(
-      ValidationError,
-    );
+  it('accepts each known role', () => {
+    for (const role of ['bruger', 'bygger', 'admin']) expect(validateGrantShape({ ...base, roleKey: role })).toBe(role);
   });
 
   it('rejects stop <= start and invalid dates', () => {
@@ -145,9 +121,6 @@ describe('grantRole', () => {
   const assignmentRow = {
     assignment_id: ASG,
     role_key: 'admin',
-    scope_org_unit_uuid: null,
-    scope_name: null,
-    include_descendants: true,
     start_date: null,
     stop_date: null,
     assignment_source: 'local',
@@ -165,9 +138,9 @@ describe('grantRole', () => {
 
   it('links by app_user_id (never email), inserts a local row inside the transaction, without an audit event', async () => {
     const { runner, calls } = makeFakeRunner(happy());
-    const view = await grantRole({ ...input, scopeOrgUnitUuid: null }, runner);
+    const view = await grantRole(input, runner);
 
-    expect(view).toMatchObject({ id: ASG, roleKey: 'admin', source: 'local', scopeOrgUnitUuid: null });
+    expect(view).toMatchObject({ id: ASG, roleKey: 'admin', source: 'local' });
     const sqls = calls.map((c) => c.sql).join('\n');
     expect(sqls).not.toMatch(/lower\(email\)|email =/i);
     expect(calls.every((c) => c.tx)).toBe(true);
@@ -177,14 +150,6 @@ describe('grantRole', () => {
     expect(insert.params).toEqual([DIR, 'admin', null, null, 'admin-1']);
 
     expect(recordEvent).not.toHaveBeenCalled();
-  });
-
-  it('refuses a grant that names an org unit before any query', async () => {
-    const { runner, calls } = makeFakeRunner(happy());
-    await expect(grantRole({ ...input, roleKey: 'bygger', scopeOrgUnitUuid: U1 }, runner)).rejects.toMatchObject({
-      code: 'scope_forbidden',
-    });
-    expect(calls).toHaveLength(0);
   });
 
   it('404 for an unknown user, before any write', async () => {
@@ -234,7 +199,6 @@ describe('revokeAssignment', () => {
     role_key: 'admin',
     source: 'local',
     directory_user_uuid: DIR,
-    scope_org_unit_uuid: null,
     app_user_id: 'admin-1',
     active: true,
     ...over,
@@ -293,18 +257,6 @@ describe('revokeAssignment', () => {
     const { runner, sqls } = makeFakeRunner(responder(row({ active: false }), 0));
     await revokeAssignment(ASG, 'admin-1', runner);
     expect(sqls().some((s) => s.includes('count(*)'))).toBe(false);
-  });
-
-  it('does not apply the admin guard to a scoped (non-global) admin row: it grants no access.manage', async () => {
-    const { runner, sqls } = makeFakeRunner(responder(row({ scope_org_unit_uuid: U1 }), 0));
-    await revokeAssignment(ASG, 'admin-1', runner);
-    expect(sqls().some((s) => s.includes('count(*)'))).toBe(false);
-  });
-
-  it('counts only GLOBAL administrators as "another admin"', async () => {
-    const { runner, calls } = makeFakeRunner(responder(row(), 1));
-    await revokeAssignment(ASG, 'admin-1', runner);
-    expect(calls.find((c) => c.sql.includes('count(*)::int'))!.sql).toContain('ra.scope_org_unit_uuid IS NULL');
   });
 
   it('does not apply the admin guard to other roles', async () => {
@@ -462,12 +414,11 @@ describe('org units', () => {
   });
 
   describe('deleteOrgUnit', () => {
-    const run = (over: { source?: string; children?: boolean; assigned?: boolean; exists?: boolean; targeted?: boolean }) =>
+    const run = (over: { source?: string; children?: boolean; exists?: boolean; targeted?: boolean }) =>
       makeFakeRunner(
         respondBy([
           ['SELECT source FROM public.org_units', over.exists === false ? [] : [{ source: over.source ?? 'local' }]],
           ['WHERE parent_uuid', over.children ? [{ x: 1 }] : []],
-          ['WHERE scope_org_unit_uuid', over.assigned ? [{ x: 1 }] : []],
           ['FROM public.central_template_targets', over.targeted ? [{ x: 1 }] : []],
         ]),
       );
@@ -481,7 +432,7 @@ describe('org units', () => {
       expect(calls.some((c) => c.sql.startsWith('DELETE'))).toBe(false);
     });
 
-    it('deletes a leaf without assignments', async () => {
+    it('deletes a leaf that no template targets', async () => {
       const { runner, calls } = run({});
       await deleteOrgUnit(U1, 'a', runner);
       expect(calls.some((c) => c.sql.startsWith('DELETE FROM public.org_units'))).toBe(true);
@@ -493,12 +444,6 @@ describe('org units', () => {
     it('409 when it has children', async () => {
       const { runner, calls } = run({ children: true });
       await expect(deleteOrgUnit(U1, 'a', runner)).rejects.toMatchObject({ code: 'has_children' });
-      expect(calls.some((c) => c.sql.startsWith('DELETE'))).toBe(false);
-    });
-
-    it('409 when role assignments are scoped to it (the FK would cascade-delete them)', async () => {
-      const { runner, calls } = run({ assigned: true });
-      await expect(deleteOrgUnit(U1, 'a', runner)).rejects.toMatchObject({ code: 'has_role_assignments' });
       expect(calls.some((c) => c.sql.startsWith('DELETE'))).toBe(false);
     });
 
@@ -565,8 +510,8 @@ describe('org units', () => {
 describe('listing', () => {
   it('listAppUsersWithRoles groups role rows per user and caps limit, escaping LIKE wildcards', async () => {
     const { runner, calls } = makeFakeRunner(() => [
-      { id: 'u1', name: 'Anna', email: 'a@x.dk', directory_user_uuid: DIR, disabled: false, assignment_id: ASG, role_key: 'admin', scope_org_unit_uuid: null, scope_name: null, include_descendants: true, start_date: null, stop_date: new Date('2030-01-01T00:00:00Z'), assignment_source: 'local', active: true },
-      { id: 'u1', name: 'Anna', email: 'a@x.dk', directory_user_uuid: DIR, disabled: false, assignment_id: U1, role_key: 'bruger', scope_org_unit_uuid: null, scope_name: null, include_descendants: true, start_date: null, stop_date: null, assignment_source: 'local', active: true },
+      { id: 'u1', name: 'Anna', email: 'a@x.dk', directory_user_uuid: DIR, disabled: false, assignment_id: ASG, role_key: 'admin', start_date: null, stop_date: new Date('2030-01-01T00:00:00Z'), assignment_source: 'local', active: true },
+      { id: 'u1', name: 'Anna', email: 'a@x.dk', directory_user_uuid: DIR, disabled: false, assignment_id: U1, role_key: 'bruger', start_date: null, stop_date: null, assignment_source: 'local', active: true },
       { id: 'u2', name: 'Bo', email: 'b@x.dk', directory_user_uuid: null, disabled: false, assignment_id: null },
     ]);
     const { users, truncated } = await listAppUsersWithRoles({ q: '50%_x', limit: 99999 }, runner);

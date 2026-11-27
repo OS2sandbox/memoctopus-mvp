@@ -260,8 +260,8 @@ export async function applyClaimsLogin(
     for (const role of decision.roles) {
       await tx.query(
         `INSERT INTO public.role_assignments
-           (directory_user_uuid, role_key, scope_org_unit_uuid, include_descendants, source, synced_at, created_by_user_id)
-         VALUES ($1, $2, NULL, true, 'claims', now(), NULL)`,
+           (directory_user_uuid, role_key, source, synced_at, created_by_user_id)
+         VALUES ($1, $2, 'claims', now(), NULL)`,
         [directoryUuid, role],
       );
     }

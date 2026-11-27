@@ -80,7 +80,7 @@ async function main() {
   const rolesInDb = async (email: string) =>
     (
       await db.query(
-        `select ra.role_key, ra.source, ra.scope_org_unit_uuid, ra.synced_at, du.source as dir_source
+        `select ra.role_key, ra.source, ra.synced_at, du.source as dir_source
            from public.role_assignments ra
            join public.directory_users du on du.uuid = ra.directory_user_uuid
            join public.users u on u.id = du.app_user_id
@@ -104,7 +104,7 @@ async function main() {
   check('admin.a (claim referat-admin) is administrator, globally', meAdmin.json?.roles?.includes('admin') && meAdmin.json?.capabilities?.includes('audit.read'), brief(meAdmin));
   check('/api/me says source=claims, readOnly=true', meAdmin.json?.source === 'claims' && meAdmin.json?.readOnly === true);
   const adminRows = await rolesInDb('admin.a@example.dk');
-  check('one role row, source claims, no org unit, fresh', adminRows.length === 1 && adminRows[0].source === 'claims' && adminRows[0].scope_org_unit_uuid === null && Date.now() - new Date(adminRows[0].synced_at).getTime() < 60_000, JSON.stringify(adminRows));
+  check('one role row, source claims, fresh', adminRows.length === 1 && adminRows[0].source === 'claims' && Date.now() - new Date(adminRows[0].synced_at).getTime() < 60_000, JSON.stringify(adminRows));
   check('the directory row was created by the first claims login (source claims)', adminRows[0]?.dir_source === 'claims');
   check('role and groups that are in the catalogue are stored for the person', JSON.stringify(await externalOf('admin.a@example.dk')) === JSON.stringify(['group:G-Borgerservice', 'group:G-Okonomi', 'role:referat-admin']), JSON.stringify(await externalOf('admin.a@example.dk')));
   const session = (await db.query(`select extract(epoch from (s.expires_at - s.created_at)) as left_s from public.sessions s join public.users u on u.id = s.user_id where u.email = 'admin.a@example.dk' order by s.created_at desc limit 1`)).rows[0];

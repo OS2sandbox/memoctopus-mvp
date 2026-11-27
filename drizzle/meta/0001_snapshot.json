@@ -1,5 +1,5 @@
 {
-  "id": "fd67018d-4429-4757-9e3f-849163b24bc0",
+  "id": "93151c49-17b6-4d65-a925-5937b8b50a55",
   "prevId": "0039dfb7-0a47-4fcf-adbc-8a81925e5aa3",
   "version": "7",
   "dialect": "postgresql",
@@ -1351,19 +1351,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "scope_org_unit_uuid": {
-          "name": "scope_org_unit_uuid",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "include_descendants": {
-          "name": "include_descendants",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
         "source": {
           "name": "source",
           "type": "text",
@@ -1402,23 +1389,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "role_assignments_scope_idx": {
-          "name": "role_assignments_scope_idx",
-          "columns": [
-            {
-              "expression": "scope_org_unit_uuid",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "role_assignments_directory_user_uuid_directory_users_uuid_fk": {
           "name": "role_assignments_directory_user_uuid_directory_users_uuid_fk",
@@ -1432,30 +1403,16 @@
           ],
           "onDelete": "cascade",
           "onUpdate": "no action"
-        },
-        "role_assignments_scope_org_unit_uuid_org_units_uuid_fk": {
-          "name": "role_assignments_scope_org_unit_uuid_org_units_uuid_fk",
-          "tableFrom": "role_assignments",
-          "tableTo": "org_units",
-          "columnsFrom": [
-            "scope_org_unit_uuid"
-          ],
-          "columnsTo": [
-            "uuid"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
       "uniqueConstraints": {
-        "role_assignments_user_role_scope_source_unique": {
-          "name": "role_assignments_user_role_scope_source_unique",
-          "nullsNotDistinct": true,
+        "role_assignments_user_role_source_unique": {
+          "name": "role_assignments_user_role_source_unique",
+          "nullsNotDistinct": false,
           "columns": [
             "directory_user_uuid",
             "role_key",
-            "scope_org_unit_uuid",
             "source"
           ]
         }

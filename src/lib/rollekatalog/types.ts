@@ -122,5 +122,5 @@ export interface ScopeInput {
   globalRoles: readonly RoleKey[];
 }
 
-/** none = no role_assignments row (fail closed); global = one row with a NULL scope. */
+/** none = no role_assignments row (fail closed); global = one row. */
 export type DerivedScope = { kind: 'none' } | { kind: 'global' };

@@ -3,13 +3,12 @@ import { z } from 'zod';
 import { withAuthz } from '@/lib/authz/guard';
 import { grantRole } from '@/lib/authz/access-admin';
 import { parseJsonBody, respond } from '@/lib/authz/access-http';
-import { appUserIdSchema, isoDateSchema, roleKeySchema, uuidSchema } from '@/lib/authz/access-schemas';
+import { appUserIdSchema, isoDateSchema, roleKeySchema } from '@/lib/authz/access-schemas';
 
 const bodySchema = z
   .object({
     appUserId: appUserIdSchema,
     roleKey: roleKeySchema,
-    scopeOrgUnitUuid: uuidSchema.nullable().optional(),
     startDate: isoDateSchema.nullable().optional(),
     stopDate: isoDateSchema.nullable().optional(),
   })

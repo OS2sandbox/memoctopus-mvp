@@ -41,11 +41,8 @@ async function insertOrgUnit(c: Client, name: string, parent: string | null = nu
   return r.rows[0].uuid;
 }
 
-const grant = (c: Client, user: string, role: string, scope: string | null, source = 'local') =>
-  c.query(
-    `INSERT INTO role_assignments (directory_user_uuid, role_key, scope_org_unit_uuid, source) VALUES ($1, $2, $3, $4)`,
-    [user, role, scope, source],
-  );
+const grant = (c: Client, user: string, role: string, source = 'local') =>
+  c.query(`INSERT INTO role_assignments (directory_user_uuid, role_key, source) VALUES ($1, $2, $3)`, [user, role, source]);
 
 describe.skipIf(!hasPg)('central access migration (real Postgres)', () => {
   it('creates all central tables', () =>
@@ -96,29 +93,19 @@ describe.skipIf(!hasPg)('central access migration (real Postgres)', () => {
         await c.query(`SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1`, [schema])
       ).rows;
       const names = idx.map((x) => x.indexname);
-      // Redundant: the UNIQUE NULLS NOT DISTINCT constraint already leads with directory_user_uuid.
+      // Redundant: the unique constraint already leads with directory_user_uuid.
       expect(names).not.toContain('role_assignments_directory_user_idx');
       const def = (n: string) => idx.find((x) => x.indexname === n)?.indexdef ?? '';
       expect(def('org_unit_members_org_unit_idx')).toContain('(org_unit_uuid)');
-      expect(def('role_assignments_scope_idx')).toContain('(scope_org_unit_uuid)');
     }));
 
-  it('rejects a duplicate GLOBAL role assignment (NULLS NOT DISTINCT)', () =>
+  it('one grant per person, role and source', () =>
     withFreshSchema(async (c) => {
       const du = await insertDirectoryUser(c, 'a');
-      await grant(c, du, 'admin', null);
-      expect(await sqlState(grant(c, du, 'admin', null))).toBe(UNIQUE_VIOLATION);
-    }));
-
-  it('allows the same role with a different scope, source or role', () =>
-    withFreshSchema(async (c) => {
-      const du = await insertDirectoryUser(c, 'a');
-      const ou = await insertOrgUnit(c, 'Enhed');
-      await grant(c, du, 'admin', null);
-      await grant(c, du, 'admin', ou);
-      await grant(c, du, 'admin', null, 'rollekatalog');
-      await grant(c, du, 'bygger', null);
-      expect(await sqlState(grant(c, du, 'admin', ou))).toBe(UNIQUE_VIOLATION);
+      await grant(c, du, 'admin');
+      await grant(c, du, 'admin', 'rollekatalog');
+      await grant(c, du, 'bygger');
+      expect(await sqlState(grant(c, du, 'admin'))).toBe(UNIQUE_VIOLATION);
     }));
 
   it('rejects bad source / status vocabulary values', () =>
@@ -130,7 +117,7 @@ describe.skipIf(!hasPg)('central access migration (real Postgres)', () => {
       expect(await sqlState(c.query(`INSERT INTO org_units (name, source) VALUES ('x', 'ldap')`))).toBe(
         CHECK_VIOLATION,
       );
-      expect(await sqlState(grant(c, du, 'bruger', null, 'ldap'))).toBe(CHECK_VIOLATION);
+      expect(await sqlState(grant(c, du, 'bruger', 'ldap'))).toBe(CHECK_VIOLATION);
       expect(await sqlState(c.query(`INSERT INTO sync_runs (status) VALUES ('weird')`))).toBe(
         CHECK_VIOLATION,
       );
@@ -181,15 +168,16 @@ describe.skipIf(!hasPg)('central access migration (real Postgres)', () => {
       expect(r.rows).toEqual([{ app_user_id: null }]);
     }));
 
-  it('cascades: deleting a directory user or org unit removes its assignments and memberships', () =>
+  it('cascades: deleting an org unit removes its memberships, deleting a directory user its assignments', () =>
     withFreshSchema(async (c) => {
       const du = await insertDirectoryUser(c, 'a');
       const ou = await insertOrgUnit(c, 'Enhed');
       await c.query(`INSERT INTO org_unit_members (directory_user_uuid, org_unit_uuid) VALUES ($1, $2)`, [du, ou]);
-      await grant(c, du, 'bygger', ou);
+      await grant(c, du, 'bygger');
       await c.query(`DELETE FROM org_units WHERE uuid = $1`, [ou]);
-      expect((await c.query(`SELECT 1 FROM role_assignments`)).rowCount).toBe(0);
       expect((await c.query(`SELECT 1 FROM org_unit_members`)).rowCount).toBe(0);
+      await c.query(`DELETE FROM directory_users WHERE uuid = $1`, [du]);
+      expect((await c.query(`SELECT 1 FROM role_assignments`)).rowCount).toBe(0);
     }));
 
   it('external_identities is unique per (provider_id, subject)', () =>

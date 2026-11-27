@@ -47,8 +47,6 @@ function existingFrom(mirror: MirrorSet): ExistingMirror {
       id: `a${i}`,
       directoryUserUuid: a.directoryUserUuid,
       roleKey: a.roleKey,
-      scopeOrgUnitUuid: a.scopeOrgUnitUuid,
-      includeDescendants: a.includeDescendants,
     })),
     members: mirror.members.map((m) => ({ ...m })),
     extHolders: [],
@@ -105,7 +103,7 @@ describe('planMirror', () => {
     expect(plan.users).toEqual({ insert: [], update: [], disable: [], releaseExt: [] });
     expect(plan.orgUnits).toEqual({ insert: [], update: [] });
     expect(plan.members).toEqual({ insert: [], remove: [] });
-    expect(plan.assignments).toEqual({ insert: [], updateIncludeDescendants: [], remove: [] });
+    expect(plan.assignments).toEqual({ insert: [], remove: [] });
     expect(plan.counts).toMatchObject({ usersUpserted: 0, usersDisabled: 0, orgUnitsUpserted: 0, assignmentsUpserted: 0, assignmentsRemoved: 0 });
   });
 
@@ -152,23 +150,22 @@ describe('planMirror', () => {
     expect(plan.orgUnits).toEqual({ insert: [], update: [] });
   });
 
-  it('assignments: new rows insert, vanished rows are removed, a flipped descendants flag updates in place', () => {
+  it('assignments: new rows insert, vanished rows are removed', () => {
     const mirror = fixtureMirror();
     const existing = existingFrom(mirror);
     const [first, second, ...rest] = mirror.assignments;
     const fetched: MirrorSet = {
       ...mirror,
       assignments: [
+        second,
         ...rest,
-        { ...second, includeDescendants: !second.includeDescendants },
-        { directoryUserUuid: U(7), roleKey: 'bruger', scopeOrgUnitUuid: null, includeDescendants: true },
+        { directoryUserUuid: U(7), roleKey: 'bruger' },
       ],
     };
     const plan = planMirror(existing, fetched);
     expect(plan.assignments.remove).toEqual(['a0']); // `first` is gone
-    expect(plan.assignments.updateIncludeDescendants).toEqual([{ id: 'a1', includeDescendants: !second.includeDescendants }]);
     expect(plan.assignments.insert).toHaveLength(1);
-    expect(plan.counts).toMatchObject({ assignmentsUpserted: 2, assignmentsRemoved: 1 });
+    expect(plan.counts).toMatchObject({ assignmentsUpserted: 1, assignmentsRemoved: 1 });
     expect(first).toBeDefined();
     expect(plan.removal.assignments).toEqual({ removed: 1, base: 11 });
     // `first` is an elevated row (the fixture has 8 elevated rows and 3 bruger rows).
@@ -198,21 +195,9 @@ describe('planMirror', () => {
     expect(exceedsRemovalThreshold(1, 2, 30)).toBe(true);
     expect(exceedsRemovalThreshold(0, 2, 30)).toBe(false);
     expect(exceedsRemovalThreshold(2, 0, 30)).toBe(false);
-    const adminRow = { id: 'x', directoryUserUuid: U(1), roleKey: 'admin', scopeOrgUnitUuid: null, includeDescendants: true };
+    const adminRow = { id: 'x', directoryUserUuid: U(1), roleKey: 'admin' };
     const plan = planMirror({ ...EMPTY, assignments: [adminRow] }, { ...fixtureMirror(), assignments: [] });
     expect(plan.removal.elevatedAssignments).toEqual({ removed: 1, base: 1 });
-  });
-
-  it('a NULL scope and a real scope of the same role are different rows', () => {
-    const base = { directoryUserUuid: U(7), roleKey: 'bygger' as const, includeDescendants: true };
-    const mirror: MirrorSet = { ...fixtureMirror(), assignments: [{ ...base, scopeOrgUnitUuid: null }] };
-    const existing: ExistingMirror = {
-      ...EMPTY,
-      assignments: [{ id: 'x', directoryUserUuid: U(7), roleKey: 'bygger', scopeOrgUnitUuid: O(1), includeDescendants: true }],
-    };
-    const plan = planMirror(existing, mirror);
-    expect(plan.assignments.insert).toHaveLength(1);
-    expect(plan.assignments.remove).toEqual(['x']);
   });
 
   it('members are diffed in both directions', () => {

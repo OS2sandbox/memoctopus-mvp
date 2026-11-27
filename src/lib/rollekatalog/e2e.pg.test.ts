@@ -72,7 +72,7 @@ interface World {
   sync: (opts?: { force?: boolean }) => ReturnType<typeof runSync>;
   principalOf: (directoryUuid: string) => Promise<Principal>;
   /** The scope column of the person's mirrored rows (null = no org unit). */
-  scopesOf: (directoryUuid: string) => Promise<Array<string | null>>;
+  roleRowCount: (directoryUuid: string) => Promise<number>;
 }
 
 async function withWorld(fn: (w: World) => Promise<void>) {
@@ -101,10 +101,8 @@ async function withWorld(fn: (w: World) => Promise<void>) {
         await c.query('UPDATE directory_users SET app_user_id = $1 WHERE uuid = $2', [appUser, directoryUuid]);
         return resolvePrincipal(appUser);
       },
-      scopesOf: async (directoryUuid) =>
-        (await c.query('SELECT scope_org_unit_uuid FROM role_assignments WHERE directory_user_uuid = $1', [directoryUuid])).rows.map(
-          (r) => r.scope_org_unit_uuid,
-        ),
+      roleRowCount: async (directoryUuid) =>
+        (await c.query('SELECT count(*)::int AS n FROM role_assignments WHERE directory_user_uuid = $1', [directoryUuid])).rows[0].n,
     };
     await fn(world);
   });
@@ -120,8 +118,8 @@ describe.skipIf(!hasPg)('Rollekatalog sync -> principal (real Postgres)', () => 
       expect(jens.source).toBe('rollekatalog');
       expect(jens.roles).toEqual(['bruger', 'bygger']);
       expect(jens.capabilities).toEqual(['template.use', 'template.manage']);
-      // Byggere are not tied to org units: the constraint is not stored.
-      expect(await w.scopesOf(U(2))).toEqual([null]);
+      // Byggere are not tied to org units: one row, whatever the constraint.
+      expect(await w.roleRowCount(U(2))).toBe(1);
     }));
 
   it('every bygger counts, whatever its constraints: two units, an unknown unit, none (anne, lars, ole, ida)', () =>
@@ -133,7 +131,6 @@ describe.skipIf(!hasPg)('Rollekatalog sync -> principal (real Postgres)', () => 
         expect(p.capabilities, `user ${n}`).toContain('template.manage');
         expect(p.capabilities, `user ${n}`).not.toContain('template.manage_all');
         expect(p.capabilities, `user ${n}`).not.toContain('audit.read');
-        expect((await w.scopesOf(U(n))).every((s) => s === null), `user ${n}`).toBe(true);
       }
     }));
 
@@ -147,7 +144,6 @@ describe.skipIf(!hasPg)('Rollekatalog sync -> principal (real Postgres)', () => 
         expect(admin.capabilities).toEqual(
           expect.arrayContaining(['access.manage', 'sync.run', 'audit.export', 'template.manage', 'template.manage_all']),
         );
-        expect(await w.scopesOf(U(n))).toEqual([null]);
       }
     }));
 
@@ -226,7 +222,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync -> principal (real Postgres)', () => 
       });
       const moved = await w.sync();
       expect(moved.counts.assignmentsUpserted).toBe(0);
-      expect(await w.scopesOf(U(2))).toEqual([null]);
+      expect(await w.roleRowCount(U(2))).toBe(1);
 
       mock.setData({ roleAssignments: (d.roleAssignments as Array<{ userId: string }>).filter((a) => a.userId !== 'jens.t') });
       await w.sync();

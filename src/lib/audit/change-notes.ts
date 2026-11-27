@@ -6,7 +6,7 @@
 // the event already carries: from central_template_versions for the central templates, and from the
 // acting person's own skabelon_versions for a personal template edit. Nothing is copied into audit_events.
 //
-// Who sees it: whoever may read the audit event (audit.read, which is global-only; the CSV
+// Who sees it: whoever may read the audit event (audit.read, admin only; the CSV
 // additionally needs audit.export). A change note describes a change, it is not the
 // prompt; the prompt itself is never part of this lookup. A personal note is text the person wrote
 // in their own template history: it reaches log readers only through this lookup.

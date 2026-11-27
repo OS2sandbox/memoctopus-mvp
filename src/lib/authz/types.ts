@@ -31,8 +31,6 @@ export interface Principal {
 export interface RoleAssignmentRow {
   /** Deliberately a string: rows from the DB may hold keys we no longer know. */
   roleKey: string;
-  scopeOrgUnitUuid: string | null;
-  includeDescendants: boolean;
   startDate?: Date | null;
   stopDate?: Date | null;
 }

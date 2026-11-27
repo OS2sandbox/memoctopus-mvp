@@ -87,7 +87,6 @@ function GrantForm({
       json: {
         appUserId: user.id,
         roleKey,
-        scopeOrgUnitUuid: null,
         startDate: startDate || null,
         stopDate: stopDate || null,
       },

@@ -24,9 +24,6 @@ import { useOrgUnits } from './useOrgUnits';
 interface Assignment {
   id: string;
   roleKey: string;
-  scopeOrgUnitUuid: string | null;
-  scopeOrgUnitName: string | null;
-  includeDescendants: boolean;
   startDate: string | null;
   stopDate: string | null;
   source: string;
