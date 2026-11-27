@@ -297,6 +297,7 @@ the container. Note also that `.env.deploy.example`, not `.env.example`, is what
 | `OUTLOOK_ADDIN_ENABLED` | Opt-in (default off) for the Outlook add-in at `/outlook-addin/`. Needs `TEAMS_GRAPH_ENABLED` and a tenant-specific `MICROSOFT_TENANT_ID`; see docs/outlook-addin.md |
 | `OUTLOOK_ADDIN_ALLOWED_USERS` | Optional comma-separated e-mails; when set, the add-in's API refuses every other user (403 `not_allowed`). Empty = everyone |
 | `OUTLOOK_ADDIN_CLIENT_ID` | Optional second app registration for the add-in's sign-in (e.g. the one the admin center creates). Then the add-in sends that app's ID token and the user is matched by Entra object id. Empty = `MICROSOFT_CLIENT_ID` and its `access_as_user` API |
+| `TEAMS_INVITE_MAILBOX` | Optional shared mailbox (e.g. `os2taletiltekst@syddjurs.dk`) whose calendar is read app-only; inviting it to a Teams meeting arms that meeting. Needs `TEAMS_GRAPH_ENABLED`, a tenant-specific `MICROSOFT_TENANT_ID` and Exchange's "Application Calendars.Read" role scoped to that mailbox. Empty = off |
 | `OUTLOOK_ADDIN_ID` | Optional GUID for the add-in in the manifest (default: a fixed GUID). Set it only when two installs share one tenant |
 | `GRAPH_BASE_URL` | Microsoft Graph base URL (default `https://graph.microsoft.com/v1.0`). Only https on a Microsoft Graph host (national clouds) or localhost (the mock server) is accepted; anything else is ignored with a warning |
 | `TEAMS_SPOKEN_LANGUAGE` | Language Teams transcribes in (default `da-DK`) |
