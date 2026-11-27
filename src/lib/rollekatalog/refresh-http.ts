@@ -1,7 +1,7 @@
-// Maps the result of a Rollekatalog pull (user/organisation sync, role/group catalogue refresh) to an
-// HTTP response, shared by the cron routes and the admin buttons. Bodies carry only the status,
-// counters and short codes: never a key, a URL or data from Rollekatalog.
+// The HTTP answer for a Rollekatalog pull (cron routes and admin buttons): status, counters and
+// short codes only, never a key, a URL or data from Rollekatalog.
 import { NextResponse } from 'next/server';
+import { ROLLEKATALOG_ERROR_CODES } from './errors';
 
 interface RefreshResultLike {
   status: 'success' | 'already_running' | 'aborted' | 'error';
@@ -11,20 +11,9 @@ interface RefreshResultLike {
 }
 
 // Codes that mean the upstream (or its configuration) is at fault rather than this app.
-const UPSTREAM_CODES = new Set([
-  'not_configured',
-  'insecure_url',
-  'unauthorized',
-  'forbidden',
-  'not_found',
-  'timeout',
-  'network',
-  'server_error',
-  'invalid_response',
-  'too_large',
-]);
+const UPSTREAM_CODES: ReadonlySet<string> = new Set(ROLLEKATALOG_ERROR_CODES);
 
-export function refreshHttpStatus(result: RefreshResultLike): number {
+function refreshHttpStatus(result: RefreshResultLike): number {
   switch (result.status) {
     case 'success':
       return 200;

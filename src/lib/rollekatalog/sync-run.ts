@@ -1,7 +1,6 @@
-// The sync_runs table and the small SQL seam the sync uses. Kept apart from
-// sync.ts so the routes can read the latest run without pulling in the engine.
-// All SQL here is schema-qualified through SyncEnv.schema (a trusted constant),
-// so the gated Postgres lane can run the very same code in a throwaway schema.
+// The sync_runs table and the SQL seam of the sync (apart from sync.ts, so the routes can read the
+// latest run without the engine). SQL is schema-qualified through SyncEnv.schema, so the Postgres
+// test lane runs the very same code in a throwaway schema.
 import { safeLogError } from '@/lib/audit/safe-log';
 import type { ClientLike, SqlResult } from '@/lib/authz/pg-runner';
 import { pool } from '@/lib/db';
@@ -21,10 +20,9 @@ export function defaultSyncEnv(): SyncEnv {
     schema: 'public',
     connect: async () => {
       const client = await pool.connect();
-      // pg-pool drops its own 'error' listener while a client is checked out, and the lock
-      // connection sits idle through the HTTP fetches: without this a dropped connection
-      // (restart, failover, proxy timeout) is an uncaught exception that kills the server.
-      // The session lock went with the connection, so a lost client is destroyed, never pooled.
+      // pg-pool drops its own 'error' listener while a client is checked out, and the lock connection
+      // idles through the HTTP fetches: without this a dropped connection kills the server. A lost
+      // client (its session lock went with it) is destroyed, never pooled.
       let lost = false;
       const onError = (err: Error) => {
         lost = true;

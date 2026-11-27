@@ -1,11 +1,7 @@
-// The audit event for one Rollekatalog pull (user/organisation sync or role/group catalogue
-// refresh): integration.sync_run. Called by the four routes that start a run (the two cron routes
-// and the two admin buttons), so every run that actually ran leaves a trace, whether it applied,
-// was stopped by a guard (empty response, removal threshold) or failed.
-//
-// Only what the run already reports as numbers and short codes goes in: never a name, a person,
-// a role or group identifier, a key or a URL, and never who got or lost which role (rights changes
-// are not audited). A run that found another run holding the lock changed nothing and is not recorded.
+// integration.sync_run: one audit event per Rollekatalog pull that ran (sync or catalogue refresh),
+// recorded by the four routes that start one, whether it applied, was stopped by a guard or failed.
+// Counts and short codes only: never a name, person, role identifier, key or URL, and never who got
+// or lost which role. A run that found the lock held changed nothing and is not recorded.
 import { recordEvent, recordServerEvent } from '@/lib/audit/record';
 import { INTEGRATION_COUNT_KEYS } from '@/lib/audit/events/integration';
 import { CODE_RE } from '@/lib/audit/events/types';

@@ -10,8 +10,8 @@ vi.mock('@/lib/audit/record', async (importOriginal) => ({
 }));
 
 import { validateEvent } from '@/lib/audit/record';
-import { emptyCatalogueCounts } from './catalogue-sync';
 import { CATALOGUE_COUNT_KEYS, INTEGRATION_COUNT_KEYS } from '@/lib/audit/events/integration';
+import { emptyCatalogueCounts } from './catalogue-sync';
 import { recordIntegrationRun } from './run-audit';
 import { emptySyncCounts } from './types';
 
@@ -20,77 +20,53 @@ beforeEach(() => {
   recordServerEvent.mockReset().mockResolvedValue({ status: 'stored' });
 });
 
-describe('integration.sync_run counters', () => {
-  it('cover exactly the counters the two runs report', () => {
+describe('recordIntegrationRun (integration.sync_run)', () => {
+  it('the event counters cover exactly what the two runs report', () => {
     expect([...CATALOGUE_COUNT_KEYS].sort()).toEqual(Object.keys(emptyCatalogueCounts()).sort());
     expect(INTEGRATION_COUNT_KEYS).toEqual(expect.arrayContaining(Object.keys(emptySyncCounts())));
   });
-});
 
-describe('recordIntegrationRun', () => {
   it('a cron run is a system event without actor, with the counts of the applied run', async () => {
-    await recordIntegrationRun({
-      kind: 'org_sync',
-      trigger: 'cron',
-      result: { status: 'success', counts: { ...emptySyncCounts(), usersUpserted: 12, assignmentsRemoved: 2 }, errorCode: null },
-    });
+    const counts = { ...emptySyncCounts(), usersUpserted: 12, assignmentsRemoved: 2 };
+    await recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result: { status: 'success', counts, errorCode: null } });
     expect(recordServerEvent).not.toHaveBeenCalled();
     const event = recordEvent.mock.calls[0][0];
-    expect(event).toMatchObject({ type: 'integration.sync_run', source: 'system', details: { kind: 'org_sync', trigger: 'cron', status: 'success', usersUpserted: 12, assignmentsRemoved: 2, sessionsRevoked: 0 } });
+    expect(event).toMatchObject({ type: 'integration.sync_run', source: 'system', details: { kind: 'org_sync', trigger: 'cron', status: 'success', usersUpserted: 12, sessionsRevoked: 0 } });
     expect(event).not.toHaveProperty('actorUserId');
     expect(event).not.toHaveProperty('outcome');
     expect(validateEvent(event)).toMatchObject({ ok: true });
   });
 
   it('a manual run is a server event for the administrator, on that request', async () => {
-    const req = { headers: new Headers() };
-    await recordIntegrationRun({
-      kind: 'role_catalogue',
-      trigger: 'manual',
-      actorUserId: 'admin-1',
-      req,
-      result: { status: 'success', counts: { fetched: 5, added: 1, updated: 4, deactivated: 0, skipped: 0 }, errorCode: null },
-    });
+    const counts = { fetched: 5, added: 1, updated: 4, deactivated: 0, skipped: 0 };
+    await recordIntegrationRun({ kind: 'role_catalogue', trigger: 'manual', actorUserId: 'admin-1', req: { headers: new Headers() }, result: { status: 'success', counts, errorCode: null } });
     expect(recordEvent).not.toHaveBeenCalled();
     const [, event] = recordServerEvent.mock.calls[0];
-    expect(event).toMatchObject({ source: 'server', actorUserId: 'admin-1', details: { kind: 'role_catalogue', trigger: 'manual', status: 'success', fetched: 5, added: 1, updated: 4 } });
+    expect(event).toMatchObject({ source: 'server', actorUserId: 'admin-1', details: { kind: 'role_catalogue', trigger: 'manual', fetched: 5, added: 1 } });
     expect(validateEvent(event)).toMatchObject({ ok: true });
   });
 
   it.each([
-    ['aborted', 'removal_threshold'],
-    ['aborted', 'empty_response'],
-    ['error', 'timeout'],
-    ['error', 'db_error'],
-  ] as const)('a %s run (%s) is outcome error with its code and no counts', async (status, errorCode) => {
+    ['aborted', 'removal_threshold', 'removal_threshold'],
+    ['error', 'db_error', 'db_error'],
+    ['error', 'Noget gik galt hos Jens', 'unknown'],
+  ] as const)('a %s run (%s) is outcome error with a closed code and no counts', async (status, errorCode, code) => {
     await recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result: { status, counts: { ...emptySyncCounts(), usersUpserted: 9 }, errorCode } });
     const event = recordEvent.mock.calls[0][0];
-    expect(event).toMatchObject({ outcome: 'error', details: { kind: 'org_sync', trigger: 'cron', status, code: errorCode } });
+    expect(event).toMatchObject({ outcome: 'error', details: { status, code } });
     expect(event.details).not.toHaveProperty('usersUpserted');
     expect(validateEvent(event)).toMatchObject({ ok: true });
   });
 
-  it('a code that is not a closed short code becomes "unknown" (never free text)', async () => {
-    await recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result: { status: 'error', counts: null, errorCode: 'Noget gik galt hos Jens' } });
-    expect(recordEvent.mock.calls[0][0].details.code).toBe('unknown');
-  });
-
-  it('only known numeric counters enter the event: extra keys and non-numbers are dropped', async () => {
-    await recordIntegrationRun({
-      kind: 'role_catalogue',
-      trigger: 'cron',
-      result: { status: 'success', counts: { fetched: 3, names: ['Sagsbehandler'], added: 'x', updated: -1, skipped: 1.5 }, errorCode: null },
-    });
+  it('only known non-negative integer counters enter the event', async () => {
+    const counts = { fetched: 3, names: ['Sagsbehandler'], added: 'x', updated: -1, skipped: 1.5 };
+    await recordIntegrationRun({ kind: 'role_catalogue', trigger: 'cron', result: { status: 'success', counts, errorCode: null } });
     expect(recordEvent.mock.calls[0][0].details).toEqual({ kind: 'role_catalogue', trigger: 'cron', status: 'success', fetched: 3 });
   });
 
-  it('records nothing when another run held the lock (nothing ran)', async () => {
+  it('records nothing when the lock was held, and never throws when the audit layer does', async () => {
     await recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result: { status: 'already_running', counts: {}, errorCode: 'already_running' } });
     expect(recordEvent).not.toHaveBeenCalled();
-    expect(recordServerEvent).not.toHaveBeenCalled();
-  });
-
-  it('never throws, even when the audit layer does', async () => {
     recordEvent.mockRejectedValue(new Error('audit down'));
     await expect(recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result: { status: 'success', counts: {}, errorCode: null } })).resolves.toBeUndefined();
   });

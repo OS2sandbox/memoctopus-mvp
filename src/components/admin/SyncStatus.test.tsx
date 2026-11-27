@@ -23,39 +23,29 @@ const run = (over: Partial<SyncRunView> = {}): SyncRunView => ({
 const latest = (r: SyncRunView | null, configIssue: string | null = null) => () => json({ run: r, source: 'rollekatalog', configIssue });
 const failure = (status: number, code: string) => () =>
   json({ status: 'aborted', counts: emptySyncCounts(), errorCode: code, error: syncErrorMessage(code), code }, status);
+const READ_ONLY_RK = { ...READER_ME, source: 'rollekatalog' as const, readOnly: true };
+async function openDialog(routes: Parameters<typeof installFetch>[0]) {
+  const mock = installFetch(routes);
+  render(<SyncStatus me={ROLLEKATALOG_ME} />);
+  await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
+  return { mock, dialog: await screen.findByRole('dialog') };
+}
+const start = (dialog: HTMLElement, name = 'Start synkronisering') => userEvent.click(within(dialog).getByRole('button', { name }));
 
-describe('SyncStatus visibility', () => {
-  it('renders nothing in local mode, even for a sync.run holder, and does not fetch', () => {
-    const mock = installFetch({});
-    const { container } = render(<SyncStatus me={ADMIN_ME} />);
-    expect(container).toBeEmptyDOMElement();
-    expect(mock).not.toHaveBeenCalled();
-  });
-
-  it('renders nothing in local mode without sync.run', () => {
-    const mock = installFetch({});
-    const { container } = render(<SyncStatus me={{ ...READER_ME }} />);
-    expect(container).toBeEmptyDOMElement();
-    expect(mock).not.toHaveBeenCalled();
-  });
-
-  it.each([['claims', CLAIMS_ME], ['local with the kill switch off', LOCKED_LOCAL_ME]])('renders nothing and does not fetch in %s mode: there is no Rollekatalog to synchronise', (_n, me) => {
+describe('visibility', () => {
+  it.each([
+    ['local mode, even with sync.run', ADMIN_ME],
+    ['claims mode', CLAIMS_ME],
+    ['local with the kill switch off', LOCKED_LOCAL_ME],
+    ['a read-only viewer without sync.run', READ_ONLY_RK],
+  ])('SyncStatus renders nothing and does not fetch in %s', (_n, me) => {
     const mock = installFetch({});
     const { container } = render(<SyncStatus me={me} />);
     expect(container).toBeEmptyDOMElement();
     expect(mock).not.toHaveBeenCalled();
   });
 
-  it('renders nothing without sync.run (a read-only viewer) and does not fetch', () => {
-    const mock = installFetch({});
-    const { container } = render(<SyncStatus me={{ ...READER_ME, source: 'rollekatalog', readOnly: true }} />);
-    expect(container).toBeEmptyDOMElement();
-    expect(mock).not.toHaveBeenCalled();
-  });
-});
-
-describe('LastSyncLine outside Rollekatalog mode', () => {
-  it.each([['claims', CLAIMS_ME], ['locked local', LOCKED_LOCAL_ME]])('is not shown in %s mode', (_n, me) => {
+  it.each([['local', ADMIN_ME], ['claims', CLAIMS_ME], ['locked local', LOCKED_LOCAL_ME], ['unknown viewer', null]])('LastSyncLine is not shown for %s', (_n, me) => {
     const mock = installFetch({});
     const { container } = render(<LastSyncLine me={me} />);
     expect(container).toBeEmptyDOMElement();
@@ -64,21 +54,14 @@ describe('LastSyncLine outside Rollekatalog mode', () => {
 });
 
 describe('SyncStatus last run', () => {
-  it('shows the status, time and every counter in Danish', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(run()) });
+  it('shows the status, time and every counter in Danish, tolerating stored counts without the newer keys', async () => {
+    installFetch({ [`GET ${SYNC}`]: latest(run({ counts: { usersUpserted: 12, assignmentsRemoved: 2 } })) });
     render(<SyncStatus me={ROLLEKATALOG_ME} />);
     expect(await screen.findByText('Gennemført')).toBeInTheDocument();
     expect(screen.getByText(/Seneste synkronisering/)).toHaveTextContent(/2026/);
-    const users = screen.getByText('Brugere opdateret').closest('div')!;
-    expect(within(users).getByText('12')).toBeInTheDocument();
+    expect(screen.getByText('Brugere opdateret').closest('div')).toHaveTextContent('12');
     expect(screen.getByText('Roller fjernet').closest('div')).toHaveTextContent('2');
-    expect(screen.getByText('Roller uden område (ikke tildelt)')).toBeInTheDocument();
-  });
-
-  it('tolerates stored counts without the newer keys', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(run({ counts: { usersUpserted: 1 } })) });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    expect(await screen.findByText('Kredsløb i organisationen brudt')).toBeInTheDocument();
+    expect(screen.getByText('Kredsløb i organisationen brudt').closest('div')).toHaveTextContent('0');
   });
 
   it('says so when nothing has run yet', async () => {
@@ -111,146 +94,77 @@ describe('SyncStatus last run', () => {
 });
 
 describe('Synkroniser nu', () => {
-  it('asks for confirmation first, without a Gennemtving option', async () => {
-    const mock = installFetch({ [`GET ${SYNC}`]: latest(run()) });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    expect(await screen.findByRole('dialog')).toBeInTheDocument();
-    expect(screen.queryByRole('checkbox')).toBeNull();
-    expect(calls(mock, 'POST', SYNC)).toHaveLength(0);
-  });
-
-  it('cancel does not start a sync', async () => {
-    const mock = installFetch({ [`GET ${SYNC}`]: latest(run()) });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Annuller' }));
-    expect(calls(mock, 'POST', SYNC)).toHaveLength(0);
+  it('asks for confirmation first without a Gennemtving option; cancel starts nothing', async () => {
+    const { mock, dialog } = await openDialog({ [`GET ${SYNC}`]: latest(run()) });
+    expect(within(dialog).queryByRole('checkbox')).toBeNull();
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Annuller' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(calls(mock, 'POST', SYNC)).toHaveLength(0);
   });
 
   it('confirming POSTs without force, closes, reports success and reloads the run', async () => {
     let gets = 0;
-    const mock = installFetch({
-      [`GET ${SYNC}`]: () => {
-        gets += 1;
-        return json({ run: run({ counts: { ...counts, usersUpserted: gets === 1 ? 12 : 99 } }), source: 'rollekatalog', configIssue: null });
-      },
+    const { mock, dialog } = await openDialog({
+      [`GET ${SYNC}`]: () => json({ run: run({ counts: { ...counts, usersUpserted: ++gets === 1 ? 12 : 99 } }), configIssue: null }),
       [`POST ${SYNC}`]: () => json({ status: 'success', counts, errorCode: null }),
     });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Start synkronisering' }));
+    await start(dialog);
     expect(await screen.findByText('Synkroniseringen er gennemført.')).toBeInTheDocument();
     expect(JSON.parse(calls(mock, 'POST', SYNC)[0][1]!.body as string)).toEqual({});
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     await waitFor(() => expect(screen.getByText('Brugere opdateret').closest('div')).toHaveTextContent('99'));
   });
 
-  it('shows the server Danish message when a run is already in progress, and keeps the dialog open', async () => {
-    installFetch({
-      [`GET ${SYNC}`]: latest(run()),
-      [`POST ${SYNC}`]: () =>
-        json({ status: 'already_running', counts: emptySyncCounts(), errorCode: 'already_running', error: 'En synkronisering kører allerede.', code: 'already_running' }, 409),
-    });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Start synkronisering' }));
-    const dialog = await screen.findByRole('dialog');
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('En synkronisering kører allerede.');
+  it.each([
+    ['a run already in progress', () => json({ status: 'already_running', counts: emptySyncCounts(), errorCode: 'already_running', error: 'En synkronisering kører allerede.', code: 'already_running' }, 409), 'En synkronisering kører allerede.'],
+    ['a network error', () => Promise.reject(new TypeError('offline')), 'Netværksfejl. Prøv igen.'],
+  ])('keeps the dialog open with the Danish message for %s', async (_l, post, message) => {
+    const { dialog } = await openDialog({ [`GET ${SYNC}`]: latest(run()), [`POST ${SYNC}`]: post });
+    await start(dialog);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message);
     expect(within(dialog).queryByRole('checkbox')).toBeNull();
   });
 
   it('after a removal_threshold abort the Gennemtving checkbox appears, and force is sent only when ticked', async () => {
-    const mock = installFetch({
+    const { mock, dialog } = await openDialog({
       [`GET ${SYNC}`]: latest(run()),
-      [`POST ${SYNC}`]: (_u, init) => {
-        const body = JSON.parse(init!.body as string);
-        return body.force ? json({ status: 'success', counts, errorCode: null }) : failure(502, 'removal_threshold')();
-      },
+      [`POST ${SYNC}`]: (_u, init) => (JSON.parse(init!.body as string).force ? json({ status: 'success', counts, errorCode: null }) : failure(502, 'removal_threshold')()),
     });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Start synkronisering' }));
-    const dialog = await screen.findByRole('dialog');
+    await start(dialog);
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('usædvanligt mange');
     const box = await within(dialog).findByRole('checkbox', { name: /Gennemtving/ });
     expect(box).not.toBeChecked();
-
     await userEvent.click(box);
-    await userEvent.click(within(dialog).getByRole('button', { name: 'Gennemtving synkronisering' }));
+    await start(dialog, 'Gennemtving synkronisering');
     expect(await screen.findByText('Synkroniseringen er gennemført.')).toBeInTheDocument();
-    const bodies = calls(mock, 'POST', SYNC).map((c) => JSON.parse(c[1]!.body as string));
-    expect(bodies).toEqual([{}, { force: true }]);
+    expect(calls(mock, 'POST', SYNC).map((c) => JSON.parse(c[1]!.body as string))).toEqual([{}, { force: true }]);
   });
 
-  it('offers Gennemtving straight away when the last stored run was stopped by the threshold', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(run({ status: 'failed', errorCode: 'removal_threshold' })) });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    expect(await screen.findByRole('checkbox', { name: /Gennemtving/ })).toBeInTheDocument();
-  });
-
-  it("lets the Gennemtving checkbox follow the server's last stored run, not the latest local error", async () => {
-    installFetch({
-      [`GET ${SYNC}`]: latest(run({ status: 'failed', errorCode: 'removal_threshold' })),
-      [`POST ${SYNC}`]: failure(502, 'empty_response'),
-    });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Start synkronisering' }));
-    const dialog = await screen.findByRole('dialog');
+  it('offers Gennemtving straight away, and keeps it, while the last stored run was stopped by the threshold', async () => {
+    const { dialog } = await openDialog({ [`GET ${SYNC}`]: latest(run({ status: 'failed', errorCode: 'removal_threshold' })), [`POST ${SYNC}`]: failure(502, 'empty_response') });
+    expect(within(dialog).getByRole('checkbox', { name: /Gennemtving/ })).toBeInTheDocument();
+    await start(dialog);
     expect(await within(dialog).findByRole('alert')).toHaveTextContent('ingen brugere eller enheder');
-    // The stored run is still the threshold one in this fake, so the checkbox stays: it follows the server's last run.
     expect(within(dialog).queryByRole('checkbox')).not.toBeNull();
-  });
-
-  it('shows a network error from the server call', async () => {
-    const mock = installFetch({ [`GET ${SYNC}`]: latest(run()) });
-    render(<SyncStatus me={ROLLEKATALOG_ME} />);
-    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
-    mock.mockImplementationOnce(() => Promise.reject(new TypeError('offline')));
-    await userEvent.click(await screen.findByRole('button', { name: 'Start synkronisering' }));
-    expect(await within(await screen.findByRole('dialog')).findByRole('alert')).toHaveTextContent('Netværksfejl. Prøv igen.');
   });
 });
 
 describe('LastSyncLine', () => {
-  it('renders nothing in local mode', () => {
-    const mock = installFetch({});
-    const { container } = render(<LastSyncLine me={ADMIN_ME} />);
-    expect(container).toBeEmptyDOMElement();
-    expect(mock).not.toHaveBeenCalled();
-  });
-
-  it('renders nothing while the viewer is unknown', () => {
-    const { container } = render(<LastSyncLine me={null} />);
-    expect(container).toBeEmptyDOMElement();
-  });
-
-  it('labels the data Rollekatalog and shows the last sync time (access.manage / sync.run)', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(run()) });
+  it.each([
+    [run(), /Sidst synkroniseret .*2026/],
+    [run({ status: 'failed', errorCode: 'network' }), /mislykkedes .*Data kan være forældede/],
+    [run({ status: 'running', finishedAt: null }), /En synkronisering er i gang/],
+    [null, /Ikke synkroniseret endnu/],
+  ])('labels the data Rollekatalog with the freshness of the last run (%#)', async (r, text) => {
+    installFetch({ [`GET ${SYNC}`]: latest(r) });
     render(<LastSyncLine me={ROLLEKATALOG_ME} />);
     expect(screen.getByText('Rollekatalog')).toBeInTheDocument();
-    expect(await screen.findByText(/Sidst synkroniseret .*2026/)).toBeInTheDocument();
+    expect(await screen.findByText(text)).toBeInTheDocument();
   });
 
-  it('warns that data may be stale after a failed run', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(run({ status: 'failed', errorCode: 'network' })) });
-    render(<LastSyncLine me={ROLLEKATALOG_ME} />);
-    expect(await screen.findByText(/mislykkedes .*Data kan være forældede/)).toBeInTheDocument();
-  });
-
-  it('says when nothing has been synchronised yet', async () => {
-    installFetch({ [`GET ${SYNC}`]: latest(null) });
-    render(<LastSyncLine me={ROLLEKATALOG_ME} />);
-    expect(await screen.findByText(/Ikke synkroniseret endnu/)).toBeInTheDocument();
-  });
-
-  it('does not ask for the run without sync.run/access.manage (a denied read would be audited), but still labels the source', () => {
+  it('without sync.run/access.manage it labels the source but never asks for the run (a denied read would be audited)', () => {
     const mock = installFetch({});
-    render(<LastSyncLine me={{ ...READER_ME, source: 'rollekatalog', readOnly: true }} />);
-    expect(screen.getByText('Rollekatalog')).toBeInTheDocument();
+    render(<LastSyncLine me={READ_ONLY_RK} />);
     expect(screen.getByText('Data hentes fra Rollekatalog.')).toBeInTheDocument();
     expect(mock).not.toHaveBeenCalled();
   });

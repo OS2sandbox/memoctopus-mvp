@@ -7,11 +7,9 @@ import { runSync } from '@/lib/rollekatalog/sync';
 import { recordIntegrationRun } from '@/lib/rollekatalog/run-audit';
 import { syncResultResponse } from '@/lib/rollekatalog/sync-http';
 
-// Called by the operator's scheduler with INTERNAL_CRON_SECRET (the sync is
-// cron-driven, not an in-process timer, because that would run once per replica). The sync records its own
-// sync_runs row, and the run is one integration.sync_run audit event (counts and a code only). Never forced: only the admin
-// button may bypass the removal threshold. A scheduler that outlives its setup
-// (local mode, or no URL/keys) gets 409 and leaves no sync_runs row.
+// The sync for the operator's scheduler (INTERNAL_CRON_SECRET; a cron, not an in-process timer, which
+// would run once per replica). Never forced. Outside rollekatalog mode or without URL/keys: 409 and no
+// sync_runs row. A run that ran is one integration.sync_run audit event.
 export const POST = withHandler('internal/rollekatalog/sync POST', async (req: NextRequest) => {
   const denied = cronGuard(req);
   if (denied) return denied;

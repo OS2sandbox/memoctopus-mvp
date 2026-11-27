@@ -1,7 +1,5 @@
-// Read-only HTTP client for OS2rollekatalog. GET only (the app never calls the
-// write/assign endpoints), auth via the `ApiKey` header (never Authorization),
-// never logs anything, and every failure is a RollekatalogError carrying a short
-// code: no URL query, header, key or body can leak through an error.
+// Read-only HTTP client for OS2rollekatalog: GET only, auth via the `ApiKey` header (never
+// Authorization), never logs, and every failure is a RollekatalogError with a short code only.
 import {
   itSystemId as configuredItSystemId,
   maxResponseBytes,
@@ -26,41 +24,34 @@ import {
   type RkRoleAssignments,
 } from './schemas';
 
-export const API_KEY_HEADER = 'ApiKey';
+const API_KEY_HEADER = 'ApiKey';
 /** Retries after the first attempt (network, 5xx and 429 only; a timeout is never retried). */
 const MAX_RETRIES = 2;
 const BASE_BACKOFF_MS = 250;
 
+/** Test seams; each one replaces its environment setting (null = unset / that list not read). The URL is still validated. */
 export interface ClientOptions {
-  /** Test seam: replaces global fetch. */
   fetch?: typeof fetch;
-  /** Test seam: replaces ROLLEKATALOG_URL (still validated: https rule applies). */
   baseUrl?: string;
-  /** Test seam: replace the env keys. null forces "unset". */
   readKey?: string | null;
   orgKey?: string | null;
   itSystemId?: string;
   domain?: string | null;
-  /** Test seam: replace ROLLEKATALOG_ROLES_PATH / ROLLEKATALOG_ROLEGROUPS_PATH. null = that list is not read. */
   rolesPath?: string | null;
   roleGroupsPath?: string | null;
-  /** Deadline for ONE attempt, response body included. Default ROLLEKATALOG_TIMEOUT_MS (2 min). */
+  /** Deadline for ONE attempt, response body included. */
   timeoutMs?: number;
   maxBytes?: number;
   /** Retries after the first attempt, at most MAX_RETRIES. */
   retries?: number;
-  /** Base for the exponential backoff between attempts. */
   backoffMs?: number;
-  /** Test seam: replaces the real sleep. */
   sleep?: (ms: number) => Promise<void>;
 }
-
-type KeyKind = 'read' | 'org';
 
 interface RequestSpec {
   path: string;
   query?: Record<string, string | null | undefined>;
-  key: KeyKind;
+  key: 'read' | 'org';
 }
 
 const realSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -71,8 +62,7 @@ function statusToError(status: number): RollekatalogError {
   if (status === 404) return new RollekatalogError('not_found', status);
   // 429 is retried like a 5xx: the server asked us to slow down, not to give up.
   if (status >= 500 || status === 429) return new RollekatalogError('server_error', status);
-  // Other 4xx and any redirect: not something retrying would fix. Redirects are
-  // not followed, because a custom header such as ApiKey would be re-sent to the target.
+  // Other 4xx and any redirect (not followed: ApiKey would be re-sent to the target).
   return new RollekatalogError('invalid_response', status);
 }
 
@@ -113,25 +103,15 @@ export class RollekatalogClient {
     return resolved.url;
   }
 
-  private key(kind: KeyKind): string {
-    const k =
-      kind === 'read'
-        ? this.opts.readKey !== undefined
-          ? this.opts.readKey
-          : configuredReadKey()
-        : this.opts.orgKey !== undefined
-          ? this.opts.orgKey
-          : configuredOrgKey();
+  /** The option when given (null included), else the environment setting. */
+  private opt<K extends keyof ClientOptions>(name: K, fromEnv: () => ClientOptions[K]): ClientOptions[K] {
+    return this.opts[name] !== undefined ? this.opts[name] : fromEnv();
+  }
+
+  private key(kind: 'read' | 'org'): string {
+    const k = kind === 'read' ? this.opt('readKey', configuredReadKey) : this.opt('orgKey', configuredOrgKey);
     if (!k) throw new RollekatalogError('not_configured');
     return k;
-  }
-
-  private system(): string {
-    return this.opts.itSystemId ?? configuredItSystemId();
-  }
-
-  private domain(): string | null {
-    return this.opts.domain !== undefined ? this.opts.domain : rollekatalogDomain();
   }
 
   // The timer is armed before fetch and cleared only after the body is read, so the
@@ -211,8 +191,8 @@ export class RollekatalogClient {
   /** READ key. Effective assignments with resolved constraint values for our IT system. */
   async getRoleAssignments(): Promise<RkRoleAssignments> {
     const data = await this.request({
-      path: `/api/read/itsystem/roleAssignmentsWithContraints/${encodeURIComponent(this.system())}`,
-      query: { domain: this.domain() },
+      path: `/api/read/itsystem/roleAssignmentsWithContraints/${encodeURIComponent(this.opts.itSystemId ?? configuredItSystemId())}`,
+      query: { domain: this.opt('domain', rollekatalogDomain) },
       key: 'read',
     });
     return parseOrThrow(roleAssignmentsSchema, data);
@@ -223,8 +203,8 @@ export class RollekatalogClient {
    * (see schemas.ts). The paths are configurable and unverified against a live instance.
    */
   async getRoleCatalogue(): Promise<RkRoleCatalogue> {
-    const rolesAt = this.opts.rolesPath !== undefined ? this.opts.rolesPath : configuredRolesPath();
-    const groupsAt = this.opts.roleGroupsPath !== undefined ? this.opts.roleGroupsPath : configuredRoleGroupsPath();
+    const rolesAt = this.opt('rolesPath', configuredRolesPath);
+    const groupsAt = this.opt('roleGroupsPath', configuredRoleGroupsPath);
     const empty: RkCatalogue = { entries: [], skipped: 0 };
     // Sequential: both are plain lists, but there is no reason to double the load on the server.
     const roles = rolesAt

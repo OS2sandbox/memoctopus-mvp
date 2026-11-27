@@ -1,7 +1,6 @@
-// Short, closed error codes for everything the Rollekatalog client can fail with.
-// The error carries ONLY the code (and the HTTP status when there was one): never
-// a URL with its query string, a header, a key or a response body, because those
-// can hold secrets or personal data and errors end up in logs and audit rows.
+// Short, closed error codes for everything the Rollekatalog client can fail with. The error
+// carries ONLY the code (and the HTTP status): never a URL, header, key or response body, which
+// can hold secrets or personal data and would end up in logs and audit rows.
 
 export const ROLLEKATALOG_ERROR_CODES = [
   'not_configured',
@@ -30,11 +29,7 @@ export class RollekatalogError extends Error {
   }
 }
 
-function isRollekatalogError(err: unknown): err is RollekatalogError {
-  return err instanceof RollekatalogError;
-}
-
 /** The short code for any thrown value; 'unexpected' for anything that is not a RollekatalogError. */
 export function errorCodeOf(err: unknown): RollekatalogErrorCode | 'unexpected' {
-  return isRollekatalogError(err) ? err.code : 'unexpected';
+  return err instanceof RollekatalogError ? err.code : 'unexpected';
 }

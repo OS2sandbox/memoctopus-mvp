@@ -34,18 +34,8 @@ export interface MirrorAssignment {
   roleKey: RoleKey;
 }
 
-type MapperStats = Pick<
-  SyncCounts,
-  | 'orgUnitsOrphaned'
-  | 'orgUnitCyclesBroken'
-  | 'assignmentsIgnoredRole'
-  | 'assignmentsSkippedUnknownUser'
-  | 'assignmentsWithoutScope'
-  | 'usersSkippedInvalid'
-  | 'orgUnitsSkippedInvalid'
-  | 'assignmentRowsSkippedInvalid'
-  | 'membershipsSkippedInvalid'
->;
+/** Every counter except the ones only the write plan knows. */
+type MapperStats = Omit<SyncCounts, 'usersUpserted' | 'usersDisabled' | 'sessionsRevoked' | 'orgUnitsUpserted' | 'assignmentsUpserted' | 'assignmentsRemoved'>;
 
 export interface MirrorSet {
   users: MirrorUser[];
@@ -79,14 +69,7 @@ function mapUsers(org: RkOrganisation): MirrorUser[] {
     // ext_uuid is UNIQUE: a repeated one would abort the whole sync, so only the first user keeps it.
     const extUuid = u.extUuid && !seenExt.has(u.extUuid) ? u.extUuid : null;
     if (extUuid) seenExt.add(extUuid);
-    users.push({
-      uuid: u.uuid,
-      extUuid,
-      extUserId: u.userId,
-      name: u.name,
-      email: u.email,
-      disabled: u.disabled,
-    });
+    users.push({ uuid: u.uuid, extUuid, extUserId: u.userId, name: u.name, email: u.email, disabled: u.disabled });
   }
   return users;
 }
@@ -109,11 +92,7 @@ function mapOrgUnits(org: RkOrganisation): { units: MirrorOrgUnit[]; orphaned: n
       parent = null;
       orphaned++;
     }
-    byUuid.set(u.uuid, {
-      uuid: u.uuid,
-      name: u.name,
-      parentUuid: parent,
-    });
+    byUuid.set(u.uuid, { uuid: u.uuid, name: u.name, parentUuid: parent });
   }
 
   // Cycle breaking: walk up from each unit; a node met again on the same walk closes a cycle.
@@ -233,14 +212,10 @@ function mapAssignments(
   for (const g of [...groups.values()].sort((a, b) => cmp(`${a.user}|${a.role}`, `${b.user}|${b.role}`))) {
     // Already counted under assignmentRowsSkippedInvalid (the bad entry itself).
     if (poisoned.has(`${g.user}|${g.role}`)) continue;
-    const scope = deriveScope({
-      roleKey: g.role,
-      constraints: g.constraints,
-      hasUnrecognisedConstraints: g.hasUnrecognisedConstraints,
-      globalRoles: config.globalRoles,
-    });
-    if (scope.kind === 'none') withoutScope++;
-    else rows.push({ directoryUserUuid: g.user, roleKey: g.role });
+    const { user, role, constraints, hasUnrecognisedConstraints } = g;
+    if (deriveScope({ roleKey: role, constraints, hasUnrecognisedConstraints, globalRoles: config.globalRoles })) {
+      rows.push({ directoryUserUuid: user, roleKey: role });
+    } else withoutScope++;
   }
   return { rows, ignoredRole, skippedUnknownUser, withoutScope };
 }

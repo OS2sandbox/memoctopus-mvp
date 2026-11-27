@@ -1,33 +1,19 @@
-// Rollekatalog integration settings. Read from process.env at CALL time (same
-// idiom as src/lib/auth/providers.ts) so an operator can change .env and restart
-// without a rebuild. Never NEXT_PUBLIC_*. Nothing here throws: an invalid value
-// falls back to the safe default so a typo cannot take the app down. The one
-// exception to "typos fall back" is ACCESS_SOURCE (src/lib/authz/config.ts), which
-// is the mode switch itself and throws ConfigError when invalid; every Rollekatalog
-// entry point (sync routes, directory match, principal) checks it first.
+// Rollekatalog integration settings, read from process.env at CALL time (a restart is enough,
+// never NEXT_PUBLIC_*). Nothing here throws: an invalid value falls back to the safe default.
+// (ACCESS_SOURCE, the mode switch itself, does throw: src/lib/authz/config.ts.)
 import { ROLE_KEYS, type RoleKey } from '@/lib/authz/types';
 import { isLoopbackHost } from '@/lib/net/url-policy';
 
 type UserIdTransform = 'none' | 'strip-upn-domain';
 
 const DEFAULT_ITSYSTEM_ID = 'os2taletiltekst';
-/**
- * Per attempt, body included. Every client call is a bulk call (organisation v3 can
- * be tens of MB and is synchronized on the Rollekatalog side), so the default is 2 minutes.
- */
+/** Per attempt, body included: every call is a bulk call (organisation v3 can be tens of MB). */
 const DEFAULT_TIMEOUT_MS = 120_000;
-/**
- * Upper bound. undici's default headersTimeout is 300 s: a longer ROLLEKATALOG_TIMEOUT_MS
- * could never be reached, the wait would end in a (retried) `network` error instead.
- */
+/** undici's default headersTimeout is 300 s: a longer timeout would end in a (retried) `network` error. */
 const MAX_TIMEOUT_MS = 300_000;
 const DEFAULT_SYNC_MAX_REMOVAL_PERCENT = 30;
 const DEFAULT_ROLE_STALE_MAX_SECONDS = 86_400;
-/**
- * Default response size cap for the bulk endpoints (organisation v3 carries every
- * user with positions and KLE lists). 64 MiB covers a very large municipality;
- * ROLLEKATALOG_MAX_RESPONSE_BYTES overrides it.
- */
+/** 64 MiB covers organisation v3 of a very large municipality. */
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 type RollekatalogConfigIssue = 'not_configured' | 'insecure_url';
@@ -52,11 +38,7 @@ function intInRange(name: string, fallback: number, min: number, max: number): n
 
 type RollekatalogUrl = { url: string; issue: null } | { url: null; issue: RollekatalogConfigIssue };
 
-/**
- * Validates a base URL: https, or http only for a loopback host or when
- * ROLLEKATALOG_ALLOW_HTTP=true, so an API key cannot travel in cleartext by accident.
- * Returns the URL without a trailing slash, or the reason it is unusable.
- */
+/** https, or http only for loopback or with ROLLEKATALOG_ALLOW_HTTP=true, so a key never travels in cleartext by accident. */
 export function validateRollekatalogUrl(raw: string): RollekatalogUrl {
   const value = raw.trim();
   if (!value) return { url: null, issue: 'not_configured' };
@@ -104,12 +86,9 @@ export function catalogueConfigIssue(): RollekatalogConfigIssue | null {
   return readKey() ? null : 'not_configured';
 }
 
-// The role/group catalogue endpoints (READ_ACCESS, GET only). Defaults are from the
-// OS2rollekatalog source (ReadOnlyApi.java: `/api/read/userroles/itsystems` lists every user
-// role with its identifier, `/api/read/rolegroups` every role group); NOT verified against a
-// live instance, so an operator can point them elsewhere. Only a path under /api/read/ is
-// accepted (nothing that could reach a write endpoint or another host); anything else, and an
-// unset variable, gives the default. `none` switches that list off.
+// The role/group catalogue endpoints (READ_ACCESS, GET only). Defaults from the OS2rollekatalog
+// source (ReadOnlyApi.java), not verified live. Only a path under /api/read/ is accepted (never a
+// write endpoint or another host); anything else, and unset, gives the default. `none` = not read.
 const DEFAULT_ROLES_PATH = '/api/read/userroles/itsystems';
 const DEFAULT_ROLEGROUPS_PATH = '/api/read/rolegroups';
 const READ_PATH_RE = /^\/api\/read\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+){0,3}$/;
@@ -119,7 +98,7 @@ function cataloguePath(name: string, fallback: string): string | null {
   if (v === '') return fallback;
   if (v.toLowerCase() === 'none') return null;
   if (READ_PATH_RE.test(v)) return v;
-  // Names the variable only, never the value (a path can carry an operator's typo or a secret).
+  // The variable's name only, never the value.
   console.warn(`[rollekatalog] ${name} is not an accepted read-API path; using the default`);
   return fallback;
 }
@@ -153,11 +132,7 @@ export function maxResponseBytes(): number {
   return intInRange('ROLLEKATALOG_MAX_RESPONSE_BYTES', DEFAULT_MAX_RESPONSE_BYTES, 1024, 512 * 1024 * 1024);
 }
 
-/**
- * Roles that Rollekatalog may grant; only the administrator role depends on it (bruger
- * and bygger are always granted). Default admin only. 'none' means no role. Unknown tokens are dropped; an
- * unset or empty variable gives the default.
- */
+/** ROLLEKATALOG_GLOBAL_ROLES: only admin depends on it. Default admin; 'none' = no role; unknown tokens are dropped. */
 export function globalRoles(): RoleKey[] {
   const raw = clean('ROLLEKATALOG_GLOBAL_ROLES').toLowerCase();
   if (!raw) return ['admin'];
@@ -182,32 +157,21 @@ export function directoryUserIdTransform(): UserIdTransform {
   return clean('DIRECTORY_USERID_TRANSFORM').toLowerCase() === 'strip-upn-domain' ? 'strip-upn-domain' : 'none';
 }
 
-/**
- * DIRECTORY_USERID_DOMAIN: the one UPN domain whose users may be matched when the
- * transform is strip-upn-domain. Lower-cased; a leading "@" is tolerated. A value
- * that is blank, contains whitespace or another "@" counts as not set.
- */
+/** DIRECTORY_USERID_DOMAIN, lower-cased, a leading "@" tolerated; blank, whitespace or another "@" = not set. */
 export function directoryUserIdDomain(): string {
   const v = clean('DIRECTORY_USERID_DOMAIN').toLowerCase().replace(/^@/, '');
   return v && !/[\s@]/.test(v) ? v : '';
 }
 
-/**
- * strip-upn-domain without a usable DIRECTORY_USERID_DOMAIN can never match, so the
- * mismatch must be visible. Not part of rollekatalogConfigIssue(): that one stops the
- * sync, and this setting only concerns login matching.
- */
+/** strip-upn-domain without a usable domain can never match; reported apart from rollekatalogConfigIssue (login matching only). */
 export function directoryConfigIssue(): 'userid_domain_missing' | null {
   return directoryUserIdTransform() === 'strip-upn-domain' && directoryUserIdDomain() === '' ? 'userid_domain_missing' : null;
 }
 
 /**
- * Applies DIRECTORY_USERID_TRANSFORM to a login identifier (e.g. a UPN) before it is
- * matched against ext_user_id. With strip-upn-domain the claim must be exactly
- * `<name>@<DIRECTORY_USERID_DOMAIN>` (domain compared case-insensitively, one "@", no
- * guest "#EXT#" marker); anything else, and any claim while the domain is not
- * configured, returns null = no match. Stripping unchecked would let a guest or a
- * self-edited "abc123@evil.example" take over the identity "abc123".
+ * DIRECTORY_USERID_TRANSFORM for a login identifier before it is matched against ext_user_id. With
+ * strip-upn-domain the claim must be exactly `<name>@<DIRECTORY_USERID_DOMAIN>` (one "@", no guest
+ * "#EXT#"), else null = no match: stripping unchecked would let "abc123@evil.example" become "abc123".
  */
 export function transformUserId(value: string): string | null {
   if (directoryUserIdTransform() !== 'strip-upn-domain') return value;

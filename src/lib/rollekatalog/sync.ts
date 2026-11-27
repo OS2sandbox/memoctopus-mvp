@@ -1,42 +1,20 @@
-// Full sync from Rollekatalog into the central mirror tables.
+// Full sync from Rollekatalog (a READ-ONLY authority) into the central mirror tables.
+// Everything is fetched first (a failed fetch never touches the mirror), then applied in ONE
+// transaction. Only source='rollekatalog' rows are written or deleted; source='local' rows and
+// the app_user_id link (owned by login matching) are never touched. A linked user left DISABLED
+// loses their better-auth sessions in the same transaction (idempotent, on every run).
 //
-// Rollekatalog is a READ-ONLY authority here: everything is fetched first (so a
-// failed or partial fetch can never touch the mirror), then applied in ONE
-// transaction (any failure rolls back, the mirror stays as it was). Only rows with
-// source='rollekatalog' are ever written or deleted; source='local' rows and the
-// app_user_id link (owned by login matching) are never touched.
-//
-// A linked user (directory_users.app_user_id) that is left DISABLED has their
-// better-auth sessions deleted in the same transaction, so existing cookies die at
-// once. The delete is idempotent and runs every time (it also catches a user who was
-// disabled earlier and got a session anyway); only source='rollekatalog' rows count.
-//
-// Safety nets, all fail-closed:
-//   - a non-blocking advisory lock: a concurrent run answers 'already_running'
-//   - empty-response guard: no users or no org units aborts ('empty_response')
-//   - too many invalid rows: more than max(3, 5 %) bad rows in one array fails the fetch
-//     ('invalid_response', see schemas.ts) before anything is written. Fewer bad rows are
-//     dropped and counted; a dropped user is simply absent, so it goes through the removal
-//     threshold like any other missing user.
-//   - removal threshold: disabling or deleting too much aborts ('removal_threshold')
-//     unless the admin forces it. Three ratios are checked: enabled users disabled, all
-//     mirrored assignments removed, and (separately, because bruger rows dominate the
-//     total) ELEVATED assignments (every role but bruger) removed.
-//
-// Every run leaves a sync_runs row (the status panel reads it). The routes that start a run also
-// record one integration.sync_run audit event (run-audit.ts): that the run happened, how it ended and
-// its counts, never who got or lost which role (rights changes are not audited).
-// Failures surface as short codes, never as messages (they could echo data).
+// Safety nets, all fail-closed: a non-blocking advisory lock ('already_running'); no users or no
+// org units aborts ('empty_response', even forced); too many invalid rows fail the fetch
+// ('invalid_response', schemas.ts); and unless forced, disabling or removing too much aborts
+// ('removal_threshold'), judged on enabled users, all assignments and, apart (bruger rows
+// dominate the total), ELEVATED assignments. Every run leaves a sync_runs row; failures are short
+// codes, never messages.
 import { createRunner, errorLabel, type SqlQueryable } from '@/lib/authz/pg-runner';
 import { createRollekatalogClient, type RollekatalogClient } from './client';
-import {
-  rollekatalogConfigIssue,
-  globalRoles,
-  syncMaxRemovalPercent,
-} from './config';
+import { rollekatalogConfigIssue, globalRoles, syncMaxRemovalPercent } from './config';
 import { errorCodeOf } from './errors';
-import { mapToMirror, type MirrorAssignment, type MirrorOrgUnit, type MirrorSet, type MirrorMember, type MirrorUser } from './mapper';
-import type { RkOrganisation, RkRoleAssignments } from './schemas';
+import { mapToMirror, type MapperInput, type MirrorAssignment, type MirrorOrgUnit, type MirrorSet, type MirrorMember, type MirrorUser } from './mapper';
 import {
   abandonStaleRuns,
   defaultSyncEnv,
@@ -51,85 +29,39 @@ import { emptySyncCounts, type RunSyncOptions, type SyncCounts, type SyncResult 
 
 // ─── Planning (pure) ───────────────────────────────────────────────────────
 
-interface ExistingUser {
-  uuid: string;
-  extUuid: string | null;
-  extUserId: string | null;
-  name: string;
-  email: string | null;
-  disabled: boolean;
-}
-interface ExistingOrgUnit {
-  uuid: string;
-  name: string;
-  parentUuid: string | null;
-}
-interface ExistingAssignment {
-  id: string;
-  directoryUserUuid: string;
-  roleKey: string;
-}
-/** A directory row (any source) that holds the ext_uuid of a user in this fetch. */
-interface ExtHolder {
-  uuid: string;
-  extUuid: string;
-  source: string;
-}
-
 /** What is in the mirror now, restricted to source='rollekatalog' data. */
 export interface ExistingMirror {
-  users: ExistingUser[];
-  orgUnits: ExistingOrgUnit[];
-  assignments: ExistingAssignment[];
+  users: MirrorUser[];
+  orgUnits: MirrorOrgUnit[];
+  assignments: Array<{ id: string; directoryUserUuid: string; roleKey: string }>;
   members: MirrorMember[];
-  extHolders: ExtHolder[];
+  /** Directory rows (any source) that hold the ext_uuid of a user in this fetch. */
+  extHolders: Array<{ uuid: string; extUuid: string; source: string }>;
 }
 
 interface MirrorPlan {
   users: { insert: MirrorUser[]; update: MirrorUser[]; disable: string[]; releaseExt: string[] };
   orgUnits: { insert: MirrorOrgUnit[]; update: MirrorOrgUnit[] };
   members: { insert: MirrorMember[]; remove: MirrorMember[] };
-  assignments: {
-    insert: MirrorAssignment[];
-    remove: string[];
-  };
+  assignments: { insert: MirrorAssignment[]; remove: string[] };
   counts: SyncCounts;
-  /** What a guard compares against the percentage: how much would be taken away, out of how much there is. */
-  removal: {
-    users: { removed: number; base: number };
-    assignments: { removed: number; base: number };
-    /**
-     * Assignments of every role except the baseline bruger. The total above is dominated by
-     * one bruger row per user, so losing most administrators would hide in it.
-     */
-    elevatedAssignments: { removed: number; base: number };
-  };
+  /** What the removal guard compares: how much would be taken away, out of how much there is. */
+  removal: Record<'users' | 'assignments' | 'elevatedAssignments', { removed: number; base: number }>;
 }
 
-/** The baseline role every enabled user holds; every other role is "elevated" for the removal guard. */
-const BASELINE_ROLE = 'bruger';
-const isElevated = (roleKey: string): boolean => roleKey !== BASELINE_ROLE;
+/** Every role but the baseline bruger, which dominates the total so that losing most administrators would hide in it. */
+const isElevated = (roleKey: string): boolean => roleKey !== 'bruger';
 
 const pairKey = (...parts: Array<string | null>): string => parts.map((p) => p ?? '\u0000').join('|');
 
 /** removed / base > percent, in integers. An empty base can lose nothing. */
 export function exceedsRemovalThreshold(removed: number, base: number, percent: number): boolean {
-  // Integer form of removed > floor(base * percent / 100) with base >= 1: on a small base
-  // (1-2 elevated rows) any removal beyond the allowance trips, so an admin has to force it.
+  // On a small base (1-2 elevated rows) any removal beyond the allowance trips: an admin has to force it.
   return base > 0 && removed * 100 > percent * base;
 }
 
 export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorPlan {
-  const counts = emptySyncCounts();
-  counts.orgUnitsOrphaned = mirror.stats.orgUnitsOrphaned;
-  counts.orgUnitCyclesBroken = mirror.stats.orgUnitCyclesBroken;
-  counts.assignmentsIgnoredRole = mirror.stats.assignmentsIgnoredRole;
-  counts.assignmentsSkippedUnknownUser = mirror.stats.assignmentsSkippedUnknownUser;
-  counts.assignmentsWithoutScope = mirror.stats.assignmentsWithoutScope;
-  counts.usersSkippedInvalid = mirror.stats.usersSkippedInvalid;
-  counts.orgUnitsSkippedInvalid = mirror.stats.orgUnitsSkippedInvalid;
-  counts.assignmentRowsSkippedInvalid = mirror.stats.assignmentRowsSkippedInvalid;
-  counts.membershipsSkippedInvalid = mirror.stats.membershipsSkippedInvalid;
+  const counts: SyncCounts = { ...emptySyncCounts(), ...mirror.stats };
 
   // ── users ──
   const fetchedUsers = new Set(mirror.users.map((u) => u.uuid));
@@ -234,17 +166,10 @@ class SyncAbort extends Error {
   }
 }
 
-/** The apply transaction failed (rolled back). Carries a short code only. */
-class SyncFailure extends Error {
-  constructor(readonly code: string) {
-    super(`sync failed: ${code}`);
-    this.name = 'SyncFailure';
-  }
-}
+/** The apply transaction failed and rolled back ('db_error'). */
+class SyncFailure extends Error {}
 
-const ORG_UNIT_CHUNK = 1000;
-
-function chunk<T>(items: readonly T[], size: number): T[][] {
+function chunk<T>(items: readonly T[], size = 1000): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
   return out;
@@ -252,64 +177,30 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
 
 async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: string[]): Promise<ExistingMirror> {
   const t = (name: string) => tbl(env, name);
+  type Rows<K extends keyof ExistingMirror> = ExistingMirror[K][number];
   // One statement at a time: a pg client does not support overlapping queries.
-  const users = await tx.query<{
-    uuid: string;
-    ext_uuid: string | null;
-    ext_user_id: string | null;
-    name: string;
-    email: string | null;
-    disabled: boolean;
-  }>(
-    `SELECT uuid::text AS uuid, ext_uuid::text AS ext_uuid, ext_user_id, name, email, disabled
+  const users = await tx.query<Rows<'users'>>(
+    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", ext_user_id AS "extUserId", name, email, disabled
        FROM ${t('directory_users')} WHERE source = 'rollekatalog'`,
   );
-  const units = await tx.query<{ uuid: string; name: string; parent_uuid: string | null }>(
-    `SELECT uuid::text AS uuid, name, parent_uuid::text AS parent_uuid
-       FROM ${t('org_units')} WHERE source = 'rollekatalog'`,
+  const orgUnits = await tx.query<Rows<'orgUnits'>>(
+    `SELECT uuid::text AS uuid, name, parent_uuid::text AS "parentUuid" FROM ${t('org_units')} WHERE source = 'rollekatalog'`,
   );
-  const assignments = await tx.query<{
-    id: string;
-    user_uuid: string;
-    role_key: string;
-  }>(
-    `SELECT id::text AS id, directory_user_uuid::text AS user_uuid, role_key
+  const assignments = await tx.query<Rows<'assignments'>>(
+    `SELECT id::text AS id, directory_user_uuid::text AS "directoryUserUuid", role_key AS "roleKey"
        FROM ${t('role_assignments')} WHERE source = 'rollekatalog'`,
   );
   // org_unit_members has no source column: a row is ours when its user is.
-  const members = await tx.query<{ u: string; o: string }>(
-    `SELECT m.directory_user_uuid::text AS u, m.org_unit_uuid::text AS o
-       FROM ${t('org_unit_members')} m
-       JOIN ${t('directory_users')} d ON d.uuid = m.directory_user_uuid
+  const members = await tx.query<Rows<'members'>>(
+    `SELECT m.directory_user_uuid::text AS "directoryUserUuid", m.org_unit_uuid::text AS "orgUnitUuid"
+       FROM ${t('org_unit_members')} m JOIN ${t('directory_users')} d ON d.uuid = m.directory_user_uuid
       WHERE d.source = 'rollekatalog'`,
   );
-  const holders = await tx.query<{ uuid: string; ext_uuid: string; source: string }>(
-    `SELECT uuid::text AS uuid, ext_uuid::text AS ext_uuid, source
-       FROM ${t('directory_users')} WHERE ext_uuid = ANY($1::uuid[])`,
+  const extHolders = await tx.query<Rows<'extHolders'>>(
+    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", source FROM ${t('directory_users')} WHERE ext_uuid = ANY($1::uuid[])`,
     [fetchedExtUuids],
   );
-  return {
-    users: users.rows.map((r) => ({
-      uuid: r.uuid,
-      extUuid: r.ext_uuid,
-      extUserId: r.ext_user_id,
-      name: r.name,
-      email: r.email,
-      disabled: r.disabled,
-    })),
-    orgUnits: units.rows.map((r) => ({
-      uuid: r.uuid,
-      name: r.name,
-      parentUuid: r.parent_uuid,
-    })),
-    assignments: assignments.rows.map((r) => ({
-      id: r.id,
-      directoryUserUuid: r.user_uuid,
-      roleKey: r.role_key,
-    })),
-    members: members.rows.map((r) => ({ directoryUserUuid: r.u, orgUnitUuid: r.o })),
-    extHolders: holders.rows.map((r) => ({ uuid: r.uuid, extUuid: r.ext_uuid, source: r.source })),
-  };
+  return { users: users.rows, orgUnits: orgUnits.rows, assignments: assignments.rows, members: members.rows, extHolders: extHolders.rows };
 }
 
 /** Returns how many sessions were deleted. */
@@ -373,7 +264,7 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
     rows.map((u) => u.name),
     rows.map((u) => u.parentUuid),
   ];
-  for (const rows of chunk(plan.orgUnits.insert, ORG_UNIT_CHUNK)) {
+  for (const rows of chunk(plan.orgUnits.insert)) {
     await tx.query(
       `INSERT INTO ${t('org_units')} (uuid, name, parent_uuid, source, synced_at)
        SELECT v.uuid, v.name, v.parent_uuid, 'rollekatalog', $4::timestamptz
@@ -382,7 +273,7 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
       [...unitCols(rows), now],
     );
   }
-  for (const rows of chunk(plan.orgUnits.update, ORG_UNIT_CHUNK)) {
+  for (const rows of chunk(plan.orgUnits.update)) {
     await tx.query(
       `UPDATE ${t('org_units')} o
           SET name = v.name, parent_uuid = v.parent_uuid, updated_at = $4::timestamptz
@@ -446,14 +337,8 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
   return revoked.rowCount ?? 0;
 }
 
-interface ApplyOptions {
-  force: boolean;
-  maxRemovalPercent: number;
-  now: Date;
-}
-
 /** Reads, plans, applies the guards and writes, all in one transaction. Throws SyncAbort (nothing written) or SyncFailure. */
-async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: ApplyOptions): Promise<SyncCounts> {
+async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: { force: boolean; maxRemovalPercent: number; now: Date }): Promise<SyncCounts> {
   const runner = createRunner({ query: (text, params) => queryOnce(env, text, params) }, () => env.connect());
   try {
     return await runner.transaction(async (tx) => {
@@ -480,7 +365,7 @@ async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: ApplyOptions):
   } catch (err) {
     if (err instanceof SyncAbort) throw err;
     console.warn(`[rollekatalog] sync apply failed (${errorLabel(err)})`);
-    throw new SyncFailure('db_error');
+    throw new SyncFailure();
   }
 }
 
@@ -488,13 +373,8 @@ async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: ApplyOptions):
 
 type SyncClient = Pick<RollekatalogClient, 'getOrganisation' | 'getRoleAssignments'>;
 
-interface Fetched {
-  organisation: RkOrganisation;
-  assignments: RkRoleAssignments;
-}
-
 /** Sequential on purpose: organisation v3 is a heavy, synchronized call on the Rollekatalog side. */
-async function fetchAll(client: SyncClient): Promise<Fetched> {
+async function fetchAll(client: SyncClient): Promise<MapperInput> {
   const organisation = await client.getOrganisation();
   // Checked before the other calls: an empty answer must never become "everybody left".
   if (organisation.users.length === 0 || organisation.orgUnits.length === 0) throw new SyncAbort('empty_response');
@@ -511,8 +391,6 @@ export interface Lock {
 
 // One lock per schema, so the throwaway schemas of the Postgres test lane never block each other.
 const lockKey = (env: SyncEnv): string => `os2taletiltekst.rollekatalog.sync:${env.schema}`;
-
-const tryLock = (env: SyncEnv): Promise<Lock | null> => tryAdvisoryLock(env, lockKey(env));
 
 /** Non-blocking. The lock lives on one dedicated connection that is held for the whole run. */
 export async function tryAdvisoryLock(env: SyncEnv, key: string): Promise<Lock | null> {
@@ -547,17 +425,16 @@ export async function tryAdvisoryLock(env: SyncEnv, key: string): Promise<Lock |
 
 // ─── Entry point ───────────────────────────────────────────────────────────
 
+/** Test seams; production uses the app pool, schema `public` and a client configured from the environment. */
 export interface SyncDeps {
-  /** Test seam: the database (schema and connections). Production uses the app pool and `public`. */
   env?: SyncEnv;
-  /** Test seam: the Rollekatalog client. Production reads URL, keys and limits from the environment. */
   client?: SyncClient;
   now?: () => Date;
 }
 
 function classify(err: unknown): { status: 'aborted' | 'error'; code: string } {
   if (err instanceof SyncAbort) return { status: 'aborted', code: err.code };
-  if (err instanceof SyncFailure) return { status: 'error', code: err.code };
+  if (err instanceof SyncFailure) return { status: 'error', code: 'db_error' };
   return { status: 'error', code: errorCodeOf(err) };
 }
 
@@ -579,7 +456,7 @@ export async function runSync(opts: RunSyncOptions, deps: SyncDeps = {}): Promis
       return { status: 'error', runId, counts: emptySyncCounts(), errorCode: issue };
     }
 
-    lock = await tryLock(env);
+    lock = await tryAdvisoryLock(env, lockKey(env));
     if (!lock) {
       return { status: 'already_running', runId: null, counts: emptySyncCounts(), errorCode: 'already_running' };
     }

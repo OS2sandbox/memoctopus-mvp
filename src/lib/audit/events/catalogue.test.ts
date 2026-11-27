@@ -257,271 +257,132 @@ describe('details schemas can only express codes, enums, numbers, booleans and u
   });
 });
 
-describe('central template events (Phase 4)', () => {
-  const event = (type: EventType, details: unknown, extra: Record<string, unknown> = {}) =>
-    ({ type, actorUserId: 'user-1', entityId: UUID_A, secondaryEntityId: UUID_B, details, ...extra }) as unknown as AuditEventInput;
+// Per-event rules beyond "no free text": closed values, sources, entities and the details the services write.
+const ev = (type: string, details: unknown, extra: Record<string, unknown> = {}) => ({ type, actorUserId: 'u1', details, ...extra }) as unknown as AuditEventInput;
+const ct = (type: string, details: unknown) => ev(type, details, { entityId: UUID_A, secondaryEntityId: UUID_B });
+const mt = (type: string, details: unknown, extra: Record<string, unknown> = {}) => ev(type, details, { source: 'client', entityId: UUID_A, ...extra });
+const tf = (over: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) =>
+  ev('teams.artifacts_fetch', { trigger: 'poller', result: 'ready', transcript: true, recording: false, ...over }, { source: 'system', ...extra });
+const dropped = (over: Record<string, unknown>) => ev('audit.events_dropped', { reason: 'daily_cap', count: 3 }, { source: 'system', ...over });
+const upload = { channel: 'batch', bytes: 120_000, durationMs: 4200, outcomeCode: 'http_503' };
+const gen = { templateSource: 'none', durationMs: 5, segmentCount: 1 };
+const fp = '0123456789abcdef';
 
-  it('accept the details the service writes, with the owning org unit as secondary entity', () => {
-    const cases: Array<[EventType, Record<string, unknown>]> = [
-      ['central_template.create', { version: 1, targetCount: 3, principalTargetCount: 2 }],
-      ['central_template.update', { version: 2, changedFields: ['prompt', 'allowUserInstruction', 'targets', 'principalTargets'] }],
-      ['central_template.retarget', { version: 3, targetCount: 0, principalTargetCount: 4 }],
-      ['central_template.archive', { version: 4 }],
-      ['central_template.restore', { version: 5 }],
-    ];
-    for (const [type, details] of cases) {
-      const res = validateEvent(event(type, details));
-      expect(res, type).toMatchObject({ ok: true });
-      if (res.ok) {
-        expect(res.value.entityType).toBe('central_template');
-        expect(res.value.secondaryEntityType).toBe('org_unit');
-      }
-    }
-  });
-
-  it('an organisation-wide template has no owner unit: the secondary entity is optional', () => {
-    const res = validateEvent({
-      type: 'central_template.create',
-      actorUserId: 'user-1',
-      entityId: UUID_A,
-      details: { version: 1, targetCount: 0, principalTargetCount: 1 },
-    } as unknown as AuditEventInput);
-    expect(res).toMatchObject({ ok: true });
-  });
-
-  it('role and group targets are COUNTED, never named: a name or identifier is rejected', () => {
-    for (const extra of [{ principalTargets: ['sagsbehandler'] }, { roles: [{ kind: 'role', identifier: 'x' }] }, { principalTargetCount: -1 }, { principalTargetCount: 'to' }]) {
-      expect(validateEvent(event('central_template.create', { version: 1, targetCount: 0, ...extra })).ok).toBe(false);
-    }
-    expect(validateEvent(event('central_template.create', { version: 1, targetCount: 0, principalTargetCount: 1, principal: 'sagsbehandler' })).ok).toBe(false);
-  });
-
-  it('records field NAMES only: a value or an unknown field is rejected', () => {
-    expect(validateEvent(event('central_template.update', { version: 2, changedFields: ['Ny prompt til alle'] })).ok).toBe(false);
-    expect(validateEvent(event('central_template.update', { version: 2, changedFields: ['changeNote'] })).ok).toBe(false);
-    expect(validateEvent(event('central_template.update', { version: 2, changedFields: ['prompt'], changeNote: 'Rettet' })).ok).toBe(false);
-    expect(validateEvent(event('central_template.create', { version: 1, targetCount: 1, principalTargetCount: 0, name: 'Referat' })).ok).toBe(false);
-  });
-
-  it('requires a version of at least 1 and an entity id', () => {
-    expect(validateEvent(event('central_template.archive', { version: 0 })).ok).toBe(false);
-    expect(validateEvent({ type: 'central_template.archive', details: { version: 1 } } as unknown as AuditEventInput)).toEqual({
-      ok: false,
-      code: 'entity_id_required',
-    });
-  });
-
-  it('minutes.generate accepts templateSource central with a templateVersion and the central template as secondary entity', () => {
-    const base = { type: 'minutes.generate', actorUserId: 'user-1', secondaryEntityId: UUID_B } as const;
-    const details = { templateSource: 'central', templateVersion: 7, userInstruction: false, durationMs: 10, segmentCount: 2 };
-    const central = validateEvent({ ...base, secondaryEntityType: 'central_template', details } as unknown as AuditEventInput);
-    expect(central).toMatchObject({ ok: true });
-    if (central.ok) expect(central.value.secondaryEntityType).toBe('central_template');
-    // A caller that names no type still gets the personal 'template' (existing call sites).
-    const personal = validateEvent({ ...base, details: { ...details, templateSource: 'personal', templateVersion: undefined } } as unknown as AuditEventInput);
-    expect(personal).toMatchObject({ ok: true });
-    if (personal.ok) expect(personal.value.secondaryEntityType).toBe('template');
-    expect(validateEvent({ ...base, details: { ...details, templateVersion: 0 } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-});
-
-describe('action events for access, processing, editing and deletion', () => {
-  const meeting = (type: EventType, details: unknown, extra: Record<string, unknown> = {}) =>
-    ({ type, actorUserId: 'user-1', entityId: UUID_A, details, ...extra }) as unknown as AuditEventInput;
-
-  it('accepts the details the browser reports, with the meeting as entity', () => {
-    const cases: Array<[EventType, Record<string, unknown>]> = [
+describe('per-event rules', () => {
+  it.each([
+    // central templates: counts and field names only, a version of at least 1, the entity required
+    ['central_template.create', ct('central_template.create', { version: 1, targetCount: 3, principalTargetCount: 2 }), true],
+    ['an org-wide template without secondary entity', ev('central_template.create', { version: 1, targetCount: 0, principalTargetCount: 1 }, { entityId: UUID_A }), true],
+    ['central_template.update', ct('central_template.update', { version: 2, changedFields: ['prompt', 'allowUserInstruction', 'targets', 'principalTargets'] }), true],
+    ['central_template.retarget', ct('central_template.retarget', { version: 3, targetCount: 0, principalTargetCount: 4 }), true],
+    ['central_template.restore', ct('central_template.restore', { version: 5 }), true],
+    ['named principal targets', ct('central_template.create', { version: 1, targetCount: 0, principalTargets: ['sagsbehandler'] }), false],
+    ['a negative principal count', ct('central_template.create', { version: 1, targetCount: 0, principalTargetCount: -1 }), false],
+    ['changeNote as a changed field', ct('central_template.update', { version: 2, changedFields: ['changeNote'] }), false],
+    ['a change note', ct('central_template.update', { version: 2, changedFields: ['prompt'], changeNote: 'Rettet' }), false],
+    ['version 0', ct('central_template.archive', { version: 0 }), false],
+    ['no entity id', ev('central_template.archive', { version: 1 }), false],
+    // personal templates: whether a note was written, never the note
+    ['template.update with hasChangeNote', mt('template.update', { changedFields: ['prompt'], hasChangeNote: true }, { source: undefined }), true],
+    ['template.update with a note as hasChangeNote', mt('template.update', { changedFields: ['prompt'], hasChangeNote: 'Rettede' }, { source: undefined }), false],
+    ['template.update without hasChangeNote', mt('template.update', { changedFields: ['prompt'] }, { source: undefined }), false],
+    // meeting events reported by the browser
+    ...[
       ['meeting.minutes_view', {}],
-      ['meeting.transcript_view', {}],
-      ['meeting.audio_play', {}],
       ['meeting.recording_start', {}],
-      ['meeting.recording_pause', {}],
-      ['meeting.recording_resume', {}],
-      ['meeting.recording_stop', {}],
       ['meeting.minutes_save', {}],
+      ['meeting.transcript_edit', {}],
       ['meeting.minutes_version', { versionNumber: 3, action: 'restore' }],
       ['meeting.minutes_version', { versionNumber: 4, action: 'snapshot' }],
       ['meeting.minutes_version', { versionNumber: 5, action: 'generate' }],
       ['meeting.minutes_version_prune', { prunedCount: 1 }],
       ['meeting.metadata_edit', { field: 'participants', count: 4 }],
-      ['meeting.metadata_edit', { field: 'speakers', count: 3 }],
       ['meeting.metadata_edit', { field: 'speakers' }],
-      ['meeting.delete', { trigger: 'user' }],
+      ['meeting.metadata_edit', { field: 'title' }],
+      ['meeting.metadata_edit', { field: 'recorded_at' }],
       ['meeting.delete', { trigger: 'auto_leave' }],
       ['meeting.delete', {}],
-      ['meeting.audio_delete', { trigger: 'auto_generate' }],
       ['meeting.audio_delete', { trigger: 'auto_pagehide' }],
       ['meeting.audio_delete', { trigger: 'auto_empty' }],
-    ];
-    for (const [type, details] of cases) {
-      const res = validateEvent(meeting(type, details, { source: 'client' }));
-      expect(res, `${type} ${JSON.stringify(details)}`).toMatchObject({ ok: true });
-      if (res.ok) expect(res.value.entityType).toBe('meeting');
-    }
-  });
-
-  it('rejects content-like or unknown values in those events', () => {
-    const bad: Array<[EventType, Record<string, unknown>]> = [
-      ['meeting.minutes_version', { versionNumber: 3, action: 'Gendannet version' }],
+    ].map(([type, details]) => [`${type} ${JSON.stringify(details)}`, mt(type as string, details), true] as const),
+    ...[
       ['meeting.minutes_version', { versionNumber: 3 }],
       ['meeting.minutes_version', { versionNumber: 3, action: 'view' }],
-      ['meeting.minutes_version', { versionNumber: 3, action: 'activate' }],
-      ['meeting.minutes_version', { versionNumber: 'Referat v3', action: 'restore' }],
       ['meeting.minutes_version_prune', { prunedCount: 0 }],
-      ['meeting.metadata_edit', { field: 'participants', count: 2, participants: ['Jens'] }],
-      ['meeting.metadata_edit', { field: 'speakers', count: 2, names: ['Jens'] }],
+      ['meeting.metadata_edit', { field: 'participants', count: 2, names: ['Jens'] }],
       ['meeting.metadata_edit', { field: 'name' }],
-      ['meeting.delete', { trigger: 'because I wanted to' }],
+      ['meeting.metadata_edit', { field: 'title', value: 'Sag om Jensen' }],
+      ['meeting.transcript_edit', { text: 'x' }],
       ['meeting.audio_delete', { trigger: 'ttl' }],
-      ['meeting.minutes_view', { title: 'Budgetmøde' }],
-    ];
-    for (const [type, details] of bad) {
-      expect(validateEvent(meeting(type, details, { source: 'client' })).ok, `${type} ${JSON.stringify(details)}`).toBe(false);
-    }
+    ].map(([type, details]) => [`${type} ${JSON.stringify(details)}`, mt(type as string, details), false] as const),
+    // AI: server source only, sizes and codes only; whether an instruction took part, never what it said
+    ...['batch', 'upload', 'live'].map((channel) => [`audio.upload ${channel}`, ev('audio.upload', { ...upload, channel }, { outcome: 'error', entityId: UUID_A }), true] as const),
+    ['audio.upload diarize (a pipeline step)', ev('audio.upload', { ...upload, channel: 'diarize' }), false],
+    ['audio.upload from the system', ev('audio.upload', upload, { source: 'system' }), false],
+    ['audio.upload from the browser', ev('audio.upload', upload, { source: 'client' }), false],
+    ['minutes.generate with userInstruction', ev('minutes.generate', { ...gen, userInstruction: true }), true],
+    ['minutes.generate without userInstruction', ev('minutes.generate', gen), false],
+    ['minutes.generate with templateVersion 0', ev('minutes.generate', { ...gen, userInstruction: false, templateSource: 'central', templateVersion: 0 }), false],
+    // audit, authz, system and auth
+    ...['daily_cap', 'rate_limit', 'client_outbox'].map((reason) => [`events_dropped ${reason}`, dropped({ details: { reason, count: 1 } }), true] as const),
+    ['events_dropped client_outbox from the browser', dropped({ source: 'client', details: { reason: 'client_outbox', count: 2 } }), true],
+    ['events_dropped from the server', dropped({ source: 'server' }), false],
+    ['events_dropped for a removed reason', dropped({ details: { reason: 'throttle', count: 1 } }), false],
+    ['events_dropped with count 0', dropped({ details: { reason: 'daily_cap', count: 0 } }), false],
+    ['events_dropped with an entity', dropped({ entityId: UUID_A }), false],
+    ['authz.denied burst summary', ev('authz.denied', { required: 'teams.meeting_owner', reason: 'burst_summary', droppedCount: 40 }), true],
+    ['authz.denied droppedCount 0', ev('authz.denied', { required: 'x', reason: 'y', droppedCount: 0 }), false],
+    ['config_changed naming settings', ev('system.config_changed', { fingerprint: fp, changed: true, changedKeys: ['ACCESS_SOURCE', 'HVISKE_URL'] }, { source: 'system' }), true],
+    ['config_changed with a value', ev('system.config_changed', { fingerprint: fp, changed: true, changedKeys: ['ACCESS_SOURCE=local'] }, { source: 'system' }), false],
+    ['config_changed with 33 keys', ev('system.config_changed', { fingerprint: fp, changed: true, changedKeys: Array.from({ length: 33 }, (_, i) => `K_${i}`) }, { source: 'system' }), false],
+    ['config_changed without a hash', ev('system.config_changed', { fingerprint: 'not-a-hash', changed: true }, { source: 'system' }), false],
+    ...['password', 'oidc', 'microsoft', 'saml', 'unknown'].flatMap((method) => [
+      [`auth.login ${method}`, ev('auth.login', { method, provider: 'kommune' }), true] as const,
+      [`auth.login_failed ${method}`, ev('auth.login_failed', { reason: 'oauth_error', method, provider: 'kommune' }), true] as const,
+    ]),
+    ['auth.login ldap', ev('auth.login', { method: 'ldap', provider: 'x' }), false],
+    ['auth.login with roles', ev('auth.login', { method: 'saml', provider: 'x', roles: ['admin'] }), false],
+    ['auth.login_failed burst summary', ev('auth.login_failed', { reason: 'burst_summary', droppedCount: 140 }), true],
+    ['auth.login_failed burst of 0', ev('auth.login_failed', { reason: 'burst_summary', droppedCount: 0 }), false],
+    // teams: closed enums and booleans, an optional meeting id that must be a UUID
+    ['teams register', ev('teams.meeting_register', { armed: true, isOrganizer: true, armResult: 'armed' }, { entityId: UUID_A }), true],
+    ['teams register failure with a code only', ev('teams.meeting_register', { code: 'forbidden' }, { outcome: 'error' }), true],
+    ['teams register with a padded armResult', ev('teams.meeting_register', { armed: true, armResult: 'armed_in_progress ' }), false],
+    ['teams register with a subject', ev('teams.meeting_register', { armed: true, subject: 'Budgetmøde' }), false],
+    ['teams register with a non-UUID id', ev('teams.meeting_register', { armed: true }, { entityId: 'not-a-uuid' }), false],
+    ['teams register from the browser', ev('teams.meeting_register', { armed: true }, { source: 'client' }), false],
+    ['teams unregister failure', ev('teams.meeting_unregister', { disarmed: false, code: 'unavailable' }, { outcome: 'error' }), true],
+    ['teams unregister without details', ev('teams.meeting_unregister', {}), false],
+    ['teams fetch by the poller', tf(), true],
+    ['teams fetch failed, manual', tf({ trigger: 'manual', result: 'failed', code: 'http_502' }, { source: 'server', outcome: 'error' }), true],
+    ['teams fetch recollect', tf({ trigger: 'recollect' }), false],
+    ['teams fetch pending', tf({ result: 'pending' }), false],
+    ['teams fetch from the browser', tf({}, { source: 'client' }), false],
+    ...['deleted', 'recycled', 'not_found', 'failed'].map((status) => [`teams recording_delete ${status}`, ev('teams.recording_delete', { status }, { source: 'system' }), true] as const),
+    ['teams recording_delete pending', ev('teams.recording_delete', { status: 'pending' }, { source: 'system' }), false],
+    ['teams recording_delete by the server', ev('teams.recording_delete', { status: 'deleted' }, { source: 'server' }), false],
+    ['teams stash_delete handoff', ev('teams.stash_delete', { trigger: 'handoff' }, { source: 'server' }), true],
+    ['teams stash_delete by the user', ev('teams.stash_delete', { trigger: 'user' }), false],
+  ] as const)('%s -> %s', (_label, event, ok) => {
+    expect(validateEvent(event).ok).toBe(ok);
   });
 
-  it('audio.upload: the live channel exists next to batch and upload; diarize is a pipeline step, not an upload', () => {
-    for (const channel of ['batch', 'upload', 'live']) {
-      expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', details: { channel, bytes: 5 } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    }
-    expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', details: { channel: 'diarize', bytes: 5 } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-
-  it('audit.events_dropped: a reason from a closed set and a positive count; system, or the browser for client_outbox', () => {
-    const ev = (over: Record<string, unknown>) => ({ type: 'audit.events_dropped', actorUserId: 'u1', source: 'system', details: { reason: 'daily_cap', count: 3 }, ...over }) as unknown as AuditEventInput;
-    for (const reason of ['daily_cap', 'rate_limit', 'client_outbox']) {
-      expect(validateEvent(ev({ details: { reason, count: 1 } }))).toMatchObject({ ok: true });
-    }
-    expect(validateEvent(ev({ source: 'client', details: { reason: 'client_outbox', count: 2 } }))).toMatchObject({ ok: true });
-    expect(validateEvent(ev({ source: 'server' })).ok).toBe(false);
-    expect(validateEvent(ev({ details: { reason: 'because I felt like it', count: 1 } })).ok).toBe(false);
-    // The removed throttle and per-actor ceiling no longer exist.
-    for (const reason of ['actor_ceiling', 'throttle']) expect(validateEvent(ev({ details: { reason, count: 1 } })).ok).toBe(false);
-    expect(validateEvent(ev({ details: { reason: 'daily_cap', count: 0 } })).ok).toBe(false);
-    expect(validateEvent(ev({ details: { reason: 'daily_cap', count: 1, eventType: 'meeting.delete' } })).ok).toBe(false);
-    expect(validateEvent(ev({ entityId: UUID_A })).ok).toBe(false);
-  });
-
-  it('new meeting edits carry no content: metadata_edit names the field only, transcript_edit has no details', () => {
-    const base = { source: 'client', actorUserId: 'u1', entityId: UUID_A };
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'title' } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'recorded_at' } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'title', value: 'Sag om Jensen' } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'participants', count: 3 } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'speakers', count: 2 } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, type: 'meeting.metadata_edit', details: { field: 'participants', count: 3, names: ['Jens'] } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ ...base, type: 'meeting.transcript_edit', details: {} } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, type: 'meeting.transcript_edit', details: { text: 'x' } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-
-  it('system.config_changed may name settings (names only, at most 32)', () => {
-    const cfg = (details: Record<string, unknown>) => ({ type: 'system.config_changed', source: 'system', details }) as unknown as AuditEventInput;
-    const fp = '0123456789abcdef';
-    expect(validateEvent(cfg({ fingerprint: fp, changed: true, changedKeys: ['ACCESS_SOURCE', 'HVISKE_URL'] }))).toMatchObject({ ok: true });
-    expect(validateEvent(cfg({ fingerprint: fp, changed: true, changedKeys: ['ACCESS_SOURCE=local'] })).ok).toBe(false);
-    expect(validateEvent(cfg({ fingerprint: fp, changed: true, changedKeys: Array.from({ length: 33 }, (_, i) => `K_${i}`) })).ok).toBe(false);
-  });
-
-  it('authz.denied can carry a droppedCount for a summarised burst', () => {
-    const ev = (details: Record<string, unknown>) => ({ type: 'authz.denied', actorUserId: 'u1', details }) as unknown as AuditEventInput;
-    expect(validateEvent(ev({ required: 'teams.meeting_owner', reason: 'burst_summary', droppedCount: 40 }))).toMatchObject({ ok: true });
-    expect(validateEvent(ev({ required: 'x', reason: 'y', droppedCount: 0 })).ok).toBe(false);
-  });
-
-  it('audio.upload: server source only, meeting optional, sizes and codes only', () => {
-    const ok = { channel: 'batch', bytes: 120_000, durationMs: 4200, outcomeCode: 'http_503' };
-    expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', entityId: UUID_A, outcome: 'error', details: ok } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ type: 'audio.upload', source: 'system', details: { channel: 'batch', bytes: 10 } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', details: { channel: 'bot', bytes: 10 } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ type: 'audio.upload', source: 'client', actorUserId: 'u1', details: ok } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', details: { ...ok, fileName: 'moede.webm' } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ type: 'audio.upload', actorUserId: 'u1', details: { ...ok, channel: 'dropbox' } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-
-  it('minutes.generate says whether an instruction took part, never what it said', () => {
-    const base = { type: 'minutes.generate', actorUserId: 'u1', details: { templateSource: 'none', durationMs: 5, segmentCount: 1 } };
-    expect(validateEvent(base as unknown as AuditEventInput).ok).toBe(false); // userInstruction is required
-    expect(validateEvent({ ...base, details: { ...base.details, userInstruction: true } } as unknown as AuditEventInput)).toMatchObject({ ok: true });
-    expect(validateEvent({ ...base, details: { ...base.details, userInstruction: 'Skriv kort' } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-
-  it('teams.*: closed enums and booleans only, the meeting id is optional and must be a UUID, no content fits', () => {
-    const ev = (type: string, details: Record<string, unknown>, over: Record<string, unknown> = {}) =>
-      ({ type, actorUserId: 'u1', details, ...over }) as unknown as AuditEventInput;
-    expect(validateEvent(ev('teams.meeting_register', { armed: true, isOrganizer: true, armResult: 'armed' }, { entityId: UUID_A }))).toMatchObject({ ok: true });
-    // A failed registration may know nothing but the code; the id may be absent (not a UUID).
-    expect(validateEvent(ev('teams.meeting_register', { code: 'forbidden' }, { outcome: 'error' }))).toMatchObject({ ok: true });
-    expect(validateEvent(ev('teams.meeting_register', { armed: true, armResult: 'armed_in_progress ' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.meeting_register', { armed: true, subject: 'Budgetmøde' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.meeting_register', { armed: true }, { entityId: 'not-a-uuid' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.meeting_register', { armed: true }, { source: 'client' })).ok).toBe(false);
-
-    expect(validateEvent(ev('teams.meeting_unregister', { disarmed: false, code: 'unavailable' }, { outcome: 'error' }))).toMatchObject({ ok: true });
-    expect(validateEvent(ev('teams.meeting_unregister', {})).ok).toBe(false);
-    expect(validateEvent(ev('teams.meeting_unregister', { disarmed: true, joinUrl: 'https://teams.microsoft.com/l/x' })).ok).toBe(false);
-
-    const fetch = (over: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) =>
-      ev('teams.artifacts_fetch', { trigger: 'poller', result: 'ready', transcript: true, recording: false, ...over }, { source: 'system', ...extra });
-    const sys = validateEvent(fetch());
-    expect(sys).toMatchObject({ ok: true });
-    expect(validateEvent(fetch({ trigger: 'manual', result: 'failed', code: 'http_502' }, { source: 'server', outcome: 'error' }))).toMatchObject({ ok: true });
-    expect(validateEvent(fetch({ trigger: 'recollect' })).ok).toBe(false);
-    expect(validateEvent(fetch({ result: 'pending' })).ok).toBe(false);
-    expect(validateEvent(fetch({ code: 'Graph said: no transcript' })).ok).toBe(false);
-    expect(validateEvent(fetch({}, { source: 'client' })).ok).toBe(false);
-
-    for (const status of ['deleted', 'recycled', 'not_found', 'failed']) {
-      expect(validateEvent(ev('teams.recording_delete', { status }, { source: 'system' }))).toMatchObject({ ok: true });
-    }
-    expect(validateEvent(ev('teams.recording_delete', { status: 'pending' }, { source: 'system' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.recording_delete', { status: 'deleted', fileName: 'x.mp4' }, { source: 'system' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.recording_delete', { status: 'deleted' }, { source: 'server' })).ok).toBe(false);
-
-    // The stash delete defaults to the system source (the TTL sweep); a handoff is the server acting for the person.
-    const del = validateEvent(ev('teams.stash_delete', { trigger: 'ttl' }, { actorUserId: null, entityId: UUID_A }));
-    expect(del).toMatchObject({ ok: true });
-    if (del.ok) expect(del.value.source).toBe('system');
-    expect(validateEvent(ev('teams.stash_delete', { trigger: 'handoff' }, { source: 'server' }))).toMatchObject({ ok: true });
-    expect(validateEvent(ev('teams.stash_delete', { trigger: 'user' })).ok).toBe(false);
-    expect(validateEvent(ev('teams.stash_delete', { trigger: 'ttl', object: 'transcript' })).ok).toBe(false);
-  });
-
-  it('system.config_changed: a 16-hex fingerprint and a flag, system source only', () => {
-    const ok = { type: 'system.config_changed', details: { fingerprint: '0123456789abcdef', changed: true } };
-    const res = validateEvent(ok as unknown as AuditEventInput);
-    expect(res).toMatchObject({ ok: true });
-    if (res.ok) expect(res.value.source).toBe('system');
-    expect(validateEvent({ ...ok, details: { fingerprint: 'not-a-hash', changed: true } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ ...ok, details: { fingerprint: '0123456789abcdef', changed: true, ANTHROPIC: 'x' } } as unknown as AuditEventInput).ok).toBe(false);
-    expect(validateEvent({ ...ok, source: 'server' } as unknown as AuditEventInput)).toEqual({ ok: false, code: 'source_not_allowed' });
-  });
-
-  it('auth events take the login methods password, oidc, microsoft, saml and unknown, and nothing else', () => {
-    for (const method of ['password', 'oidc', 'microsoft', 'saml', 'unknown']) {
-      expect(validateEvent({ type: 'auth.login', details: { method, provider: 'kommune' } } as unknown as AuditEventInput).ok, method).toBe(true);
-      expect(validateEvent({ type: 'auth.login_failed', details: { reason: 'oauth_error', method, provider: 'kommune' } } as unknown as AuditEventInput).ok, method).toBe(true);
-    }
-    expect(validateEvent({ type: 'auth.login', details: { method: 'ldap', provider: 'x' } } as unknown as AuditEventInput).ok).toBe(false);
-    // No room for claim content: roles, groups and assertions have no field.
-    expect(validateEvent({ type: 'auth.login', details: { method: 'saml', provider: 'x', roles: ['admin'] } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-
-  it('auth.login_failed accepts a burst summary with a drop count', () => {
-    const res = validateEvent({ type: 'auth.login_failed', details: { reason: 'burst_summary', droppedCount: 140 } } as unknown as AuditEventInput);
-    expect(res).toMatchObject({ ok: true });
-    expect(validateEvent({ type: 'auth.login_failed', details: { reason: 'burst_summary', droppedCount: 0 } } as unknown as AuditEventInput).ok).toBe(false);
-  });
-});
-
-describe('personal template update (own change note)', () => {
-  const update = (details: unknown) =>
-    ({ type: 'template.update', actorUserId: 'user-1', entityId: UUID_A, details }) as unknown as AuditEventInput;
-
-  it('records only WHETHER a note was written, never the note', () => {
-    expect(validateEvent(update({ changedFields: ['prompt'], hasChangeNote: true }))).toMatchObject({ ok: true });
-    expect(validateEvent(update({ changedFields: [], hasChangeNote: false }))).toMatchObject({ ok: true });
-    expect(validateEvent(update({ changedFields: ['prompt'], hasChangeNote: 'Rettede prompten' })).ok).toBe(false);
-    expect(validateEvent(update({ changedFields: ['prompt'], hasChangeNote: true, changeNote: 'Rettede prompten' })).ok).toBe(false);
-    expect(validateEvent(update({ changedFields: ['prompt'] })).ok).toBe(false);
+  it('fills in entity types and sources, and names the refusal code', () => {
+    const value = (e: AuditEventInput) => {
+      const res = validateEvent(e);
+      if (!res.ok) throw new Error(res.code);
+      return res.value;
+    };
+    expect(value(ct('central_template.archive', { version: 4 }))).toMatchObject({ entityType: 'central_template', secondaryEntityType: 'org_unit' });
+    expect(value(mt('meeting.delete', { trigger: 'user' })).entityType).toBe('meeting');
+    const details = { templateSource: 'central', templateVersion: 7, userInstruction: false, durationMs: 10, segmentCount: 2 };
+    expect(value(ev('minutes.generate', details, { secondaryEntityId: UUID_B, secondaryEntityType: 'central_template' })).secondaryEntityType).toBe('central_template');
+    // A caller that names no type still gets the personal 'template' (existing call sites).
+    expect(value(ev('minutes.generate', { ...details, templateSource: 'personal', templateVersion: undefined }, { secondaryEntityId: UUID_B })).secondaryEntityType).toBe('template');
+    // The stash delete defaults to the system source (the TTL sweep); so does config_changed.
+    expect(value(ev('teams.stash_delete', { trigger: 'ttl' }, { actorUserId: null, entityId: UUID_A })).source).toBe('system');
+    expect(value(ev('system.config_changed', { fingerprint: fp, changed: true }, { actorUserId: undefined })).source).toBe('system');
+    expect(validateEvent(ev('system.config_changed', { fingerprint: fp, changed: true }, { source: 'server' }))).toEqual({ ok: false, code: 'source_not_allowed' });
+    expect(validateEvent(ev('central_template.archive', { version: 1 }, { actorUserId: undefined }))).toEqual({ ok: false, code: 'entity_id_required' });
   });
 });

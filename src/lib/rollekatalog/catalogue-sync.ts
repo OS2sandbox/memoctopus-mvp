@@ -1,27 +1,13 @@
 // Refreshes the role/group CATALOGUE (public.external_roles, source 'rollekatalog') from
-// Rollekatalog's read API. The catalogue is what a superuser picks from when making a shared
-// prompt available to roles or groups; it holds names and identifiers only (schemas.ts), never
-// a person. Read-only towards Rollekatalog: GETs with the READ key.
-//
-// Safety nets, all fail-closed, like the user/organisation sync:
-//   - a non-blocking advisory lock: a concurrent run answers 'already_running'
-//   - everything is fetched first; a failed or partial fetch never touches the table
-//   - empty-response guard: no roles and no groups aborts ('empty_response'); so does an empty
-//     list of ONE kind while active rollekatalog entries of that kind exist (a list that is
-//     configured but answers empty is a broken endpoint, not "everything was withdrawn"). Both
-//     apply even when forced. A kind whose path is 'none' is not read and never touched.
-//   - removal threshold: deactivating unusually many entries aborts ('removal_threshold')
-//     unless forced (the admin button)
-//   - rows are never DELETED: an entry that left Rollekatalog is deactivated, so a prompt that
-//     targets it (central_template_principal_targets, RESTRICT) and the people's role rows
-//     (user_external_roles) keep their reference; a deactivated entry matches nobody.
-//   - only rows with source='rollekatalog' are written, and a key that exists as a 'config' row is
-//     left out of the upsert and the deactivation: the config entry wins. (The reverse order, a
-//     config entry added for a key that Rollekatalog already owns, is up to the config sync in
-//     src/lib/authz/external-roles.ts, which only refreshes rows it owns.)
-// The run leaves no sync_runs row (that is the user/org sync's status panel); `external_roles.synced_at`
-// tells when it last ran. The ROUTES that start it record one integration.sync_run audit event (run-audit.ts:
-// counts and a code only). Failures surface as short codes.
+// Rollekatalog's read API with the READ key: names and identifiers only, never a person.
+// Fail-closed like the user/organisation sync: a non-blocking advisory lock ('already_running');
+// everything fetched before anything is written; no roles and no groups aborts ('empty_response'),
+// and so does an empty list of ONE kind while active entries of that kind exist (a broken endpoint,
+// not "everything was withdrawn"), both even when forced; a kind whose path is 'none' is not read
+// and never touched; unless forced, deactivating unusually many entries aborts ('removal_threshold').
+// Rows are never DELETED, only deactivated, so the people's role rows and the templates' targets
+// (RESTRICT FKs) keep their reference; a deactivated entry matches nobody. A key that exists as a
+// 'config' row is left alone (config wins). No sync_runs row: `external_roles.synced_at` tells when.
 import { createRunner, errorLabel } from '@/lib/authz/pg-runner';
 import { principalKey } from '@/lib/skabeloner/central-types';
 import { createRollekatalogClient, type RollekatalogClient } from './client';
@@ -30,47 +16,22 @@ import { errorCodeOf } from './errors';
 import { tryAdvisoryLock, exceedsRemovalThreshold, type Lock } from './sync';
 import { defaultSyncEnv, queryOnce, tbl, type SyncEnv } from './sync-run';
 
+/** fetched = entries in the answer (after dropping bad rows and duplicates, which are `skipped`); updated = already known (name refreshed, reactivated). */
 interface CatalogueRefreshCounts {
-  /** Entries in the answer (roles + groups, after dropping bad rows and duplicates). */
   fetched: number;
-  /** Entries that are new in the catalogue. */
   added: number;
-  /** Entries that were already known (name refreshed, reactivated if they had been withdrawn). */
   updated: number;
-  /** Entries that are no longer in Rollekatalog and were deactivated. */
   deactivated: number;
-  /** Rows dropped from the answer: invalid or duplicate. */
   skipped: number;
 }
 
-export const emptyCatalogueCounts = (): CatalogueRefreshCounts => ({
-  fetched: 0,
-  added: 0,
-  updated: 0,
-  deactivated: 0,
-  skipped: 0,
-});
-
-type CatalogueRefreshStatus = 'success' | 'aborted' | 'error' | 'already_running';
+export const emptyCatalogueCounts = (): CatalogueRefreshCounts => ({ fetched: 0, added: 0, updated: 0, deactivated: 0, skipped: 0 });
 
 export interface CatalogueRefreshResult {
-  status: CatalogueRefreshStatus;
+  status: 'success' | 'aborted' | 'error' | 'already_running';
   counts: CatalogueRefreshCounts;
-  /** A RollekatalogErrorCode, 'empty_response', 'removal_threshold', 'not_configured', 'db_error', 'unexpected', ...; null on success. */
+  /** A short code ('empty_response', 'removal_threshold', 'db_error', a client code, ...); null on success. */
   errorCode: string | null;
-}
-
-interface CatalogueRefreshOptions {
-  trigger: 'cron' | 'manual';
-  /** Bypass the removal threshold (admin button). The empty-response guard still applies. */
-  force?: boolean;
-}
-
-interface CatalogueRefreshDeps {
-  /** Test seam: the database (schema and connections). Production uses the app pool and `public`. */
-  env?: SyncEnv;
-  /** Test seam: the Rollekatalog client. Production reads URL, keys and limits from the environment. */
-  client?: Pick<RollekatalogClient, 'getRoleCatalogue'>;
 }
 
 class CatalogueAbort extends Error {
@@ -177,8 +138,8 @@ async function apply(
  * failed changed nothing, so its counts stay zero.
  */
 export async function runCatalogueRefresh(
-  opts: CatalogueRefreshOptions,
-  deps: CatalogueRefreshDeps = {},
+  opts: { trigger: 'cron' | 'manual'; force?: boolean },
+  deps: { env?: SyncEnv; client?: Pick<RollekatalogClient, 'getRoleCatalogue'> } = {},
 ): Promise<CatalogueRefreshResult> {
   const env = deps.env ?? defaultSyncEnv();
   let lock: Lock | null = null;

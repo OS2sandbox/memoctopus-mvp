@@ -1,20 +1,11 @@
-// WHITELIST schemas for the Rollekatalog responses we consume. Every object is
-// `.strip()`ped, so a field we do not name here can never enter our types. That is
-// the privacy boundary: the organisation v3 user DTO also carries cpr, nemloginUuid,
-// phone and KLE lists, none of which are needed and none of which may survive
-// parsing. Adding a field here is a privacy decision, not a convenience.
+// WHITELIST schemas for the Rollekatalog responses (shapes from the OS2rollekatalog 2026r4 source).
+// Every object is `.strip()`ped, so an unnamed field never enters our types: the privacy boundary
+// that keeps cpr, nemloginUuid, phone and KLE out. Adding a field is a privacy decision.
 //
-// Shapes are from the OS2rollekatalog 2026r4 source; optional and null fields are tolerated
-// where the DTOs can produce them (e.g. `positions: null`).
-//
-// ROW-BY-ROW PARSING. Rollekatalog's own user/unit uuid is a free varchar(36) supplied
-// by the importing system, so one legacy row with a non-uuid id must not fail a 50,000
-// user answer. The arrays are therefore validated row by row: a row that fails its
-// whitelist schema is DROPPED and COUNTED (never stored, never logged with content).
-// Payload-level shape errors (not an object, missing/non-array users or orgUnits) still
-// fail the whole payload as invalid_response. A guard keeps this from hiding a broken
-// export: more than `invalidRowAllowance(total)` bad rows in one array also fails the
-// payload as invalid_response, before anything is written.
+// Arrays are parsed ROW BY ROW: Rollekatalog's uuids are free varchar(36), so one legacy row must
+// not fail a 50,000-user answer. A bad row is DROPPED and COUNTED (never stored or logged); a
+// payload-level shape error, or more bad rows than max(3, 5 %) in one array, fails the whole
+// payload as invalid_response before anything is written.
 import { z } from 'zod';
 import { UUID_RE } from '@/lib/ids';
 import { RollekatalogError } from './errors';
@@ -23,38 +14,20 @@ import { isOrgUnitConstraintType, type ScopeConstraint } from './types';
 const lower = (s: string) => s.trim().toLowerCase();
 
 /** A uuid, normalised to lower case. Anything else is a malformed payload. */
-const uuidStr = z
-  .string()
-  .trim()
-  .regex(UUID_RE)
-  .transform(lower);
+const uuidStr = z.string().trim().regex(UUID_RE).transform(lower);
 
 /** Optional uuid: absent, null or NOT a uuid all become null (e.g. an AD-style extUuid; the row is then keyed on `uuid`). */
 const lenientUuid = z
   .unknown()
   .transform((v) => (typeof v === 'string' && UUID_RE.test(v.trim()) ? lower(v) : null));
 
-// ─── invalid-row tolerance ─────────────────────────────────────────────────
+const INVALID_ROWS_MIN_ALLOWANCE = 3;
+const INVALID_ROWS_MAX_PERCENT = 5;
 
-/** Bad rows always tolerated per array, however small the array. */
-export const INVALID_ROWS_MIN_ALLOWANCE = 3;
-/** Bad rows tolerated as a percentage of the rows of one array (whichever of the two allowances is larger applies). */
-export const INVALID_ROWS_MAX_PERCENT = 5;
-
-/** How many bad rows an array of `total` rows may contain: max(3, 5 % of total, rounded down). */
-export function invalidRowAllowance(total: number): number {
-  return Math.max(INVALID_ROWS_MIN_ALLOWANCE, Math.floor((total * INVALID_ROWS_MAX_PERCENT) / 100));
-}
-
-/**
- * Fails the payload (a zod issue, which parseOrThrow turns into invalid_response) when
- * `bad` exceeds the allowance of an array of `total` rows. Nothing is logged here: the client
- * never logs, and the run records the short code only.
- */
+/** Fails the payload (invalid_response) when an array of `total` rows has more bad rows than max(3, 5 %, rounded down). */
 function guardInvalidRows(bad: number, total: number, ctx: z.RefinementCtx): void {
-  const allowance = invalidRowAllowance(total);
-  if (bad <= allowance) return;
-  ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'too many invalid rows' });
+  const allowance = Math.max(INVALID_ROWS_MIN_ALLOWANCE, Math.floor((total * INVALID_ROWS_MAX_PERCENT) / 100));
+  if (bad > allowance) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'too many invalid rows' });
 }
 
 /** Optional string: absent, null or blank all become null. */
@@ -91,49 +64,20 @@ const orgUserRowSchema = z
   })
   .strip();
 
-const orgUnitSchema = z
-  .object({
-    uuid: uuidStr,
-    name: z.string(),
-    parentOrgUnitUuid: lenientUuid,
-  })
-  .strip();
+const orgUnitSchema = z.object({ uuid: uuidStr, name: z.string(), parentOrgUnitUuid: lenientUuid }).strip();
 
-interface RkPosition {
-  orgUnitUuid: string;
-  titleUuid: string | null;
-  doNotInherit: boolean;
-}
-
-interface RkUser {
-  uuid: string;
-  extUuid: string | null;
-  userId: string | null;
-  name: string;
-  email: string | null;
-  disabled: boolean;
-  positions: RkPosition[];
-}
-
-type RkOrgUnit = z.output<typeof orgUnitSchema>;
-
-/** Rows that were dropped for failing their schema. Counts only. */
-interface RkOrganisationSkipped {
-  /** User rows that failed validation (e.g. a uuid that is not a uuid). The user is absent from the fetch. */
-  users: number;
-  orgUnits: number;
-  /**
-   * Position entries with a wrong SHAPE (not an object, wrong field types). A position
-   * whose orgUnitUuid is merely not a uuid is dropped quietly instead: that unit is itself
-   * a skipped unit, so it is already counted under `orgUnits`.
-   */
-  positions: number;
-}
+type RkPosition = { orgUnitUuid: string } & Omit<z.output<typeof positionSchema>, 'orgUnitUuid'>;
+type RkUser = Omit<z.output<typeof orgUserRowSchema>, 'name' | 'positions'> & { name: string; positions: RkPosition[] };
 
 export interface RkOrganisation {
   users: RkUser[];
-  orgUnits: RkOrgUnit[];
-  skipped: RkOrganisationSkipped;
+  orgUnits: z.output<typeof orgUnitSchema>[];
+  /**
+   * Rows dropped for failing their schema (counts only). `positions` counts entries with a wrong
+   * SHAPE; a position whose orgUnitUuid is merely not a uuid is dropped quietly (that unit is
+   * itself a skipped unit, already counted under `orgUnits`).
+   */
+  skipped: { users: number; orgUnits: number; positions: number };
 }
 
 function toUser(row: z.output<typeof orgUserRowSchema>): { user: RkUser; skippedPositions: number } {
@@ -150,18 +94,7 @@ function toUser(row: z.output<typeof orgUserRowSchema>): { user: RkUser; skipped
       positions.push({ orgUnitUuid: p.data.orgUnitUuid, titleUuid: p.data.titleUuid, doNotInherit: p.data.doNotInherit });
     }
   }
-  return {
-    user: {
-      uuid: row.uuid,
-      extUuid: row.extUuid,
-      userId: row.userId,
-      name: row.name ?? row.userId ?? row.uuid,
-      email: row.email,
-      disabled: row.disabled,
-      positions,
-    },
-    skippedPositions,
-  };
+  return { user: { ...row, name: row.name ?? row.userId ?? row.uuid, positions }, skippedPositions };
 }
 
 export const organisationSchema = z
@@ -185,7 +118,7 @@ export const organisationSchema = z
       users.push(user);
     }
 
-    const orgUnits: RkOrgUnit[] = [];
+    const orgUnits: RkOrganisation['orgUnits'] = [];
     let skippedUnits = 0;
     for (const row of raw.orgUnits) {
       const parsed = orgUnitSchema.safeParse(row);
@@ -200,33 +133,18 @@ export const organisationSchema = z
 
 // ─── role assignments with constraints ─────────────────────────────────────
 
-const constraintValueSchema = z
-  .object({
-    // The constraint type's entityId (a URL), never its name or uuid.
-    constraintType: z.string(),
-    constraintValues: z
-      .array(z.string())
-      .nullish()
-      .transform((v) => v ?? []),
-  })
-  .strip();
+const listOf = <T extends z.ZodTypeAny>(item: T) => z.array(item).nullish().transform((v) => v ?? []);
 
-// Only the org-unit constraint types (the two known entityId URLs) survive parsing. Every
-// other type (KLE etc.) and its values are dropped HERE, so they never enter our types. What
-// we keep of them is one bit: that the assignment carried a non-empty constraint of a type
-// we do not recognise. The scope derivation needs it to fail closed: such an assignment is
-// restricted in a way we cannot read, so it must never be widened to global.
+// constraintType is the type's entityId (a URL), never its name or uuid.
+const constraintValueSchema = z.object({ constraintType: z.string(), constraintValues: listOf(z.string()) }).strip();
+
+// Only the two org-unit constraint types survive parsing: KLE and every other type are dropped
+// HERE. All we keep of them is one bit (a non-empty constraint of a type we do not recognise),
+// which the scope derivation needs to fail closed.
 const assignmentSchema = z
-  .object({
-    roleIdentifier: z.string(),
-    roleName: optStr,
-    roleConstraintValues: z
-      .array(constraintValueSchema)
-      .nullish()
-      .transform((v) => v ?? []),
-  })
+  .object({ roleIdentifier: z.string(), roleName: optStr, roleConstraintValues: listOf(constraintValueSchema) })
   .strip()
-  .transform((a): RkAssignment => {
+  .transform((a) => {
     const orgUnitConstraints: ScopeConstraint[] = [];
     let hasUnrecognisedConstraints = false;
     for (const c of a.roleConstraintValues) {
@@ -236,35 +154,16 @@ const assignmentSchema = z
         hasUnrecognisedConstraints = true;
       }
     }
-    return {
-      roleIdentifier: a.roleIdentifier,
-      roleName: a.roleName,
-      roleConstraintValues: orgUnitConstraints,
-      hasUnrecognisedConstraints,
-    };
+    return { roleIdentifier: a.roleIdentifier, roleName: a.roleName, roleConstraintValues: orgUnitConstraints, hasUnrecognisedConstraints };
   });
+type RkAssignment = z.output<typeof assignmentSchema>;
 
-// `assignments` stays raw: each entry is validated on its own. An entry that fails is
-// dropped, and the role it named (when readable) is recorded in `invalidRoles`: the mapper
-// then drops the WHOLE (user, role) group, because a dropped scoped entry would otherwise
-// leave a sibling entry that looks unconstrained and could widen to global. Dropping is the
-// only direction an invalid entry may move a grant (fail closed).
+// Each entry of `assignments` is validated on its own. A failing entry is dropped and the role it
+// named (when readable) goes into `invalidRoles`: the mapper then drops the WHOLE (user, role)
+// group, so a dropped scoped entry cannot leave an unconstrained sibling that widens to global.
 const userAssignmentsRowSchema = z
-  .object({
-    extUuid: lenientUuid,
-    userId: optStr,
-    assignments: z.array(z.unknown()).nullish(),
-  })
+  .object({ extUuid: lenientUuid, userId: optStr, assignments: z.array(z.unknown()).nullish() })
   .strip();
-
-interface RkAssignment {
-  roleIdentifier: string;
-  roleName: string | null;
-  /** Org-unit constraints only; KLE and every other type is dropped at parse time. */
-  roleConstraintValues: ScopeConstraint[];
-  /** The entry carried a non-empty constraint of an unrecognised type (the values are not kept). */
-  hasUnrecognisedConstraints: boolean;
-}
 
 export interface RkUserAssignments {
   extUuid: string | null;
@@ -319,10 +218,7 @@ export const roleAssignmentsSchema = z.array(z.unknown()).transform((raw, ctx): 
 });
 
 // ─── role catalogue (user roles and role groups) ───────────────────────────
-//
-// Names and identifiers ONLY, by decision: the user-role DTO also carries itSystemName and a
-// description, which are dropped here. Adding a field is a privacy decision. Row by row, like
-// the other arrays: a bad row is dropped and counted, too many bad rows fail the payload.
+// Names and identifiers ONLY, by decision (itSystemName and description are dropped).
 
 const CATALOGUE_VALUE_MAX = 200;
 
@@ -346,11 +242,7 @@ const numericId = z
 
 // A user role carries a string `identifier` when the endpoint lists it; the id is the fallback key.
 const userRoleRowSchema = z
-  .object({
-    id: numericId.nullish(),
-    identifier: z.string().nullish(),
-    name: catalogueText,
-  })
+  .object({ id: numericId.nullish(), identifier: z.string().nullish(), name: catalogueText })
   .strip()
   .transform((r, ctx) => {
     const ident = r.identifier?.trim();
