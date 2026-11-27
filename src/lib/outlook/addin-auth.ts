@@ -85,12 +85,6 @@ export interface AddinClaims {
   sub: string;
 }
 
-/** What a verified ID token (`id` mode) says about its user: also its Entra object id and tenant. */
-export interface AddinIdClaims extends AddinClaims {
-  oid: string;
-  tid: string;
-}
-
 /** One key set per tenant; jose caches the keys and refetches on an unknown `kid`. */
 const keySets = new Map<string, JWTVerifyGetKey>();
 
@@ -191,7 +185,7 @@ export async function verifyAddinIdToken(
   token: string,
   config: { clientId: string; tenantId: string },
   keys: JWTVerifyGetKey = tenantKeys(config.tenantId),
-): Promise<AddinIdClaims> {
+): Promise<{ oid: string }> {
   let payload: JWTPayload;
   try {
     ({ payload } = await jwtVerify(token, keys, {
@@ -215,7 +209,8 @@ export async function verifyAddinIdToken(
   if (!oid || !GUID_RE.test(oid)) throw new AddinAuthError('invalid_token', 'no object id');
   const sub = claimString(payload, 'sub');
   if (!sub) throw new AddinAuthError('invalid_token', 'no sub');
-  return { sub, oid, tid };
+  // The tenant is ours (checked above), so the object id alone names the user.
+  return { oid };
 }
 
 /** `oid` and `tid` from an ID token better-auth stored at sign-in; null if unreadable. */
@@ -293,8 +288,8 @@ export async function authenticateAddinRequest(headers: Headers): Promise<string
   if (!token) throw new AddinAuthError('missing_token');
   let userId: string;
   if (config.token === 'id') {
-    const { oid, tid } = await verifyAddinIdToken(token, config);
-    userId = await userIdForObjectId(oid, tid);
+    const { oid } = await verifyAddinIdToken(token, config);
+    userId = await userIdForObjectId(oid, config.tenantId);
   } else {
     userId = await userIdForSub((await verifyAddinToken(token, config)).sub);
   }

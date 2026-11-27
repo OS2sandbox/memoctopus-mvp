@@ -224,11 +224,7 @@ describe('verifyAddinIdToken (OUTLOOK_ADDIN_CLIENT_ID)', () => {
   }
 
   it('accepts an ID token for the add-in app from our tenant, and lowercases the oid', async () => {
-    await expect(verifyAddinIdToken(await idToken(), ID_CONFIG, keys)).resolves.toEqual({
-      sub: 'pairwise-sub-of-the-addin-app',
-      oid: OID,
-      tid: TENANT,
-    });
+    await expect(verifyAddinIdToken(await idToken(), ID_CONFIG, keys)).resolves.toEqual({ oid: OID });
   });
 
   const refused: [string, JWTPayload][] = [

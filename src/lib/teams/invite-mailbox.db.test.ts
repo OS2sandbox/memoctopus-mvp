@@ -359,6 +359,22 @@ describe('processInvites — changes to an armed meeting', () => {
     expect(mockArm).toHaveBeenCalledTimes(1);
     expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'done', reason: 'removed' }]);
   });
+
+  it('arms the new meeting when the organizer replaces the Teams link of one switched off here', async () => {
+    await processInvites(CONFIG, NOW);
+    mockGetMeeting.mockResolvedValue(null);
+    calendar = [event({ changeKey: 'ck-2' })];
+    await processInvites(CONFIG, later(MINUTE));
+
+    calendar = [event({ changeKey: 'ck-3', onlineMeeting: { joinUrl: OTHER_JOIN } })];
+    mockArm.mockResolvedValueOnce(armed('ol-2'));
+    await processInvites(CONFIG, later(2 * MINUTE));
+
+    expect(mockArm).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ joinUrl: OTHER_JOIN }));
+    expect(await listInvites()).toEqual([
+      expect.objectContaining({ status: 'armed', teamsMeetingId: 'ol-2', joinUrl: OTHER_JOIN }),
+    ]);
+  });
 });
 
 describe('processInvites — events that leave the listing', () => {
