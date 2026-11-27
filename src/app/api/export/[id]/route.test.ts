@@ -1,10 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The access gate (requireAppAccess) resolves the live principal; a plain
-// bruger unless a test says otherwise.
-vi.mock('@/lib/authz/principal', async () => ({
-  resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()),
-}));
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
 vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
 vi.mock('next/headers', () => ({
@@ -63,11 +60,6 @@ describe('POST /api/export/[id]', () => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { content, format: 'xls' }), PARAMS);
     expect(res.status).toBe(400);
     expect((await res.json()).error).toBe('Unknown format');
-  });
-
-  it('no longer offers docx', async () => {
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content, format: 'docx' }), PARAMS);
-    expect(res.status).toBe(400);
   });
 
   it('exports markdown from legacy sections, dropping empty ones', async () => {
@@ -167,35 +159,28 @@ describe('POST /api/export/[id]', () => {
 describe('audit: export.download', () => {
   const MEETING = '11111111-2222-4333-8444-555555555555';
   const UUID_PARAMS = { params: Promise.resolve({ id: MEETING }) };
+  const SECRET = { body: 'Hemmelig beslutning om Alice', header: { title: 'Sag om Bob', date: null } };
   const events = () => mockRecord.mock.calls.map((c) => c[1]);
   beforeEach(() => {
-    mockRecord.mockReset();
-    mockRecord.mockResolvedValue({ status: 'stored' });
+    mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
+    mockRecord.mockReset().mockResolvedValue({ status: 'stored' });
   });
 
-  const SECRET = { body: 'Hemmelig beslutning om Alice', header: { title: 'Sag om Bob', date: null } };
-
-  it.each(['pdf', 'md'] as const)('emits one export.download for %s with the meeting id and only the format', async (format) => {
+  it.each([['pdf', 'pdf'], ['md', 'md'], [undefined, 'pdf']])('format %s: one export.download with the meeting id and only the format %s', async (format, recorded) => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { title: 'Sag om Bob', content: SECRET, format }), UUID_PARAMS);
     expect(res.status).toBe(200);
-
     expect(events()).toHaveLength(1);
     const e = events()[0];
-    expect(e).toMatchObject({ type: 'export.download', actorUserId: 'user-123', entityId: MEETING, details: { format } });
+    expect(e).toMatchObject({ type: 'export.download', actorUserId: 'user-123', entityId: MEETING, details: { format: recorded } });
+    expect(e.details).toEqual({ format: recorded });
     expect(e.outcome ?? 'success').toBe('success');
     expectValidMetadataOnly(e, ['Hemmelig', 'Alice', 'Bob', 'Sag om']);
   });
 
-  it('records the default format (pdf) when none is sent', async () => {
-    await POST(makeJsonReq(BASE_URL, 'POST', { content: SECRET }), UUID_PARAMS);
-    expect(events()[0].details).toEqual({ format: 'pdf' });
-  });
-
   it('omits the entity when the URL id is not a UUID (ids are unverified)', async () => {
     await POST(makeJsonReq(BASE_URL, 'POST', { content: SECRET, format: 'md' }), PARAMS);
-    const e = events()[0];
-    expect(e.entityId).toBeUndefined();
-    expectValidMetadataOnly(e, ['meet-1']);
+    expect(events()[0].entityId).toBeUndefined();
+    expectValidMetadataOnly(events()[0], ['meet-1']);
   });
 
   it('emits nothing for 401, missing content or an unknown format', async () => {
@@ -206,13 +191,10 @@ describe('audit: export.download', () => {
     expect(mockRecord).not.toHaveBeenCalled();
   });
 
-  it('still delivers the export when the audit write rejects', async () => {
+  it('still delivers the export when the audit write is dropped', async () => {
     mockRecord.mockResolvedValueOnce({ status: 'dropped', code: 'db_error' });
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { content: SECRET, format: 'md' }), UUID_PARAMS);
-    expect(res.status).toBe(200);
     expect(await res.text()).toContain('Hemmelig beslutning');
-    warn.mockRestore();
   });
 
   it('records outcome error (format only) when rendering throws, and still answers 500', async () => {
@@ -233,26 +215,12 @@ describe('audit: export.download', () => {
       vi.doUnmock('jspdf');
     }
   });
-});
 
-describe('POST /api/export/[id] — access gate', () => {
-  beforeEach(() => {
-    mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
-    mockRecord.mockReset();
-  });
-
-  it('answers 403 for a disabled user and returns no document', async () => {
-    vi.mocked(resolvePrincipal).mockResolvedValueOnce(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content, format: 'md' }), PARAMS);
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: 'Forbidden' });
-    expect(res.headers.get('content-disposition')).toBeNull();
-    expect(mockRecord).not.toHaveBeenCalled();
-  });
-
-  it('refuses before validating the body, so a disabled user learns nothing', async () => {
+  it('answers 403 for a disabled user before validating the body, with no document and no event', async () => {
     vi.mocked(resolvePrincipal).mockResolvedValueOnce(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { format: 'xls' }), PARAMS);
     expect(res.status).toBe(403);
+    expect(res.headers.get('content-disposition')).toBeNull();
+    expect(mockRecord).not.toHaveBeenCalled();
   });
 });

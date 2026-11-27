@@ -9,123 +9,51 @@ function Capture() {
   return null;
 }
 
-function setup() {
-  return render(
-    <ToastProvider>
-      <Capture />
-    </ToastProvider>,
-  );
-}
-
-const show = (o: ToastOptions | string) => {
-  let id = -1;
-  act(() => {
-    id = api.toast(o);
-  });
-  return id;
-};
+const setup = () => render(<ToastProvider><Capture /></ToastProvider>);
+const show = (o: ToastOptions) => act(() => api.toast(o));
 
 describe('Toast', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
 
-  it('renders a polite live region', () => {
-    setup();
-    const region = screen.getByRole('region', { name: 'Beskeder' });
-    expect(region).toHaveAttribute('aria-live', 'polite');
-  });
-
-  it('shows a toast from a plain string with info variant', () => {
-    setup();
-    show('Gemt');
-    const msg = screen.getByText('Gemt');
-    expect(msg.parentElement).toHaveAttribute('data-variant', 'info');
-    expect(screen.getByRole('region')).toContainElement(msg);
-  });
-
-  it.each(['info', 'success', 'error'] as const)('supports the %s variant', (variant) => {
+  it.each([undefined, 'success', 'error'] as const)('shows a %s toast in the polite live region', (variant) => {
     setup();
     show({ message: 'Hej', variant });
-    expect(screen.getByText('Hej').parentElement).toHaveAttribute('data-variant', variant);
+    const region = screen.getByRole('region', { name: 'Beskeder' });
+    expect(region).toHaveAttribute('aria-live', 'polite');
+    expect(region).toContainElement(screen.getByText('Hej'));
+    expect(screen.getByText('Hej').parentElement).toHaveAttribute('data-variant', variant ?? 'info');
   });
 
-  it('auto-dismisses after the default duration', () => {
+  it('auto-dismisses each toast after 5 s on its own timer', () => {
     setup();
-    show('Forsvinder');
-    expect(screen.getByText('Forsvinder')).toBeInTheDocument();
-    act(() => {
-      vi.advanceTimersByTime(4999);
-    });
-    expect(screen.getByText('Forsvinder')).toBeInTheDocument();
-    act(() => {
-      vi.advanceTimersByTime(1);
-    });
-    expect(screen.queryByText('Forsvinder')).not.toBeInTheDocument();
-  });
-
-  it('honours a custom duration and keeps each toast on its own timer', () => {
-    setup();
-    show({ message: 'Kort', duration: 1000 });
-    show({ message: 'Lang', duration: 3000 });
-    act(() => {
-      vi.advanceTimersByTime(1000);
-    });
-    expect(screen.queryByText('Kort')).not.toBeInTheDocument();
-    expect(screen.getByText('Lang')).toBeInTheDocument();
-    act(() => {
-      vi.advanceTimersByTime(2000);
-    });
-    expect(screen.queryByText('Lang')).not.toBeInTheDocument();
-  });
-
-  it('keeps a toast with duration 0 until dismissed', () => {
-    setup();
-    show({ message: 'Bliver', duration: 0 });
-    act(() => {
-      vi.advanceTimersByTime(60_000);
-    });
-    expect(screen.getByText('Bliver')).toBeInTheDocument();
-  });
-
-  it('dismisses via the Danish-labelled button and clears its timer', () => {
-    setup();
-    show('Luk mig');
-    expect(vi.getTimerCount()).toBe(1);
-    fireEvent.click(screen.getByRole('button', { name: 'Luk besked' }));
-    expect(screen.queryByText('Luk mig')).not.toBeInTheDocument();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('dismiss(id) removes only that toast', () => {
-    setup();
-    const a = show({ message: 'A', duration: 0 });
-    show({ message: 'B', duration: 0 });
-    act(() => api.dismiss(a));
+    show({ message: 'A' });
+    act(() => vi.advanceTimersByTime(2000));
+    show({ message: 'B' });
+    act(() => vi.advanceTimersByTime(3000));
     expect(screen.queryByText('A')).not.toBeInTheDocument();
     expect(screen.getByText('B')).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(2000));
+    expect(screen.queryByText('B')).not.toBeInTheDocument();
   });
 
-  it('clears pending timers on unmount', () => {
-    const { unmount } = setup();
-    show('A');
-    show('B');
-    expect(vi.getTimerCount()).toBe(2);
-    unmount();
-    expect(vi.getTimerCount()).toBe(0);
+  it('dismisses only that toast via the Danish-labelled button and clears its timer', () => {
+    setup();
+    show({ message: 'A' });
+    show({ message: 'B' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Luk besked' })[0]);
+    expect(screen.queryByText('A')).not.toBeInTheDocument();
+    expect(screen.getByText('B')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
   });
 
-  it('does not warn about state updates after unmount when timers would fire', () => {
+  it('clears pending timers on unmount, so none fires a state update', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const { unmount } = setup();
-    show('A');
+    show({ message: 'A' });
     unmount();
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => vi.advanceTimersByTime(10_000));
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });

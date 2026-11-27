@@ -1,8 +1,4 @@
-// URL primitives behind the "https unless loopback" rules of the IdP config (auth/config-file.ts) and
-// the Rollekatalog URL (rollekatalog/config.ts). Each caller layers its own exceptions on top (the
-// IdP rule is https-only in production, Rollekatalog has ROLLEKATALOG_ALLOW_HTTP); only the host and
-// scheme checks are shared.
-
+// The shared host/scheme checks behind the "https unless loopback" rules of auth/config-file.ts and rollekatalog/config.ts.
 // URL.hostname keeps the brackets of an IPv6 literal; the bare form is accepted too.
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 

@@ -40,8 +40,7 @@ async function postHandler(req: NextRequest, { params }: Params) {
   const audioFile = formData.get('audio') as File | null;
   if (!audioFile) return NextResponse.json({ error: 'Missing audio' }, { status: 400 });
 
-  // Which path the audio came from, so the log says "a file upload" or "a recording" truthfully.
-  // A client-supplied hint, whitelisted: anything else counts as a recording (batch).
+  // A client hint for the log, whitelisted: anything but 'upload' counts as a recording.
   const channel = formData.get('channel') === 'upload' ? 'upload' : 'batch';
 
   const buffer = Buffer.from(await audioFile.arrayBuffer());
@@ -49,7 +48,6 @@ async function postHandler(req: NextRequest, { params }: Params) {
     return NextResponse.json({ error: 'Audio too short' }, { status: 400 });
   }
 
-  // The id in the URL is never verified against a meeting: UUID or no entity.
   const entityId = asEntityUuid(id);
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -104,20 +102,10 @@ async function postHandler(req: NextRequest, { params }: Params) {
         send({ type: 'error', message: err instanceof Error ? err.message : 'Transcription failed' });
       } finally {
         try {
-          // Recorded before the stream closes so the write is not left dangling. The
-          // upload is the action: only its size and how long it took, never the audio or
-          // the transcript.
+          // Before the stream closes, so the write is not left dangling. Size and time only.
           await emitAudit(req, {
-            type: 'audio.upload',
-            actorUserId: session.user.id,
-            outcome,
-            entityId,
-            details: {
-              channel,
-              bytes: buffer.length,
-              durationMs: elapsedMs(t0),
-              ...(outcomeCode ? { outcomeCode } : {}),
-            },
+            type: 'audio.upload', actorUserId: session.user.id, outcome, entityId,
+            details: { channel, bytes: buffer.length, durationMs: elapsedMs(t0), ...(outcomeCode ? { outcomeCode } : {}) },
           });
         } finally {
           controller.close();

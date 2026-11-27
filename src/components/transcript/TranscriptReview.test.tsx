@@ -554,51 +554,11 @@ describe('TranscriptReview', () => {
         expect(appendMinutesVersion).toHaveBeenCalled();
         expect(onDataChange).toHaveBeenCalled();
       });
-      // The recording is deleted by the app once the minutes exist: logged as an automatic delete.
+      // deleteAudio is the only reporter of meeting.audio_delete (automatic here).
       expect(deleteAudio).toHaveBeenCalledWith('meeting-abc', { trigger: 'auto_generate' });
-      // deleteAudio is the only reporter of meeting.audio_delete; the flag write carries no trigger.
-      expect(updateMeeting).toHaveBeenCalledWith(
-        'meeting-abc',
-        expect.objectContaining({ audioDeleted: true }),
-      );
+      expect(updateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ audioDeleted: true }));
 
       Object.defineProperty(window, 'location', { value: originalLocation, configurable: true });
-    });
-
-    it('sends the meeting id to /api/minutes so the audit event carries the meeting entity', async () => {
-      const { getMeeting } = await import('@/lib/storage');
-      vi.mocked(getMeeting).mockResolvedValue({
-        id: 'meeting-abc',
-        title: 'Test møde',
-        status: 'review',
-        createdAt: new Date().toISOString(),
-      } as never);
-
-      const fetchMock = vi.fn().mockImplementation((url: string) => {
-        if (url === '/api/skabeloner') {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve({ skabeloner: [] }) });
-        }
-        if (typeof url === 'string' && url.includes('/chapters')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve({ chapters: [] }) });
-        }
-        if (url === '/api/minutes') {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ content: { body: '# Referat' }, skabelonId: null }),
-          });
-        }
-        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-      });
-      global.fetch = fetchMock;
-
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByText('generér referat →')).toBeInTheDocument());
-      await user.click(screen.getByText('generér referat →'));
-
-      await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === '/api/minutes')).toBe(true));
-      const call = fetchMock.mock.calls.find((c) => c[0] === '/api/minutes')!;
-      expect(JSON.parse(call[1].body as string).meetingId).toBe('meeting-abc');
     });
 
     it('shows error message when minutes generation fails', async () => {
@@ -876,20 +836,12 @@ describe('TranscriptReview', () => {
   // ── Audio player bottom bar ────────────────────────────────────────────────
 
   describe('audio player bottom bar', () => {
-    it('reports audio_play (the meeting id only) when the audio element starts playing, however playback was started', async () => {
-      mockReport.mockClear();
+    it('reports audio_play with the meeting id only when the audio element starts playing', async () => {
       const { container } = setup({ audioUrl: '/audio/test.webm' });
-      const audio = await waitFor(() => {
-        const el = container.querySelector('audio');
-        expect(el).not.toBeNull();
-        return el as HTMLAudioElement;
-      });
-      expect(mockReport).not.toHaveBeenCalledWith('meeting.audio_play', expect.anything());
-      await act(async () => {
-        audio.dispatchEvent(new Event('play'));
-      });
-      expect(mockReport).toHaveBeenCalledWith('meeting.audio_play', 'meeting-abc');
-      expect(mockReport.mock.calls.filter((c) => c[0] === 'meeting.audio_play').every((c) => c.length === 2)).toBe(true);
+      const audio = await waitFor(() => container.querySelector('audio')!);
+      expect(mockReport).not.toHaveBeenCalled();
+      await act(async () => { audio.dispatchEvent(new Event('play')); });
+      expect(mockReport.mock.calls).toEqual([['meeting.audio_play', 'meeting-abc']]);
     });
 
     it('renders play button when audioUrl is provided', async () => {
@@ -1214,512 +1166,225 @@ describe('TranscriptReview', () => {
 
   describe('central templates', () => {
     const CENTRAL = {
-      id: 'cen-1',
-      source: 'central' as const,
-      name: 'Bestyrelsesmøde',
-      description: 'Fast format',
-      includeDeltagere: true,
-      includeBeslutningspunkter: false,
-      includeDagsorden: true,
-      includeDato: false,
-      locked: true as const,
-      version: 3,
-      allowUserInstruction: false,
-      allowToggleOverrides: false,
+      id: 'cen-1', source: 'central' as const, name: 'Bestyrelsesmøde', description: '', locked: true as const, version: 3,
+      includeDeltagere: true, includeBeslutningspunkter: false, includeDagsorden: true, includeDato: false,
+      allowUserInstruction: false, allowToggleOverrides: false,
     };
     const PERSONAL = {
-      id: 'per-1',
-      name: 'Min skabelon',
-      description: '',
-      prompt: 'Personlig prompt',
-      includeDeltagere: false,
-      includeBeslutningspunkter: true,
-      includeDagsorden: false,
-      includeDato: false,
-      isDefault: true,
-      createdAt: '',
-      updatedAt: '',
+      id: 'per-1', name: 'Min skabelon', description: '', prompt: 'Personlig prompt', isDefault: true, createdAt: '', updatedAt: '',
+      includeDeltagere: false, includeBeslutningspunkter: true, includeDagsorden: false, includeDato: false,
     };
-
-    interface MinutesReply { ok: boolean; status?: number; body: unknown }
+    const GONE = { ok: false, status: 404, body: { error: 'Skabelonen er ikke tilgængelig' } };
+    const UNAVAILABLE = 'Skabelonen er ikke længere tilgængelig. Vælg en anden skabelon.';
 
     function mockFetch(opts: {
-      personal?: unknown[];
-      central?: unknown[];
-      refreshed?: unknown[];
-      minutes?: MinutesReply;
+      personal?: unknown[]; central?: unknown[]; refreshed?: unknown[]; centralError?: boolean;
+      minutes?: { ok: boolean; status?: number; body: unknown };
     }) {
       let listCalls = 0;
       const fetchMock = vi.fn().mockImplementation((url: string) => {
         if (url === '/api/skabeloner') {
           listCalls += 1;
-          const central = listCalls > 1 && opts.refreshed ? opts.refreshed : (opts.central ?? []);
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ skabeloner: opts.personal ?? [], centralSkabeloner: central }),
-          });
-        }
-        if (typeof url === 'string' && url.includes('/chapters')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve({ chapters: [] }) });
+          const central = listCalls > 1 && opts.refreshed ? opts.refreshed : opts.central;
+          const body = { skabeloner: opts.personal ?? [], centralSkabeloner: central, centralError: opts.centralError };
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
         }
         if (url === '/api/minutes') {
           const m = opts.minutes ?? { ok: true, body: { content: { body: '# Referat' }, skabelonId: null } };
-          return Promise.resolve({ ok: m.ok, status: m.status ?? (m.ok ? 200 : 500), json: () => Promise.resolve(m.body) });
+          return Promise.resolve({ ok: m.ok, status: m.status ?? 200, json: () => Promise.resolve(m.body) });
         }
-        return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ chapters: [] }) });
       });
       global.fetch = fetchMock;
       return fetchMock;
     }
 
-    async function pickCentral(user: ReturnType<typeof userEvent.setup>, name = 'Bestyrelsesmøde') {
-      await user.click(screen.getByRole('button', { expanded: false, name: /Ingen skabelon|Min skabelon/ }));
-      await user.click(await screen.findByRole('option', { name: new RegExp(name) }));
+    /** Renders and waits until the template list has been applied (the picker shows `picked`). */
+    async function ready(opts: Parameters<typeof mockFetch>[0], picked = /Ingen skabelon/) {
+      const fetchMock = mockFetch(opts);
+      const user = userEvent.setup({ delay: null });
+      setup();
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/skabeloner'));
+      await waitFor(() => expect(screen.getByRole('button', { name: picked })).toBeInTheDocument());
+      return { fetchMock, user };
     }
 
-    function minutesBody(fetchMock: ReturnType<typeof vi.fn>) {
-      const call = fetchMock.mock.calls.find((c) => c[0] === '/api/minutes')!;
-      return JSON.parse(call[1].body as string) as Record<string, unknown>;
+    async function pick(user: ReturnType<typeof userEvent.setup>, from: RegExp, name: RegExp) {
+      await user.click(screen.getByRole('button', { name: from }));
+      await user.click(await screen.findByRole('option', { name }));
     }
 
-    async function generate(user: ReturnType<typeof userEvent.setup>) {
-      await user.click(screen.getByText('generér referat →'));
-    }
+    const minutesBodies = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls.filter((c) => c[0] === '/api/minutes').map((c) => JSON.parse(c[1].body as string));
+    const generate = (user: ReturnType<typeof userEvent.setup>) => user.click(screen.getByText('generér referat →'));
+    const pressed = () => ['Deltagere', 'Beslutningspunkter', 'Dagsorden', 'Dato']
+      .map((l) => screen.getByRole('button', { name: new RegExp(`^${l}`) }).getAttribute('aria-pressed'));
+    const isDefault = (o: HTMLElement) => o.querySelector('[aria-label="standard"]') !== null;
 
-    function stubLocation() {
-      const original = window.location;
-      Object.defineProperty(window, 'location', { value: { href: '' }, writable: true, configurable: true });
-      return () => Object.defineProperty(window, 'location', { value: original, configurable: true });
-    }
-
+    let restoreLocation: () => void;
     beforeEach(async () => {
       const { getMeeting } = await import('@/lib/storage');
       vi.mocked(getMeeting).mockResolvedValue({
         id: 'meeting-abc', title: 'Test møde', status: 'review', createdAt: new Date().toISOString(),
       } as never);
+      const original = window.location;
+      Object.defineProperty(window, 'location', { value: { href: '' }, writable: true, configurable: true });
+      restoreLocation = () => Object.defineProperty(window, 'location', { value: original, configurable: true });
     });
+    afterEach(() => restoreLocation());
 
-    it('groups central templates under "Centrale skabeloner" with a lock and version', async () => {
-      mockFetch({ central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await user.click(screen.getByRole('button', { name: /Ingen skabelon/ }));
-
-      expect(await screen.findByText('Centrale skabeloner')).toBeInTheDocument();
-      const option = screen.getByRole('option', { name: /Bestyrelsesmøde/ });
-      expect(option).toHaveTextContent('v3');
-      expect(option.querySelector('[aria-label="låst"]')).not.toBeNull();
-    });
-
-    it('lists the central group before the personal one and labels the personal group only next to central items', async () => {
-      mockFetch({ personal: [{ ...PERSONAL, isDefault: false }], central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await user.click(screen.getByRole('button', { name: /Ingen skabelon|Min skabelon/ }));
-
-      const names = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
-      expect(names[0]).toContain('Ingen skabelon');
-      expect(names[1]).toContain('Bestyrelsesmøde');
-      expect(names[2]).toContain('Min skabelon');
-      const central = screen.getByRole('group', { name: 'Centrale skabeloner' });
-      const own = screen.getByRole('group', { name: 'Egne skabeloner' });
-      expect(central.compareDocumentPosition(own) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(within(own).getByText('Egne skabeloner')).toBeInTheDocument();
-    });
-
-    it('shows no "Egne skabeloner" header when there are no central templates', async () => {
-      mockFetch({ personal: [PERSONAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+    it('lists central templates first (lock, version) and labels "Egne skabeloner" only next to them', async () => {
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
       await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      const options = await screen.findAllByRole('option');
+      expect(options.map((o) => o.textContent)).toEqual([
+        expect.stringContaining('Ingen skabelon'), expect.stringContaining('Bestyrelsesmøde'), expect.stringContaining('Min skabelon'),
+      ]);
+      expect(options[1]).toHaveTextContent('v3');
+      expect(options[1].querySelector('[aria-label="låst"]')).not.toBeNull();
+      expect(within(screen.getByRole('group', { name: 'Egne skabeloner' })).getByText('Egne skabeloner')).toBeInTheDocument();
+      expect(screen.getByText('Centrale skabeloner')).toBeInTheDocument();
+    });
 
+    it('shows neither group header nor a warning when the server sends no central templates', async () => {
+      const { user } = await ready({ personal: [PERSONAL] }, /Min skabelon/);
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
       expect(await screen.findByRole('option', { name: /Min skabelon/ })).toBeInTheDocument();
       expect(screen.queryByText('Egne skabeloner')).not.toBeInTheDocument();
       expect(screen.queryByText('Centrale skabeloner')).not.toBeInTheDocument();
+      expect(screen.queryByText(/kunne ikke hentes/)).not.toBeInTheDocument();
     });
 
-    it('selects a central default initially, seeds its toggles and marks it with the heart', async () => {
-      mockFetch({
+    it('warns (without blocking personal templates) when the central lookup failed', async () => {
+      await ready({ personal: [PERSONAL], centralError: true }, /Min skabelon/);
+      expect(screen.getByText(/centrale skabeloner kunne ikke hentes/)).toBeInTheDocument();
+    });
+
+    it('selects a central default initially, first in its group, locked and marked with the heart', async () => {
+      const { user } = await ready({
         // Server contract: with a central default, no personal item is flagged.
         personal: [{ ...PERSONAL, isDefault: false }],
-        central: [{ ...CENTRAL, isDefault: true }],
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Bestyrelsesmøde/ })).toBeInTheDocument());
-
-      // Seeded from the central flags (deltagere + dagsorden), locked.
-      const pressed = (l: string) => screen.getByRole('button', { name: new RegExp(`^${l}`) }).getAttribute('aria-pressed');
-      expect([pressed('Deltagere'), pressed('Beslutningspunkter'), pressed('Dagsorden'), pressed('Dato')])
-        .toEqual(['true', 'false', 'true', 'false']);
+        central: [{ ...CENTRAL, id: 'cen-a', name: 'Alfa' }, { ...CENTRAL, name: 'Beta', isDefault: true }],
+      }, /Beta/);
       expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeDisabled();
 
-      await user.click(screen.getByRole('button', { name: /Bestyrelsesmøde/ }));
-      const option = await screen.findByRole('option', { name: /Bestyrelsesmøde/ });
-      expect(option).toHaveAttribute('aria-selected', 'true');
-      expect(option.querySelector('[aria-label="standard"]')).not.toBeNull();
-      expect(screen.getByRole('option', { name: /Min skabelon/ }).querySelector('[aria-label="standard"]')).toBeNull();
-    });
-
-    it('puts the central default first in its group', async () => {
-      mockFetch({
-        central: [{ ...CENTRAL, id: 'cen-a', name: 'Alfa' }, { ...CENTRAL, id: 'cen-b', name: 'Beta', isDefault: true }],
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Beta/ })).toBeInTheDocument());
       await user.click(screen.getByRole('button', { name: /Beta/ }));
-
-      const names = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '');
-      expect(names[1]).toContain('Beta');
-      expect(names[2]).toContain('Alfa');
+      const options = await screen.findAllByRole('option');
+      expect(options.map((o) => o.textContent?.slice(0, 4))).toEqual(['Inge', 'Beta', 'Alfa', 'Min ']);
+      expect(options[1]).toHaveAttribute('aria-selected', 'true');
+      expect(options.map(isDefault)).toEqual([false, true, false, false]);
     });
 
     it('falls back to the personal default when no central template is the default', async () => {
-      mockFetch({ personal: [PERSONAL], central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
       expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
-
       await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
       const personal = await screen.findByRole('option', { name: /Min skabelon/ });
       expect(personal).toHaveAttribute('aria-selected', 'true');
-      expect(personal.querySelector('[aria-label="standard"]')).not.toBeNull();
-      expect(screen.getByRole('option', { name: /Bestyrelsesmøde/ }).querySelector('[aria-label="standard"]')).toBeNull();
+      expect(isDefault(personal)).toBe(true);
+      expect(isDefault(screen.getByRole('option', { name: /Bestyrelsesmøde/ }))).toBe(false);
     });
 
-    it('falls back to the personal default when a central default disappears after a 404', async () => {
-      mockFetch({
-        personal: [PERSONAL],
-        central: [{ ...CENTRAL, isDefault: true }],
-        refreshed: [],
-        minutes: { ok: false, status: 404, body: { error: 'Skabelonen er ikke tilgængelig' } },
+    it('locks the seeded toggles, hides the instruction box and sends the central flags, no customPrompt, and stores templateRef', async () => {
+      const { fetchMock, user } = await ready({
+        central: [CENTRAL],
+        minutes: { ok: true, body: { content: { body: '# Referat' }, skabelonId: 'cen-1', templateRef: { source: 'central', id: 'cen-1', version: 3 } } },
       });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Bestyrelsesmøde/ })).toBeInTheDocument());
-      await generate(user);
-      await screen.findByText('Skabelonen er ikke længere tilgængelig. Vælg en anden skabelon.');
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
-    });
-
-    it('seeds the toggles from the flags and disables them when overrides are not allowed', async () => {
-      mockFetch({ central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await pickCentral(user);
-
-      for (const label of ['Deltagere', 'Beslutningspunkter', 'Dagsorden', 'Dato']) {
-        const btn = screen.getByRole('button', { name: new RegExp(`^${label}`) });
-        expect(btn).toBeDisabled();
-        expect(btn).toHaveAttribute('title', 'Låst af din organisation');
-      }
-      // Seeded flags: deltagere + dagsorden on (their × marker is hidden while locked).
-      const pressed = (l: string) => screen.getByRole('button', { name: new RegExp(`^${l}`) }).getAttribute('aria-pressed');
-      expect([pressed('Deltagere'), pressed('Beslutningspunkter'), pressed('Dagsorden'), pressed('Dato')])
-        .toEqual(['true', 'false', 'true', 'false']);
-      expect(screen.queryAllByText('×')).toHaveLength(0);
-      expect(screen.getByText('Låst af din organisation')).toBeInTheDocument();
-    });
-
-    it('keeps toggles enabled (and seeded) when allowToggleOverrides is set', async () => {
-      mockFetch({ central: [{ ...CENTRAL, allowToggleOverrides: true }] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await pickCentral(user);
-
-      const dato = screen.getByRole('button', { name: /^Dato/ });
-      expect(dato).toBeEnabled();
-      expect(screen.queryByText('Låst af din organisation')).not.toBeInTheDocument();
-      // Seeded deltagere + dagsorden show the × marker; toggling Dato adds a third.
-      expect(screen.getAllByText('×')).toHaveLength(2);
-      await user.click(dato);
-      expect(screen.getAllByText('×')).toHaveLength(3);
-    });
-
-    it('hides the instruction box unless allowUserInstruction', async () => {
-      mockFetch({ central: [CENTRAL, { ...CENTRAL, id: 'cen-2', name: 'Åbent møde', allowUserInstruction: true }] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      expect(screen.getByPlaceholderText('Tilføj instruktioner…')).toBeInTheDocument();
-
-      await pickCentral(user);
-      expect(screen.queryByPlaceholderText(/Tilføj instruktioner/)).not.toBeInTheDocument();
-
-      await user.click(screen.getByRole('button', { name: /Bestyrelsesmøde/ }));
-      await user.click(await screen.findByRole('option', { name: /Åbent møde/ }));
-      expect(screen.getByPlaceholderText('Tilføj instruktioner til den låste skabelon…')).toBeInTheDocument();
-    });
-
-    it('sends skabelonSource=central, the raw id, the central flags and no customPrompt when locked', async () => {
-      const restore = stubLocation();
-      const fetchMock = mockFetch({ central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
       // Typed before choosing the central template: must not leak into the request.
       await user.type(screen.getByPlaceholderText('Tilføj instruktioner…'), 'min egen tekst');
-      await pickCentral(user);
-      await generate(user);
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
 
-      await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === '/api/minutes')).toBe(true));
-      const body = minutesBody(fetchMock);
-      expect(body.skabelonSource).toBe('central');
-      expect(body.skabelonId).toBe('cen-1');
+      for (const label of ['Deltagere', 'Beslutningspunkter', 'Dagsorden', 'Dato']) {
+        expect(screen.getByRole('button', { name: new RegExp(`^${label}`) })).toHaveAttribute('title', 'Låst af din organisation');
+        expect(screen.getByRole('button', { name: new RegExp(`^${label}`) })).toBeDisabled();
+      }
+      expect(pressed()).toEqual(['true', 'false', 'true', 'false']);
+      expect(screen.queryAllByText('×')).toHaveLength(0);
+      expect(screen.queryByPlaceholderText(/Tilføj instruktioner/)).not.toBeInTheDocument();
+
+      await generate(user);
+      const { appendMinutesVersion } = await import('@/lib/storage');
+      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
+      const [body] = minutesBodies(fetchMock);
       expect(body).not.toHaveProperty('customPrompt');
       expect(body).toMatchObject({
-        includeDeltagere: true,
-        includeBeslutningspunkter: false,
-        includeDagsorden: true,
-        includeDato: false,
+        meetingId: 'meeting-abc', skabelonSource: 'central', skabelonId: 'cen-1',
+        includeDeltagere: true, includeBeslutningspunkter: false, includeDagsorden: true, includeDato: false,
       });
-      restore();
+      expect(appendMinutesVersion).toHaveBeenCalledWith('meeting-abc', expect.anything(), 'cen-1',
+        { source: 'central', id: 'cen-1', version: 3, name: 'Bestyrelsesmøde' });
     });
 
-    it('sends customPrompt and toggled categories when the template allows it', async () => {
-      const restore = stubLocation();
-      const fetchMock = mockFetch({
-        central: [{ ...CENTRAL, allowUserInstruction: true, allowToggleOverrides: true }],
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await pickCentral(user);
+    it('sends customPrompt and toggled categories when the template allows them', async () => {
+      const { fetchMock, user } = await ready({ central: [{ ...CENTRAL, allowUserInstruction: true, allowToggleOverrides: true }] });
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
+      expect(screen.queryByText('Låst af din organisation')).not.toBeInTheDocument();
+      expect(screen.getAllByText('×')).toHaveLength(2);
       await user.type(screen.getByPlaceholderText('Tilføj instruktioner til den låste skabelon…'), 'vær kortfattet');
       await user.click(screen.getByRole('button', { name: /^Dato/ }));
       await generate(user);
 
-      await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === '/api/minutes')).toBe(true));
-      const body = minutesBody(fetchMock);
-      expect(body.skabelonSource).toBe('central');
-      expect(body.customPrompt).toBe('vær kortfattet');
-      expect(body.includeDato).toBe(true);
-      restore();
+      await waitFor(() => expect(minutesBodies(fetchMock)).toHaveLength(1));
+      expect(minutesBodies(fetchMock)[0]).toMatchObject({ skabelonSource: 'central', customPrompt: 'vær kortfattet', includeDato: true });
     });
 
-    it('sends skabelonSource=personal for personal and for "Ingen skabelon"', async () => {
-      const restore = stubLocation();
-      const fetchMock = mockFetch({ personal: [PERSONAL], central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+    it('sends skabelonSource=personal and stores a personal templateRef without a name', async () => {
+      const { fetchMock, user } = await ready({
+        personal: [PERSONAL], central: [CENTRAL],
+        minutes: { ok: true, body: { content: { body: '# Referat' }, skabelonId: 'per-1', templateRef: { source: 'personal', id: 'per-1', version: null } } },
+      }, /Min skabelon/);
       await generate(user);
-      await waitFor(() => expect(fetchMock.mock.calls.some((c) => c[0] === '/api/minutes')).toBe(true));
-      expect(minutesBody(fetchMock)).toMatchObject({ skabelonSource: 'personal', skabelonId: 'per-1' });
-      restore();
+      const { appendMinutesVersion } = await import('@/lib/storage');
+      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
+      expect(minutesBodies(fetchMock)[0]).toMatchObject({ skabelonSource: 'personal', skabelonId: 'per-1' });
+      expect(appendMinutesVersion).toHaveBeenLastCalledWith('meeting-abc', expect.anything(), 'per-1', { source: 'personal', id: 'per-1', version: null });
     });
 
-    it('never renders prompt text and hides "Gem som skabelon" for a central template', async () => {
+    it('never renders prompt text and closes and hides "Gem som skabelon" for a central template', async () => {
       // A prompt must not appear even if a (buggy) server sent one.
-      mockFetch({ central: [{ ...CENTRAL, prompt: 'HEMMELIG CENTRAL PROMPT' }] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      expect(screen.getByText('Gem som skabelon →')).toBeInTheDocument();
-      await pickCentral(user);
-
+      const { user } = await ready({ central: [{ ...CENTRAL, prompt: 'HEMMELIG CENTRAL PROMPT' }] });
+      await user.click(screen.getByText('Gem som skabelon →'));
+      expect(screen.getByText('Gem skabelon')).toBeInTheDocument();
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
+      expect(screen.queryByText('Gem skabelon')).not.toBeInTheDocument();
       expect(screen.queryByText('Gem som skabelon →')).not.toBeInTheDocument();
       expect(document.body.textContent).not.toContain('HEMMELIG CENTRAL PROMPT');
     });
 
-    it('closes an open save form when a central template is picked', async () => {
-      mockFetch({ central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await user.click(screen.getByText('Gem som skabelon →'));
-      expect(screen.getByText('Gem skabelon')).toBeInTheDocument();
-      await pickCentral(user);
-      expect(screen.queryByText('Gem skabelon')).not.toBeInTheDocument();
-    });
-
     it('restores personal behaviour when switching away from a central template', async () => {
-      mockFetch({ personal: [PERSONAL], central: [CENTRAL] });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      await pickCentral(user);
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
+      await pick(user, /Min skabelon/, /Bestyrelsesmøde/);
       expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeDisabled();
-
-      await user.click(screen.getByRole('button', { name: /Bestyrelsesmøde/ }));
-      await user.click(await screen.findByRole('option', { name: /Min skabelon/ }));
+      await pick(user, /Bestyrelsesmøde/, /Min skabelon/);
 
       expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
       expect(screen.getByPlaceholderText('Tilføj instruktioner…')).toBeInTheDocument();
       expect(screen.getByText('Gem som skabelon →')).toBeInTheDocument();
-      // Personal template flags re-seeded: only Beslutningspunkter is on.
-      expect(screen.getAllByText('×')).toHaveLength(1);
+      expect(pressed()).toEqual(['false', 'true', 'false', 'false']);
     });
 
-    it('shows the Danish unavailable message on 404 and refreshes the list', async () => {
-      const fetchMock = mockFetch({
-        central: [CENTRAL],
-        refreshed: [],
-        minutes: { ok: false, status: 404, body: { error: 'Skabelonen er ikke tilgængelig' } },
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await pickCentral(user);
+    it('on a central 404: shows the Danish message, refreshes the list and reselects the personal default', async () => {
+      const { fetchMock, user } = await ready({ personal: [PERSONAL], central: [CENTRAL], refreshed: [], minutes: GONE }, /Min skabelon/);
+      await pick(user, /Min skabelon/, /Bestyrelsesmøde/);
       await generate(user);
-
-      expect(
-        await screen.findByText('Skabelonen er ikke længere tilgængelig. Vælg en anden skabelon.'),
-      ).toBeInTheDocument();
-      await waitFor(() => {
-        expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(2);
-      });
-      // The gone template is no longer selected nor offered.
-      await waitFor(() => expect(screen.getByRole('button', { name: /Ingen skabelon/ })).toBeInTheDocument());
-      await user.click(screen.getByRole('button', { name: /Ingen skabelon/ }));
-      expect(screen.queryByRole('option', { name: /Bestyrelsesmøde/ })).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
+      expect(await screen.findByText(UNAVAILABLE)).toBeInTheDocument();
+      await waitFor(() => expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(2));
+      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+      expect(pressed()).toEqual(['false', 'true', 'false', 'false']);
       const { appendMinutesVersion } = await import('@/lib/storage');
       expect(appendMinutesVersion).not.toHaveBeenCalled();
-    });
 
-    it('reselects the personal default after a 404, so a second generate does not run without a template', async () => {
-      const fetchMock = mockFetch({
-        personal: [PERSONAL],
-        central: [CENTRAL],
-        refreshed: [],
-        minutes: { ok: false, status: 404, body: { error: 'Skabelonen er ikke tilgængelig' } },
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      await pickCentral(user);
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      expect(screen.queryByRole('option', { name: /Bestyrelsesmøde/ })).not.toBeInTheDocument();
       await generate(user);
-      await screen.findByText('Skabelonen er ikke længere tilgængelig. Vælg en anden skabelon.');
-      await waitFor(() => {
-        expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(2);
-      });
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      // Seeded from the personal default: only Beslutningspunkter is on.
-      expect(screen.getAllByText('×')).toHaveLength(1);
-
-      await generate(user);
-      await waitFor(() => {
-        expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/minutes')).toHaveLength(2);
-      });
-      const second = JSON.parse(fetchMock.mock.calls.filter((c) => c[0] === '/api/minutes')[1][1].body as string);
-      expect(second.skabelonId).toBe('per-1');
-      expect(second.skabelonSource).toBe('personal');
-      expect(second.includeBeslutningspunkter).toBe(true);
+      await waitFor(() => expect(minutesBodies(fetchMock)).toHaveLength(2));
+      expect(minutesBodies(fetchMock)[1]).toMatchObject({ skabelonId: 'per-1', skabelonSource: 'personal', includeBeslutningspunkter: true });
     });
 
     it('does not use the central message for a 404 on a personal template', async () => {
-      mockFetch({
-        personal: [PERSONAL],
-        minutes: { ok: false, status: 404, body: { error: 'Skabelon ikke fundet' } },
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+      const { user } = await ready({ personal: [PERSONAL], minutes: { ...GONE, body: { error: 'Skabelon ikke fundet' } } }, /Min skabelon/);
       await generate(user);
       expect(await screen.findByText('Skabelon ikke fundet')).toBeInTheDocument();
-    });
-
-    it('stores templateRef (with the picker name) alongside the generated minutes', async () => {
-      const restore = stubLocation();
-      mockFetch({
-        central: [CENTRAL],
-        minutes: {
-          ok: true,
-          body: {
-            content: { body: '# Referat' },
-            skabelonId: 'cen-1',
-            templateRef: { source: 'central', id: 'cen-1', version: 3 },
-          },
-        },
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(global.fetch).toHaveBeenCalledWith('/api/skabeloner'));
-      await pickCentral(user);
-      await generate(user);
-
-      const { appendMinutesVersion } = await import('@/lib/storage');
-      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
-      expect(appendMinutesVersion).toHaveBeenCalledWith(
-        'meeting-abc',
-        expect.anything(),
-        'cen-1',
-        { source: 'central', id: 'cen-1', version: 3, name: 'Bestyrelsesmøde' },
-      );
-      restore();
-    });
-
-    it('stores a personal templateRef without a name and tolerates a missing templateRef', async () => {
-      const restore = stubLocation();
-      mockFetch({
-        personal: [PERSONAL],
-        minutes: {
-          ok: true,
-          body: {
-            content: { body: '# Referat' },
-            skabelonId: 'per-1',
-            templateRef: { source: 'personal', id: 'per-1', version: null },
-          },
-        },
-      });
-      const user = userEvent.setup({ delay: null });
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      await generate(user);
-      const { appendMinutesVersion } = await import('@/lib/storage');
-      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
-      expect(appendMinutesVersion).toHaveBeenLastCalledWith('meeting-abc', expect.anything(), 'per-1', {
-        source: 'personal', id: 'per-1', version: null,
-      });
-      restore();
-    });
-
-    it('works against an older server that returns no centralSkabeloner', async () => {
-      global.fetch = vi.fn().mockImplementation((url: string) =>
-        Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve(url === '/api/skabeloner' ? { skabeloner: [PERSONAL] } : { chapters: [] }),
-        }),
-      );
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      await userEvent.setup({ delay: null }).click(screen.getByRole('button', { name: /Min skabelon/ }));
-      expect(screen.queryByText('Centrale skabeloner')).not.toBeInTheDocument();
-    });
-
-    it('warns (without blocking personal templates) when the central lookup failed (centralError)', async () => {
-      global.fetch = vi.fn().mockImplementation((url: string) =>
-        Promise.resolve({
-          ok: true,
-          json: () =>
-            Promise.resolve(
-              url === '/api/skabeloner' ? { skabeloner: [PERSONAL], centralSkabeloner: [], centralError: true } : { chapters: [] },
-            ),
-        }),
-      );
-      setup();
-      expect(await screen.findByText(/centrale skabeloner kunne ikke hentes/)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument();
-    });
-
-    it('shows no central warning when the lookup succeeded', async () => {
-      global.fetch = vi.fn().mockImplementation((url: string) =>
-        Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve(url === '/api/skabeloner' ? { skabeloner: [PERSONAL], centralSkabeloner: [] } : { chapters: [] }),
-        }),
-      );
-      setup();
-      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
-      expect(screen.queryByText(/kunne ikke hentes/)).not.toBeInTheDocument();
     });
   });
 });

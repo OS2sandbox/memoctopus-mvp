@@ -1,9 +1,7 @@
 /**
  * Next.js instrumentation hook (stable in Next 15, no config flag needed).
  * Runs once per server process — the place to start background work and the one-off
- * start-up bookkeeping: records a change of the system configuration in the audit log
- * (lib/system/config-fingerprint.ts) and loads the `catalogue` of the auth config file into
- * public.external_roles (lib/authz/external-roles.ts).
+ * start-up bookkeeping (config fingerprint audit, role catalogue from the auth config file).
  */
 export async function register(): Promise<void> {
   // Only the Node.js server runtime; the edge runtime has no pg pool.
@@ -22,19 +20,8 @@ export async function register(): Promise<void> {
     const { startPendingSweeper } = await import('@/lib/pending-sweeper');
     startPendingSweeper();
 
-    // Fire-and-forget: neither step throws or delays startup, and one failing must not skip the other.
-    // Both skip `next build` (NEXT_PHASE): not a start, so nothing is recorded or deactivated.
-    try {
-      const { checkConfigOnce } = await import('@/lib/system/config-fingerprint');
-      void checkConfigOnce();
-    } catch {
-      // Startup must never depend on the audit trail.
-    }
-    try {
-      const { syncConfigCatalogueOnce } = await import('@/lib/authz/external-roles');
-      void syncConfigCatalogueOnce();
-    } catch {
-      // Nor on the catalogue.
-    }
+    // Fire-and-forget (both skip `next build`): neither may stop start-up, nor one failing skip the other.
+    await import('@/lib/system/config-fingerprint').then((m) => void m.checkConfigOnce()).catch(() => {});
+    await import('@/lib/authz/external-roles').then((m) => void m.syncConfigCatalogueOnce()).catch(() => {});
   }
 }

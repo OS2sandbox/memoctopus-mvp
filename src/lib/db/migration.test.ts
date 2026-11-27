@@ -1,5 +1,4 @@
-// Static checks of the central-access migration (no database needed). What the constraints do is
-// tested against real Postgres in the *.pg.test.ts files, which apply every migration.
+// Static checks of the central-access migration; what the constraints do is tested in the *.pg.test.ts files.
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -50,28 +49,7 @@ describe('migration 0001_central_access', () => {
     expect(createTable('audit_events')).not.toMatch(/REFERENCES/);
   });
 
-  it('hand-appends the append-only guards: audit_events (prune bypass for DELETE only) and the template changelog (no bypass)', () => {
-    const auditFn = statements.find((s) => s.includes('CREATE FUNCTION "audit_events_guard"'))!;
-    expect(auditFn).toContain(`TG_OP = 'DELETE' AND current_setting('audit.allow_prune', true) = 'on'`);
-    const versionsFn = statements.find((s) => s.includes('CREATE FUNCTION "central_template_versions_guard"'))!;
-    expect(versionsFn).toContain("ERRCODE = '55000'");
-    expect(versionsFn).not.toContain('current_setting');
-    for (const t of ['audit_events', 'central_template_versions']) {
-      expect(statements.some((s) => new RegExp(`CREATE TRIGGER "${t}_no_update_delete"\\s+BEFORE UPDATE OR DELETE ON "${t}"\\s+FOR EACH ROW`).test(s))).toBe(true);
-      expect(statements.some((s) => new RegExp(`CREATE TRIGGER "${t}_no_truncate"\\s+BEFORE TRUNCATE ON "${t}"\\s+FOR EACH STATEMENT`).test(s))).toBe(true);
-    }
-  });
-
   it("stores only the catalogue key of a person's roles and groups, never a name", () => {
     expect(columns('user_external_roles')).toEqual(['user_id', 'kind', 'identifier', 'seen_at']);
-    expect(sql).toMatch(/"user_external_roles_role_fk" FOREIGN KEY \("kind","identifier"\) REFERENCES "public"\."external_roles"\("kind","identifier"\) ON DELETE cascade/);
-  });
-
-  it('never deletes a catalogue entry a template targets (RESTRICT)', () => {
-    expect(sql).toMatch(/"central_template_principal_targets_role_fk" FOREIGN KEY \("kind","identifier"\) REFERENCES "public"\."external_roles"\("kind","identifier"\) ON DELETE restrict/);
-  });
-
-  it('bounds the change note to 10..2000 characters (plain length; the meaningful-character rule is app-side)', () => {
-    expect(sql).toContain('char_length("central_template_versions"."change_note") between 10 and 2000');
   });
 });

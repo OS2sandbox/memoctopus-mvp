@@ -1,13 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
-// redirect()/notFound() throw in Next to halt rendering; mirror that.
 vi.mock('next/navigation', () => ({
-  redirect: vi.fn((url: string) => {
-    throw new Error(`REDIRECT:${url}`);
-  }),
-  notFound: vi.fn(() => {
-    throw new Error('NOT_FOUND');
-  }),
+  redirect: vi.fn((url: string) => { throw new Error(`REDIRECT:${url}`); }),
+  notFound: vi.fn(() => { throw new Error('NOT_FOUND'); }),
 }));
 vi.mock('@/lib/authz/guard', () => ({ getPrincipalForServerComponent: vi.fn() }));
 vi.mock('@/lib/audit/safe-log', () => ({ safeLogError: vi.fn() }));
@@ -16,32 +11,14 @@ import AdminIndexPage from './page';
 import { getPrincipalForServerComponent } from '@/lib/authz/guard';
 import { FAKE_PRINCIPAL_ADMIN, makePrincipal } from '@/test/helpers';
 
-const mockPrincipal = vi.mocked(getPrincipalForServerComponent);
-
-beforeEach(() => mockPrincipal.mockReset());
-
+// Which sections a principal sees (and 404 / sign-in redirect) is covered in page-gate.test.ts.
 describe('/admin index redirects to the first section the principal may open', () => {
   it.each([
-    ['an administrator', FAKE_PRINCIPAL_ADMIN, '/admin/brugere'],
-    ['a template manager', makePrincipal({ capabilities: ['template.use', 'template.manage'] }), '/admin/skabeloner'],
-    ['a log reader', makePrincipal({ capabilities: ['template.use', 'audit.read'] }), '/admin/log'],
-  ])('%s', async (_label, principal, target) => {
-    mockPrincipal.mockResolvedValue(principal);
-    await expect(AdminIndexPage()).rejects.toThrow(`REDIRECT:${target}`);
-  });
-
-  it('gives a user without any admin section a 404, like the layout', async () => {
-    mockPrincipal.mockResolvedValue(makePrincipal());
-    await expect(AdminIndexPage()).rejects.toThrow('NOT_FOUND');
-  });
-
-  it('gives a disabled administrator a 404', async () => {
-    mockPrincipal.mockResolvedValue({ ...FAKE_PRINCIPAL_ADMIN, disabled: true });
-    await expect(AdminIndexPage()).rejects.toThrow('NOT_FOUND');
-  });
-
-  it('sends a signed-out visitor to the landing page', async () => {
-    mockPrincipal.mockResolvedValue(null);
-    await expect(AdminIndexPage()).rejects.toThrow('REDIRECT:/?expired=1');
+    ['an administrator', FAKE_PRINCIPAL_ADMIN, 'REDIRECT:/admin/brugere'],
+    ['a log reader', makePrincipal({ capabilities: ['template.use', 'audit.read'] }), 'REDIRECT:/admin/log'],
+    ['a user without any admin section', makePrincipal(), 'NOT_FOUND'],
+  ])('%s', async (_label, principal, outcome) => {
+    vi.mocked(getPrincipalForServerComponent).mockResolvedValue(principal);
+    await expect(AdminIndexPage()).rejects.toThrow(outcome);
   });
 });

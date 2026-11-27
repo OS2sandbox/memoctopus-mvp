@@ -1,11 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 
-// The access gate (requireAppAccess) resolves the live principal; a plain
-// bruger unless a test says otherwise.
-vi.mock('@/lib/authz/principal', async () => ({
-  resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()),
-}));
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
 vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
 vi.mock('@/lib/auth', () => ({

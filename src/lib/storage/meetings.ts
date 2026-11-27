@@ -3,6 +3,7 @@ import { MeetingStatus } from '@/types';
 import { reportAuditEvent } from '@/lib/audit/client';
 import { withRetractableReport } from '@/lib/audit/retractable-report';
 import type { DeleteTrigger } from '@/lib/audit/events/meeting';
+import { reportedWrite } from './reported-write';
 
 function newId(): string {
   return crypto.randomUUID();
@@ -68,53 +69,30 @@ export async function updateMeeting(
   const db = await getDB();
   const existing = await db.get('meetings', id);
   if (!existing) return;
-  try {
-    await db.put('meetings', { ...existing, ...patch, updatedAt: new Date().toISOString() });
-  } catch (err) {
-    // The write failed: what it would have reported is reported as failed (outcome 'error').
-    try {
-      reportMeetingChanges(existing, patch, opts, 'error');
-    } catch {
-      // Reporting never changes how the write failed.
-    }
-    throw err;
-  }
-  try {
-    reportMeetingChanges(existing, patch, opts, 'success');
-  } catch {
-    // Reporting is best effort and must never turn a successful write into an error.
-  }
+  await reportedWrite(
+    () => db.put('meetings', { ...existing, ...patch, updatedAt: new Date().toISOString() }),
+    (o) => reportMeetingChanges(existing, patch, opts, o),
+  );
 }
 
 // Rows written by older versions may lack the array; treat that as empty.
-const sameStrings = (a: string[] | undefined, b: string[] | undefined) => {
-  const x = a ?? [];
-  const y = b ?? [];
-  return x.length === y.length && x.every((v, i) => v === y[i]);
-};
+const sameStrings = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-// Audit reporting is derived from what actually changed against the stored row, so
-// a write that repeats the current value (the participants effect re-saving on
-// mount) reports nothing. Reported here: a change of the participant list and of the
-// recording date. Audio deletion is NOT reported here: deleteAudio is its only reporter (it knows
-// whether audio existed; a Teams meeting never holds any, and the audioDeleted flag alone says
-// nothing about a file). Redaction is its two deletes, not an event of its own. Status changes are not audited, and neither is the
-// title here: pipeline steps also write it, so a RENAME by the person is reported where the person
-// makes it (settings page, minutes header) as meeting.metadata_edit. Only the opaque
-// meeting id and a participant COUNT leave here, never a name or the title.
+// Reports what actually changed against the stored row (a repeated value reports nothing): the participant
+// list (a COUNT) and the recording date. Not reported here: audio deletion (deleteAudio is its only
+// reporter), status, and the title (pipeline steps write it too; a person's rename is reported where they make it).
 function reportMeetingChanges(
   existing: StoredMeeting,
   patch: Partial<Omit<StoredMeeting, 'id' | 'createdAt'>>,
   opts: { automatic?: boolean },
-  outcome: 'success' | 'error',
+  o?: { outcome: 'error' },
 ): void {
   const id = existing.id;
-  // Success calls carry no options (success is the default); only a failed write says so.
-  const o = outcome === 'error' ? { outcome } : undefined;
-  if (opts.automatic !== true && patch.recordedAt !== undefined && patch.recordedAt !== existing.recordedAt) {
+  if (opts.automatic) return;
+  if (patch.recordedAt !== undefined && patch.recordedAt !== existing.recordedAt) {
     reportAuditEvent('meeting.metadata_edit', id, { field: 'recorded_at' }, o);
   }
-  if (opts.automatic !== true && patch.participants !== undefined && !sameStrings(patch.participants, existing.participants)) {
+  if (patch.participants !== undefined && !sameStrings(patch.participants, existing.participants)) {
     reportAuditEvent('meeting.metadata_edit', id, { field: 'participants', count: (patch.participants ?? []).length }, o);
   }
 }
@@ -125,14 +103,12 @@ export async function deleteMeeting(
   opts: { trigger?: DeleteTrigger } = {},
 ): Promise<void> {
   const trigger = opts.trigger ?? 'user';
-  // An automatic delete is reported before anything is awaited: it can run from the tab-close
-  // purge (pagehide), where a frozen page never gets to a later step. It is retracted when the
-  // meeting did not exist or the delete failed (see withRetractableReport).
+  // An automatic delete is reported before anything is awaited (it can run from the pagehide purge);
+  // withRetractableReport retracts it when the meeting did not exist or the delete failed.
   await withRetractableReport(
     trigger !== 'user',
     () => reportAuditEvent('meeting.delete', id, { trigger }),
     (retractIfMissing) => deleteMeetingRows(id, retractIfMissing),
-    // The delete itself threw: report it as failed instead of retracting it silently.
     () => reportAuditEvent('meeting.delete', id, { trigger }, { outcome: 'error' }),
   );
 }
@@ -158,6 +134,5 @@ async function deleteMeetingRows(id: string, retractIfMissing: () => void): Prom
   await tx.objectStore('audio').delete(id);
   await tx.objectStore('meetings').delete(id);
   await tx.done;
-  // Only a meeting that existed was deleted; a repeated call reports nothing.
   return existed;
 }

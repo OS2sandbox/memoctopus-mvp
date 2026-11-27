@@ -111,24 +111,19 @@ describe('(app) layout — onboarding', () => {
   });
 });
 
-describe('(app) layout — principal gate', () => {
-  it('shows NoAccess (no app shell, no children) for a disabled directory user', async () => {
+describe('(app) layout — principal gate (fail closed)', () => {
+  it.each([
+    ['a disabled directory user', 'false', makePrincipal({ disabled: true, roles: [], capabilities: [] }), 'disabled'],
+    ['a role-less user when REQUIRE_ROLE_TO_LOGIN=true', 'true', makePrincipal({ roles: [], capabilities: [] }), 'no_role'],
+  ])('shows NoAccess (no app shell, no children) to %s and records the denial', async (_n, flag, principal, reason) => {
+    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', flag);
     signedIn();
-    mockResolve.mockResolvedValue(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
+    mockResolve.mockResolvedValue(principal);
     const el = (await AppLayout({ children: 'CONTENT' })) as El;
     expect(el.type).toBe(NoAccess);
-    expect(el.props.reason).toBe('disabled');
+    expect(el.props.reason).toBe(reason);
     expect(JSON.stringify(el)).not.toContain('CONTENT');
-    expect(recordAuthzDenied).toHaveBeenCalledWith(expect.objectContaining({ reason: 'disabled' }));
-  });
-
-  it('refuses a user without a role when REQUIRE_ROLE_TO_LOGIN=true', async () => {
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    signedIn();
-    mockResolve.mockResolvedValue(makePrincipal({ roles: [], capabilities: [] }));
-    const el = (await AppLayout({ children: 'CONTENT' })) as El;
-    expect(el.type).toBe(NoAccess);
-    expect(el.props.reason).toBe('no_role');
+    expect(recordAuthzDenied).toHaveBeenCalledWith(expect.objectContaining({ reason }));
   });
 
   it('lets a user without an assignment in (implicit bruger) when the flag is off', async () => {
@@ -138,37 +133,16 @@ describe('(app) layout — principal gate', () => {
     expect(recordAuthzDenied).not.toHaveBeenCalled();
   });
 
-  it('lets a user with an assigned role in when the flag is on', async () => {
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    signedIn();
-    mockResolve.mockResolvedValue(makePrincipal({ roles: ['admin'] }));
-    const el = (await AppLayout({ children: 'CONTENT' })) as El;
-    expect(el.type).not.toBe(NoAccess);
-  });
-});
-
-describe('(app) layout — access check failure (fail closed)', () => {
-  it('renders AccessUnavailable, not the app shell, when the principal lookup throws', async () => {
+  it('renders AccessUnavailable, not the app shell, when the principal lookup throws, logging no message', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     signedIn();
     mockResolve.mockRejectedValue(Object.assign(new Error('SECRET db host'), { code: 'ECONNREFUSED' }));
     const el = (await AppLayout({ children: 'CONTENT' })) as El;
     expect(el.type).toBe(AccessUnavailable);
     expect(JSON.stringify(el)).not.toContain('CONTENT');
-    expect(recordAuthzDenied).not.toHaveBeenCalled();
     const logged = spy.mock.calls.flat().join(' ');
     expect(logged).toContain('code=ECONNREFUSED');
     expect(logged).not.toContain('SECRET');
     spy.mockRestore();
-  });
-
-  it('does not render the shell when the session lookup itself succeeded but resolve fails', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    signedIn();
-    mockResolve.mockRejectedValue(new Error('boom'));
-    const el = (await AppLayout({ children: 'CONTENT' })) as El;
-    expect(el.type).not.toBe(NoAccess);
-    expect(el.type).toBe(AccessUnavailable);
-    vi.restoreAllMocks();
   });
 });

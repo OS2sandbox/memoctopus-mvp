@@ -28,8 +28,7 @@ async function postHandler(req: NextRequest, ctx: { params: Promise<{ id: string
     return NextResponse.json({ error: 'Unknown format' }, { status: 400 });
   }
 
-  // The id in the URL is never verified against a meeting, so it becomes an audit
-  // entity only when it is a UUID. Title and content are never logged.
+  // The URL id is unverified: an audit entity only when a UUID. Title and content are never logged.
   const meetingId = asEntityUuid((await ctx.params).id);
   const audit = (outcome: 'success' | 'error') =>
     emitAudit(req, { type: 'export.download', actorUserId: session.user.id, outcome, entityId: meetingId, details: { format } });

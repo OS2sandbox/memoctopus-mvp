@@ -1,10 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-vi.mock('next/navigation', () => ({
-  redirect: vi.fn((url: string) => {
-    throw new Error(`REDIRECT:${url}`);
-  }),
-}));
+vi.mock('next/navigation', () => ({ redirect: vi.fn((url: string) => { throw new Error(`REDIRECT:${url}`); }) }));
 
 vi.mock('@/lib/authz/page-gate', () => ({ requireAdminSection: vi.fn() }));
 vi.mock('@/components/admin/AuditLog', () => ({ AuditLog: () => null }));
@@ -19,9 +15,7 @@ import SkabelonerPage from './skabeloner/page';
 
 const gate = vi.mocked(requireAdminSection);
 
-beforeEach(() => {
-  gate.mockReset().mockResolvedValue({} as never);
-});
+beforeEach(() => { gate.mockReset().mockResolvedValue({} as never); });
 
 // Each page repeats the gate for its own section: the layout is not re-rendered
 // on client-side navigation, so it cannot be the only check.
@@ -40,9 +34,7 @@ describe('admin pages gate their own section', () => {
   });
 
   it('does not render when the gate throws', async () => {
-    gate.mockImplementation(() => {
-      throw new Error('NOT_FOUND');
-    });
+    gate.mockRejectedValue(new Error('NOT_FOUND'));
     await expect(BrugerePage()).rejects.toThrow('NOT_FOUND');
   });
 });

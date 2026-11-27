@@ -100,10 +100,7 @@ export interface PendingTranscript {
   createdAt: number;
 }
 
-/**
- * Removes the transcript file and says what happened, so a deletion of a READY transcript can be
- * audited (teams.stash_delete) only when this call really removed it, and as an error when it could not.
- */
+/** Removes the transcript file; the result decides whether (and how) a teams.stash_delete is audited. */
 async function removeTranscriptFile(meetingId: string): Promise<'removed' | 'absent' | 'failed'> {
   try {
     await fs.unlink(transcriptPath(meetingId));
@@ -189,12 +186,11 @@ export async function sweepExpired(exceptId?: string): Promise<void> {
           if (f.endsWith('.transcript.json') && rec?.status === 'ready') readyTranscript = true;
         }
         if (newest === 0 || inProgress || now - newest <= TTL_MS) return;
-        // Who the stash belonged to, read before the owner binding goes with it (the audit actor).
+        // The audit actor, read before the owner binding goes.
         const owner = readyTranscript ? await getMeetingOwner(id) : null;
         await deletePendingMeta(id);
         const removed = await removeTranscriptFile(id);
         await fs.unlink(ownerPath(id)).catch(() => {});
-        // Only a transcript with content is a server-held copy worth a row; a failed or half-written one holds none.
         if (readyTranscript && removed !== 'absent') {
           await recordTeamsStashDelete({ trigger: 'ttl', meetingId: id, userId: owner, failed: removed === 'failed' });
         }
@@ -219,7 +215,6 @@ export async function acknowledgePendingTranscript(meetingId: string, actorUserI
   await deletePendingMeta(meetingId);
   const removed = await removeTranscriptFile(meetingId);
   await fs.unlink(ownerPath(meetingId)).catch(() => {});
-  // Audited only when this call took a transcript with content off the server (an idempotent repeat does not).
   if (stashed?.status === 'ready' && removed !== 'absent') {
     await recordTeamsStashDelete({ trigger: 'handoff', meetingId, userId: actorUserId, failed: removed === 'failed' });
   }

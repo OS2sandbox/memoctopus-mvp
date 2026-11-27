@@ -27,16 +27,14 @@ describe('requireAddinUser', () => {
     expect(mockAccess).toHaveBeenCalledWith('user-1');
   });
 
-  it('refuses a person the access check refuses (disabled, or no role when one is required)', async () => {
-    mockAccess.mockResolvedValueOnce('forbidden');
+  it.each([
+    ['forbidden', 403],
+    ['unavailable', 503],
+  ] as const)('refuses (fails closed) when the access check answers %s', async (answer, status) => {
+    mockAccess.mockResolvedValueOnce(answer);
     const err = await requireAddinUser(new Headers()).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AddinAuthError);
-    expect(err).toMatchObject({ code: 'forbidden', status: 403 });
-  });
-
-  it('fails closed when the access check cannot be made', async () => {
-    mockAccess.mockResolvedValueOnce('unavailable');
-    await expect(requireAddinUser(new Headers())).rejects.toMatchObject({ code: 'unavailable', status: 503 });
+    expect(err).toMatchObject({ code: answer, status });
   });
 
   it('never asks about access for a token it could not verify', async () => {

@@ -26,7 +26,6 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
 
     const { disarmed, failureCode } = await unregisterTeamsMeeting(userId, row);
     console.log(`[outlook] ${userId} switched off ${id} (disarmed: ${disarmed})`);
-    // Disarming PATCHes the user's Teams meeting options back; `disarmed: false` says it could not be done.
     await recordTeamsUnregister(req, { userId, meetingId: id, disarmed, ...(failureCode ? { code: failureCode } : {}) });
     return NextResponse.json({ ok: true, disarmed });
   } catch (err) {

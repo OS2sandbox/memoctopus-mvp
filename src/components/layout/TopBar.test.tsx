@@ -53,21 +53,13 @@ vi.mock('@/lib/auth-client', () => ({
   useSession: () => mockSessionData,
 }));
 
-let mockMe: { data: unknown; loading: boolean; error: string | null; reload: () => void } = {
-  data: null,
-  loading: true,
-  error: null,
-  reload: () => {},
-};
+type Me = { data: unknown; loading: boolean; error: string | null; reload: () => void };
+let mockMe: Me = { data: null, loading: true, error: null, reload: () => {} };
 vi.mock('@/lib/hooks/use-me', () => ({ useMe: () => mockMe }));
-
-const meWith = (capabilities: string[]) => ({
-  user: { id: 'u1', name: 'A', email: 'a@example.com' },
-  roles: ['bruger'],
-  capabilities,
-  source: 'local',
-  readOnly: false,
-});
+const setMe = (capabilities: string[] | null, extra: Partial<Me> = {}) => {
+  const data = capabilities && { user: { id: 'u1', name: 'A', email: 'a@example.com' }, roles: ['bruger'], capabilities, source: 'local', readOnly: false };
+  mockMe = { data, loading: false, error: null, reload: () => {}, ...extra };
+};
 
 let mockHasAudio = false;
 
@@ -174,44 +166,25 @@ describe('TopBar — basic rendering', () => {
 // ── Administration link ────────────────────────────────────────────────────
 
 describe('TopBar — Administration link', () => {
-  it('is not shown while /api/me is loading (no flash for ordinary users)', () => {
-    mockMe = { data: null, loading: true, error: null, reload: () => {} };
+  it.each([
+    ['while /api/me is loading (no flash for ordinary users)', null, { loading: true }],
+    ['when /api/me failed', null, { error: 'x' }],
+    ['to an ordinary user', ['template.use'], {}],
+  ] as const)('is not shown %s', (_n, caps, extra) => {
+    setMe(caps && [...caps], extra);
     renderTopBar();
     expect(screen.queryByRole('link', { name: 'Administration' })).toBeNull();
   });
 
-  it('is not shown when /api/me failed', () => {
-    mockMe = { data: null, loading: false, error: 'x', reload: () => {} };
+  it.each(['access.manage', 'template.manage', 'audit.read'])('is shown next to the existing nav for a user with %s', (cap) => {
+    setMe(['template.use', cap]);
     renderTopBar();
-    expect(screen.queryByRole('link', { name: 'Administration' })).toBeNull();
-  });
-
-  it('is not shown to an ordinary user', () => {
-    mockMe = { data: meWith(['template.use']), loading: false, error: null, reload: () => {} };
-    renderTopBar();
-    expect(screen.queryByRole('link', { name: 'Administration' })).toBeNull();
-  });
-
-  it.each([['access.manage'], ['template.manage'], ['audit.read']])(
-    'is shown for a user with %s',
-    (cap) => {
-      mockMe = { data: meWith(['template.use', cap]), loading: false, error: null, reload: () => {} };
-      renderTopBar();
-      expect(screen.getByRole('link', { name: 'Administration' })).toHaveAttribute('href', '/admin');
-    },
-  );
-
-  it('keeps the existing nav and sign-out intact next to it', () => {
-    mockMe = { data: meWith(['template.use', 'access.manage']), loading: false, error: null, reload: () => {} };
-    mockSessionData = { data: { user: { email: 'a@example.com', id: 'u1' } } };
-    renderTopBar();
-    expect(screen.getByRole('link', { name: 'Optag' })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Administration' })).toHaveAttribute('href', '/admin');
     expect(screen.getByRole('link', { name: 'Arkiv' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'log ud' })).toBeInTheDocument();
   });
 
   it('is highlighted on /admin sub-pages and navigates via the router', () => {
-    mockMe = { data: meWith(['template.use', 'access.manage']), loading: false, error: null, reload: () => {} };
+    setMe(['template.use', 'access.manage']);
     mockPathname = '/admin/brugere';
     renderTopBar();
     const link = screen.getByRole('link', { name: 'Administration' });
@@ -221,7 +194,7 @@ describe('TopBar — Administration link', () => {
   });
 
   it('still prompts before leaving a review with pending audio', () => {
-    mockMe = { data: meWith(['template.use', 'access.manage']), loading: false, error: null, reload: () => {} };
+    setMe(['template.use', 'access.manage']);
     mockPathname = '/meeting/m1/review';
     mockHasAudio = true;
     renderTopBar();

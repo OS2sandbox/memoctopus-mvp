@@ -80,11 +80,10 @@ function skabelonToCats(
   };
 }
 
-// The user's own default, or the first one when none is flagged.
-// A refused or interrupted play() (autoplay policy, a seek that aborts it) is not an error the user
-// can act on: the transport state follows the audio element's own play/pause events.
+// A refused or interrupted play() is not actionable: the transport follows the element's own events.
 const ignorePlayRejection = (): void => {};
 
+// The user's own default, or the first one when none is flagged.
 const defaultSkabelonOf = (list: Skabelon[]): Skabelon | undefined => list.find((s) => s.isDefault) ?? list[0];
 
 // Picker values: '' = Ingen skabelon, a bare uuid = personal template, and
@@ -360,8 +359,7 @@ export function TranscriptReview({
   // injections (Deltagere / Beslutningspunkter / Dagsorden), seeded from the
   // selected Skabelon but overridable here in gennemgang.
   const [skabeloner, setSkabeloner] = useState<Skabelon[]>([]);
-  // Locked templates delegated by the organisation. The summary never carries a
-  // prompt: the server applies it, the client only needs the flags and the rules.
+  // Locked templates delegated by the organisation; the summary never carries a prompt.
   const [centralSkabeloner, setCentralSkabeloner] = useState<CentralSkabelonSummary[]>([]);
   // The server could not read the shared list: say so instead of silently showing no 'Centrale skabeloner' group.
   const [centralError, setCentralError] = useState(false);
@@ -391,8 +389,6 @@ export function TranscriptReview({
   const selectedCentral = selectedCentralId
     ? centralSkabeloner.find((c) => c.id === selectedCentralId) ?? null
     : null;
-  // Personal-only machinery (save-as-template, effective prompt) never sees a
-  // central selection.
   const selectedSkabelon = selectedCentralId ? null : skabeloner.find((s) => s.id === selectedSkabelonId) ?? null;
   const togglesLocked = !!selectedCentral && !selectedCentral.allowToggleOverrides;
   const instructionAllowed = !selectedCentral || selectedCentral.allowUserInstruction;
@@ -457,7 +453,6 @@ export function TranscriptReview({
         const d = await res.json().catch(() => ({}));
         throw new Error(d.error ?? (mode === 'update' ? 'Kunne ikke opdatere skabelon' : 'Kunne ikke gemme skabelon'));
       }
-      // The flag is already the effective default (a central default wins), as in GET.
       const { skabelon } = (await res.json()) as { skabelon: Skabelon };
       if (mode === 'update') {
         setSkabeloner((prev) => prev.map((s) => (s.id === skabelon.id ? skabelon : s)));
@@ -523,8 +518,7 @@ export function TranscriptReview({
     setSavedHint(null);
     const centralId = centralIdOf(id);
     if (centralId) {
-      // Seed from the delegated flags; the form for saving a personal template
-      // has no meaning for a prompt this client never holds.
+      // The save-as-template form has no meaning for a prompt this client never holds.
       closeTemplateForm();
       setCats(skabelonToCats(centralSkabeloner.find((c) => c.id === centralId)));
       return;
@@ -534,10 +528,8 @@ export function TranscriptReview({
     setCats(skabelonToCats(s));
   }
 
-  // A central template can be archived or un-delegated while the review screen
-  // is open. Refresh the list and replace a selection that no longer resolves with the
-  // personal default, as on first load: an empty selection would make the next
-  // generate silently use no template.
+  // A central template can be archived or un-delegated while this screen is open: refresh, and
+  // replace a vanished selection with the personal default (empty would mean "no template").
   async function refreshAfterCentralGone() {
     try {
       const { personal, central, centralError: centralFailed } = await fetchSkabeloner();
@@ -996,8 +988,7 @@ export function TranscriptReview({
       const processedSegments = displaySegments;
       // Locked categories are the delegated flags, not whatever the toggles hold.
       const sentCats = selectedCentral && togglesLocked ? skabelonToCats(selectedCentral) : cats;
-      // The free-text box is hidden for a central template that forbids it; never
-      // send text the user could not see.
+      // Never send text from a box the user could not see.
       const sentCustomPrompt = instructionAllowed ? customText.trim() || undefined : undefined;
       // The recording date — used when the "Dato" category is enabled. Prefer the
       // audio's own date (recordedAt); fall back to createdAt for legacy meetings.
@@ -1011,7 +1002,7 @@ export function TranscriptReview({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            // Opaque id only: lets the audit log tie minutes.generate to the meeting.
+            // Opaque id: ties the minutes.generate audit event to the meeting.
             meetingId,
             segments: processedSegments,
             participants: editableParticipants.filter(Boolean),

@@ -9,10 +9,7 @@ export async function ensureUserSchema(userId: string): Promise<void> {
   const client = await pool.connect();
 
   try {
-    // A person's schema holds skabeloner, skabelon_versions, skabelon_central_default, the Microsoft Teams tables
-    // (teams_meetings, teams_meeting_snapshots) and the onboarding tables. Schemas created by older versions
-    // still carry unused meetings/transcripts/minutes/minute_versions/audio_files/templates tables and a
-    // meeting_status enum; they are deliberately left in place (never created, never dropped here).
+    // Older schemas still carry the unused meeting tables and meeting_status enum: left in place, never dropped.
     await client.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
 
     await client.query('BEGIN');
@@ -141,9 +138,7 @@ export async function ensureUserSchema(userId: string): Promise<void> {
       )
     `);
 
-    // The person's default template when it is a CENTRAL one (a personal default is the flag on its row).
-    // One row at most; the id is not a foreign key (central templates live in public). It is only used
-    // while that template is still available to the person, so it can never grant anything.
+    // The person's CENTRAL default template, if any: one row at most, a plain pointer (no FK into public).
     await client.query(`
       CREATE TABLE IF NOT EXISTS "${schema}".skabelon_central_default (
         singleton   BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
@@ -152,8 +147,7 @@ export async function ensureUserSchema(userId: string): Promise<void> {
       )
     `);
 
-    // Earlier versions of the app also stored a (never read) JSONB copy of the prompt per version. It is
-    // no longer written; relax a NOT NULL on schemas that still have the column, and keep its data.
+    // Older schemas have a never-read `snapshot` copy of the prompt: relax its NOT NULL, keep its data.
     const legacySnapshot = await client.query(
       `SELECT 1 FROM information_schema.columns
         WHERE table_schema = $1 AND table_name = 'skabelon_versions'
@@ -332,8 +326,7 @@ export async function queryUserSchema<T = Record<string, unknown>>(
     const result = await client.query(sql, params);
     return result.rows as T[];
   } finally {
-    // The pooled connection would otherwise keep this user's search_path for the
-    // next borrower. If the reset fails its state is unknown, so destroy it.
+    // Else the next borrower keeps this user's search_path; a failed reset leaves it unknown, so destroy it.
     try {
       await client.query('RESET search_path');
     } catch {
@@ -355,11 +348,7 @@ export async function queryUserSchemaOne<T = Record<string, unknown>>(
 /** The query function handed to a `withUserSchemaTx` callback: same search_path, same transaction. */
 export type UserSchemaTxQuery = <T = Record<string, unknown>>(sql: string, params?: unknown[]) => Promise<T[]>;
 
-/**
- * Runs `fn` in ONE transaction on one connection with the user's search_path (BEGIN ... COMMIT, ROLLBACK
- * when `fn` throws). For changes that must be atomic (a template row and its changelog row) or
- * serialised by a row lock (SELECT ... FOR UPDATE).
- */
+/** Runs `fn` in ONE transaction with the user's search_path, for atomic or row-locked changes. */
 export async function withUserSchemaTx<T>(userId: string, fn: (query: UserSchemaTxQuery) => Promise<T>): Promise<T> {
   if (!initializedSchemas.has(userId)) {
     await ensureUserSchema(userId);
@@ -370,8 +359,7 @@ export async function withUserSchemaTx<T>(userId: string, fn: (query: UserSchema
   try {
     await client.query('BEGIN');
     try {
-      // LOCAL: the setting ends with the transaction (COMMIT or ROLLBACK), so nothing leaks to the next
-      // borrower of the pooled connection and no RESET is needed.
+      // LOCAL: ends with the transaction, so nothing leaks to the next borrower and no RESET is needed.
       await client.query(`SET LOCAL search_path TO "${schemaName(userId)}", public`);
       const out = await fn(async <R = Record<string, unknown>>(sql: string, params: unknown[] = []) => {
         const result = await client.query(sql, params);

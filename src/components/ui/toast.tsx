@@ -1,7 +1,6 @@
 'use client';
 
 import * as React from 'react';
-import { cva } from 'class-variance-authority';
 import { cn } from '@/lib/utils';
 
 type ToastVariant = 'info' | 'success' | 'error';
@@ -9,71 +8,38 @@ type ToastVariant = 'info' | 'success' | 'error';
 export interface ToastOptions {
   message: string;
   variant?: ToastVariant;
-  /** Milliseconds before auto-dismiss. 0 keeps the toast until dismissed. */
-  duration?: number;
-}
-
-interface ToastItem {
-  id: number;
-  message: string;
-  variant: ToastVariant;
 }
 
 interface ToastContextValue {
-  toast: (options: ToastOptions | string) => number;
-  dismiss: (id: number) => void;
+  toast: (options: ToastOptions) => void;
 }
 
 const ToastContext = React.createContext<ToastContextValue | null>(null);
 
-const DEFAULT_DURATION = 5000;
+const DURATION_MS = 5000;
 
-const toastVariants = cva(
-  'pointer-events-auto flex items-start gap-2.5 rounded-[var(--radius)] border px-3 py-2.5 text-[13px] leading-snug shadow-lg bg-[var(--surface)]',
-  {
-    variants: {
-      variant: {
-        info: 'border-[var(--line-strong)] text-[var(--ink)]',
-        success: 'border-[var(--ok)] text-[var(--ok)]',
-        error: 'border-[var(--danger)] bg-[var(--danger-wash)] text-[var(--danger)]',
-      },
-    },
-    defaultVariants: { variant: 'info' },
-  },
-);
+const VARIANT_CLASSES: Record<ToastVariant, string> = {
+  info: 'border-[var(--line-strong)] text-[var(--ink)]',
+  success: 'border-[var(--ok)] text-[var(--ok)]',
+  error: 'border-[var(--danger)] bg-[var(--danger-wash)] text-[var(--danger)]',
+};
 
-interface ToastProviderProps {
-  children?: React.ReactNode;
-}
-
-export function ToastProvider({ children }: ToastProviderProps) {
-  const [items, setItems] = React.useState<ToastItem[]>([]);
+export function ToastProvider({ children }: { children?: React.ReactNode }) {
+  const [items, setItems] = React.useState<Array<{ id: number; message: string; variant: ToastVariant }>>([]);
   const timers = React.useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const nextId = React.useRef(1);
 
   const dismiss = React.useCallback((id: number) => {
-    const t = timers.current.get(id);
-    if (t !== undefined) {
-      clearTimeout(t);
-      timers.current.delete(id);
-    }
+    clearTimeout(timers.current.get(id));
+    timers.current.delete(id);
     setItems((prev) => prev.filter((i) => i.id !== id));
   }, []);
 
   const toast = React.useCallback(
-    (options: ToastOptions | string) => {
-      const opts: ToastOptions = typeof options === 'string' ? { message: options } : options;
+    ({ message, variant = 'info' }: ToastOptions) => {
       const id = nextId.current++;
-      const variant = opts.variant ?? 'info';
-      setItems((prev) => [...prev, { id, message: opts.message, variant }]);
-      const duration = opts.duration ?? DEFAULT_DURATION;
-      if (duration > 0) {
-        timers.current.set(
-          id,
-          setTimeout(() => dismiss(id), duration),
-        );
-      }
-      return id;
+      setItems((prev) => [...prev, { id, message, variant }]);
+      timers.current.set(id, setTimeout(() => dismiss(id), DURATION_MS));
     },
     [dismiss],
   );
@@ -87,7 +53,7 @@ export function ToastProvider({ children }: ToastProviderProps) {
     };
   }, []);
 
-  const value = React.useMemo(() => ({ toast, dismiss }), [toast, dismiss]);
+  const value = React.useMemo(() => ({ toast }), [toast]);
 
   return (
     <ToastContext.Provider value={value}>
@@ -100,7 +66,14 @@ export function ToastProvider({ children }: ToastProviderProps) {
         className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2"
       >
         {items.map((item) => (
-          <div key={item.id} data-variant={item.variant} className={cn(toastVariants({ variant: item.variant }))}>
+          <div
+            key={item.id}
+            data-variant={item.variant}
+            className={cn(
+              'pointer-events-auto flex items-start gap-2.5 rounded-[var(--radius)] border px-3 py-2.5 text-[13px] leading-snug shadow-lg bg-[var(--surface)]',
+              VARIANT_CLASSES[item.variant],
+            )}
+          >
             <span className="flex-1">{item.message}</span>
             <button
               type="button"

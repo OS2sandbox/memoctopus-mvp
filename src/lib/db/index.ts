@@ -34,11 +34,8 @@ export { pool };
  * ordinary request handling. The caller owns its lifecycle: `connect()`, then
  * `end()` once done (a `finally`, not a `release()` back to any pool).
  *
- * The connection sits idle for minutes, so a database restart or a proxy
- * dropping it emits `'error'` on the client; with no listener Node rethrows it
- * as an uncaught exception and the whole server dies. The listener only logs:
- * Postgres releases a session advisory lock when its connection goes, and the
- * caller's own unlock/`end()` already tolerate a dead client.
+ * A dropped idle connection emits `'error'`, which unhandled kills the server; the
+ * listener only logs (the session lock goes with the connection).
  */
 export function createDbClient(): Client {
   const client = new Client({ connectionString: process.env.DATABASE_URL! });

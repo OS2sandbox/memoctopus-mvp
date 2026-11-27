@@ -21,7 +21,6 @@ async function postHandler(req: NextRequest, _ctx: Params) {
     const clarifications = await analyzeClarifications(transcript);
     return NextResponse.json({ clarifications });
   } catch (err) {
-    // Fails soft (empty result); the log line carries error name/status/code only.
     safeLogError('clarifications route', err);
     return NextResponse.json({ clarifications: [] });
   }

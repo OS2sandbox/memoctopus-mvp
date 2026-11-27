@@ -21,7 +21,6 @@ async function postHandler(req: NextRequest, _ctx: Params) {
     const chapters = await groupIntoChapters(segments);
     return NextResponse.json({ chapters });
   } catch (err) {
-    // Fails soft (empty result); the log line carries error name/status/code only.
     safeLogError('chapters route', err);
     return NextResponse.json({ chapters: [] });
   }

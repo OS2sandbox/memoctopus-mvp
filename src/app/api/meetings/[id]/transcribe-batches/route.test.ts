@@ -1,10 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The access gate (requireAppAccess) resolves the live principal; a plain
-// bruger unless a test says otherwise.
-vi.mock('@/lib/authz/principal', async () => ({
-  resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()),
-}));
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
 vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
 vi.mock('next/headers', () => ({
@@ -29,11 +26,7 @@ vi.mock('@/lib/audio/vad-batch-server', () => ({
 
 import { NextRequest } from 'next/server';
 const mockRecord = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/audit/record', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/audit/record')>()),
-  recordServerEvent: mockRecord,
-}));
-
+vi.mock('@/lib/audit/record', () => ({ recordServerEvent: mockRecord }));
 import { POST } from './route';
 import { auth } from '@/lib/auth';
 import { FAKE_SESSION } from '@/test/helpers';
@@ -158,8 +151,7 @@ describe('audit', () => {
 
   beforeEach(() => {
     mockRecord.mockReset().mockResolvedValue({ status: 'stored' });
-    mockGetSession.mockReset();
-    mockGetSession.mockResolvedValue(FAKE_SESSION as never);
+    mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
   });
 
   it('records the upload (size, time, meeting) once the stream is done, in the VAD and the ensemble path', async () => {
@@ -183,7 +175,6 @@ describe('audit', () => {
       });
       expect(e.outcome ?? 'success').toBe('success');
     }
-    // Metadata only: the transcript never reaches the audit log.
     expect(JSON.stringify(events())).not.toContain('hemmelig');
   });
 
@@ -203,10 +194,9 @@ describe('audit', () => {
   });
 
   it('records an error outcome with a closed code when transcription fails (the stream still reports the error)', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     mockPrepare.mockRejectedValueOnce(Object.assign(new Error('ffmpeg failed: Jensens barn'), { status: 502 }));
     expect((await readEvents(await POST(makeAudioRequest(5_000), UUID_PARAMS))).at(-1)).toMatchObject({ type: 'error' });
-    spy.mockRestore();
     expect(events()).toHaveLength(1);
     expect(events()[0]).toMatchObject({ type: 'audio.upload', outcome: 'error', details: { channel: 'batch', outcomeCode: 'http_502' } });
     expect(JSON.stringify(events())).not.toContain('Jensen');

@@ -87,17 +87,11 @@ export interface PollOptions {
    * ever made and the same failure is shown forever.
    */
   force?: boolean;
-  /**
-   * Who started this poll, for the audit log: the background tick (default) or a person
-   * pressing "Tjek nu" / "Prøv igen" (`manual`).
-   */
+  /** For the audit log: the background tick (default) or a person pressing "Tjek nu" / "Prøv igen". */
   trigger?: 'poller' | 'manual';
 }
 
-/**
- * What one poll came to, for the audit event: a verdict only (ready, or failed for good), never a
- * poll that found nothing yet or was throttled. Set by {@link pollMeetingInner}, reported by {@link pollMeeting}.
- */
+/** A poll's audit verdict (ready, or failed for good); a poll that found nothing yet or was throttled has none. */
 interface FetchVerdict {
   result: 'ready' | 'failed';
   transcript: boolean;
@@ -210,7 +204,6 @@ async function pollMeetingInner(
   }
 
   if (gaveUp) {
-    // Nothing was found within the window; a row that was only waiting for a new sign-in says so.
     failed(row.state === 'needs_reauth' ? 'reauth_required' : 'gave_up');
     return await markPollAttempt(userId, id, {
       state: 'failed',
@@ -261,7 +254,7 @@ async function pollMeetingInner(
     );
 
     if (outcome.status === 'ready') {
-      // An idempotent hit on a stash that was already ready (no ids) fetched nothing this time.
+      // No ids: an already-ready stash, nothing fetched this time.
       if (outcome.transcriptId != null || outcome.recordingId != null) {
         verdict.value = {
           result: 'ready',
@@ -301,18 +294,14 @@ async function pollMeetingInner(
     // Nothing yet — back to waiting, and try again after the backoff.
     return await waiting('awaiting_teams', null, outcome.transient, outcome.recordingStalled);
   } catch (err) {
-    // The person deleted the meeting while this run was working on it: their DELETE
-    // could not remove the stash (a run in progress is spared), and the run has just
-    // written its result to a row that is gone. Nobody will collect it, so remove it now.
-    // The recording stays in OneDrive: it is only deleted once the person has the
-    // transcript (queueRecordingCleanup), and this person never got it.
+    // The person deleted the meeting mid-run (their DELETE spared the stash): nobody will collect it, so
+    // remove it. The recording stays in OneDrive: it is only deleted once the person has the transcript.
     if (await rowVanished(userId, id)) {
       try {
         await acknowledgePendingTranscript(id, userId);
       } catch (ackErr) {
         safeLogError(`teams/poller ${id}: could not remove the server-held transcript of a deleted meeting`, ackErr);
       }
-      // Nothing was fetched for the person: they deleted the meeting.
       verdict.value = undefined;
       return row;
     }
@@ -495,12 +484,8 @@ function sameInstant(a: Date | null, b: Date | null): boolean {
 }
 
 /**
- * True when the person's directory user is disabled (left the organisation).
- * The stored Microsoft token outlives that, and the poller acts without a
- * session, so it must check the flag itself. Deliberately not `loginRefusal`:
- * claims-mode role snapshots lapse by design and that would stop collection for
- * people who merely have not logged in lately. No directory row (password or
- * claims-only user) is not disabled.
+ * The poller acts without a session on a stored token, so it checks the disabled flag itself. Not
+ * `loginRefusal`: claims snapshots lapse by design. No directory row means not disabled.
  */
 async function directoryUserDisabled(userId: string): Promise<boolean> {
   const res = await pool.query(
@@ -588,10 +573,8 @@ export async function pollDueMeetings(now: Date): Promise<{ polled: number }> {
     return { polled: 0 };
   }
 
-  // A checked-out client has no pool listener; a connection dropped during a
-  // long pass would otherwise be an uncaught 'error' that kills the process.
-  // The session lock goes with the connection, so only log, and discard the
-  // client instead of returning it to the pool.
+  // A checked-out client has no pool listener: without ours a dropped connection is an uncaught 'error'.
+  // The session lock goes with the connection, so only log, and discard the client.
   let connectionLost = false;
   const onError = (err: Error) => {
     connectionLost = true;
@@ -619,8 +602,7 @@ export async function pollDueMeetings(now: Date): Promise<{ polled: number }> {
     safeLogError('teams/poller: run failed', err);
     return { polled: 0 };
   } finally {
-    // Remove our listener before release: pg-pool only manages its own, so ours
-    // would otherwise pile up on a reused client.
+    // Before release: pg-pool only manages its own listener, ours would pile up on a reused client.
     client.removeListener('error', onError);
     client.release(connectionLost ? true : undefined);
   }

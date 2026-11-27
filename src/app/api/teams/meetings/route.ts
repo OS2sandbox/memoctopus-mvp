@@ -96,7 +96,7 @@ export async function POST(req: NextRequest) {
   const occurrenceStart = parseGraphDate(str(body.scheduledStart));
   const occurrenceEnd = parseGraphDate(str(body.scheduledEnd));
 
-  // What is known of the arm step, for the audit event of a failure that comes after it.
+  // What is known of the arm step, for the audit event of a later failure.
   const progress: RegisterProgress = {};
 
   try {
@@ -108,15 +108,7 @@ export async function POST(req: NextRequest) {
       occurrenceEnd,
     }, progress);
 
-    // Arming PATCHed the user's Teams meeting options on their behalf: worth a trace.
-    await recordTeamsRegister(req, {
-      userId,
-      meetingId,
-      outcome: 'success',
-      armed: row.armed,
-      isOrganizer: row.isOrganizer,
-      armResult,
-    });
+    await recordTeamsRegister(req, { userId, meetingId, outcome: 'success', armed: row.armed, isOrganizer: row.isOrganizer, armResult });
 
     return NextResponse.json({
       id: row.id,
@@ -134,10 +126,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'meeting-id-taken' }, { status: 409 });
     }
     await recordTeamsRegister(req, {
-      userId,
-      meetingId,
-      outcome: 'error',
-      code: teamsFailureCode(err),
+      userId, meetingId, outcome: 'error', code: teamsFailureCode(err),
       // The meeting may be armed in Teams although saving the row failed afterwards.
       ...(progress.armResult !== undefined ? { armed: isArmed(progress.armResult), armResult: progress.armResult } : {}),
       ...(progress.isOrganizer !== undefined ? { isOrganizer: progress.isOrganizer } : {}),

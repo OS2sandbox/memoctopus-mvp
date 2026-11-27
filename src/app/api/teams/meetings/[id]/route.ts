@@ -139,7 +139,6 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   if (!row) return NextResponse.json({ error: 'not_found' }, { status: 404 });
 
   const { disarmed, keptForOtherOccurrences, failureCode } = await unregisterTeamsMeeting(userId, row);
-  // Disarming PATCHes the user's Teams meeting options back; `disarmed: false` says it could not be done.
   await recordTeamsUnregister(req, { userId, meetingId: id, disarmed, ...(failureCode ? { code: failureCode } : {}) });
   return NextResponse.json({ ok: true, disarmed, keptForOtherOccurrences });
 }

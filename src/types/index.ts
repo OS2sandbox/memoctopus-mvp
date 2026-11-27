@@ -3,9 +3,7 @@ import type { CentralSkabelonSummary, TemplateRef } from '@/lib/skabeloner/centr
 // Central (locked) templates as offered to a recipient: never carries a prompt.
 export type { CentralSkabelonSummary };
 
-// Provenance persisted with generated minutes. `name` is a client-side snapshot
-// taken from the picker so the minutes screen can name the template without a
-// round-trip; it is absent for records that predate it.
+// Provenance persisted with generated minutes; `name` is the picker's snapshot (absent on older records).
 export type MinutesTemplateRef = TemplateRef & { name?: string };
 
 // `awaiting_teams` is the Graph-era pre-meeting state: OS2taletiltekst is armed on the

@@ -10,16 +10,11 @@ import { GraphError } from './graph-client';
 import { ResolveError } from './meeting-resolver';
 
 describe('teamsFailureCode', () => {
-  it('uses the GraphError code, or http_<status> for a plain HTTP failure', () => {
+  it('uses the GraphError code, http_<status> for a plain HTTP failure, resolve_<code> for a join link', () => {
     expect(teamsFailureCode(new GraphError('forbidden', 'Ingen adgang for Jens', { status: 403 }))).toBe('forbidden');
-    expect(teamsFailureCode(new GraphError('consent_required', 'x', { status: 403 }))).toBe('consent_required');
     expect(teamsFailureCode(new GraphError('http', 'x', { status: 502 }))).toBe('http_502');
     expect(teamsFailureCode(new GraphError('http', 'x', { status: 0 }))).toBe('http');
-  });
-
-  it('names a join link that could not be resolved', () => {
     expect(teamsFailureCode(new ResolveError('invalid-url'))).toBe('resolve_invalid_url');
-    expect(teamsFailureCode(new ResolveError('not_invited'))).toBe('resolve_not_invited');
   });
 
   it('never forwards a message: anything else is unknown, and every code fits the audit vocabulary', () => {

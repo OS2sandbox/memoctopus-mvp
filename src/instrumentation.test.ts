@@ -36,21 +36,13 @@ describe('register()', () => {
     expect(syncConfigCatalogueOnce).toHaveBeenCalledTimes(1);
   });
 
-  it('never lets a failing audit/catalogue step stop start-up', async () => {
+  it('never lets a failing fingerprint step stop start-up or skip the role catalogue', async () => {
     vi.stubEnv('NEXT_RUNTIME', 'nodejs');
     vi.mocked(checkConfigOnce).mockImplementationOnce(() => {
       throw new Error('db down');
     });
     await expect(register()).resolves.toBeUndefined();
     expect(startPoller).toHaveBeenCalledTimes(1);
-  });
-
-  it('still loads the role catalogue when the fingerprint step throws', async () => {
-    vi.stubEnv('NEXT_RUNTIME', 'nodejs');
-    vi.mocked(checkConfigOnce).mockImplementationOnce(() => {
-      throw new Error('db down');
-    });
-    await register();
     expect(syncConfigCatalogueOnce).toHaveBeenCalledTimes(1);
   });
 

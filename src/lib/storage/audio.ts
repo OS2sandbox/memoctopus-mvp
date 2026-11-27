@@ -19,17 +19,15 @@ export async function deleteAudio(
   opts: { trigger?: DeleteTrigger } = {},
 ): Promise<void> {
   const trigger = opts.trigger ?? 'user';
-  // An automatic delete (the app, not the person) is reported FIRST, before anything is awaited,
-  // because it often runs from the tab-close purge (pagehide), where a page that is frozen after
-  // the first await would never report it. Existence is not known yet, so the event is retracted
-  // if there was no audio or the delete failed (see withRetractableReport).
+  // An automatic delete is reported FIRST, before anything is awaited (it can run from the pagehide purge,
+  // where a frozen page never gets further); withRetractableReport retracts it when there was no audio or
+  // the delete failed. The only reporter of meeting.audio_delete; no audio (a Teams meeting) reports nothing.
   await withRetractableReport(
     trigger !== 'user',
     () => reportAuditEvent('meeting.audio_delete', meetingId, { trigger }),
     async (retractIfMissing) => {
       const db = await getDB();
-      // ONE readwrite transaction with both requests issued back to back: the delete is queued
-      // before anything else is awaited.
+      // One readwrite transaction with both requests issued back to back: the delete is queued before any await.
       const tx = db.transaction('audio', 'readwrite');
       const keyRequest = tx.store.getKey(meetingId);
       // A failed delete also rejects tx.done below; this request's own rejection must not go unhandled.
@@ -37,12 +35,8 @@ export async function deleteAudio(
       const existed = (await keyRequest) !== undefined;
       if (!existed) retractIfMissing();
       await tx.done;
-      // The only reporter of meeting.audio_delete: the flows that follow up with
-      // updateMeeting({ audioDeleted: true }) only set the flag and report nothing about audio.
-      // A call with no audio (a Teams meeting never holds any) reports nothing.
       return existed;
     },
-    // The delete itself threw: report it as failed instead of retracting it silently.
     () => reportAuditEvent('meeting.audio_delete', meetingId, { trigger }, { outcome: 'error' }),
   );
 }

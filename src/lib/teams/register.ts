@@ -55,11 +55,7 @@ export interface RegisterResult {
   armResult: TeamsArmResult;
 }
 
-/**
- * What is known of the arm step so far, filled in as it happens, so the caller's
- * audit event for a failure that comes after it can say the meeting may be armed
- * in Teams although saving the row failed.
- */
+/** The arm step so far, for the caller's audit event of a later failure (the meeting may be armed in Teams). */
 export interface RegisterProgress {
   isOrganizer?: boolean;
   armResult?: TeamsArmResult;
@@ -186,21 +182,17 @@ export async function unregisterTeamsMeeting(
     const after = await cleanUpRecording(userId, row, now);
     if (after.recordingCleanup === 'pending') {
       await markTeamsMeetingUnregistered(userId, row.id);
-      await dropStash(userId, row.id);
-      return { disarmed, keptForOtherOccurrences, ...(failureCode ? { failureCode } : {}) };
+      return dropStash(userId, row.id, { disarmed, keptForOtherOccurrences, ...(failureCode ? { failureCode } : {}) });
     }
   }
   await deleteTeamsMeeting(userId, row.id);
-  await dropStash(userId, row.id);
-  return { disarmed, keptForOtherOccurrences, ...(failureCode ? { failureCode } : {}) };
+  return dropStash(userId, row.id, { disarmed, keptForOtherOccurrences, ...(failureCode ? { failureCode } : {}) });
 }
 
-async function dropStash(userId: string, meetingId: string): Promise<void> {
-  try {
-    await acknowledgePendingTranscript(meetingId, userId);
-  } catch (err) {
-    safeLogError(`teams ${meetingId}: could not remove the server-held transcript`, err);
-  }
+async function dropStash<T>(userId: string, meetingId: string, result: T): Promise<T> {
+  await acknowledgePendingTranscript(meetingId, userId).catch((err) =>
+    safeLogError(`teams ${meetingId}: could not remove the server-held transcript`, err));
+  return result;
 }
 
 /** Collected or given up on: Teams has nothing more to record for it. */

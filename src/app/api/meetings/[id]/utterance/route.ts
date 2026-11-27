@@ -42,8 +42,7 @@ async function postHandler(req: NextRequest, { params }: Params) {
     const { text, latencyMs } = await getProvider().transcribeRaw(buffer, audioFile.type || 'audio/wav');
     const totalMs = Date.now() - t0;
     console.log(`[utterance] ${audioBytes} bytes → ${latencyMs} ms hviske / ${totalMs} ms total`);
-    // The audio of a live recording goes up utterance by utterance: logged at most once per
-    // person and meeting per 5 minutes (see emitLiveAudioUpload), never the audio or the text.
+    // Throttled to once per person and meeting per 5 minutes (emitLiveAudioUpload).
     emitLiveAudioUpload(req, { actorUserId: session.user.id, entityId: asEntityUuid(id), outcome: 'success', bytes: audioBytes, durationMs: elapsedMs(t0) });
     // The same cleaning as the batch path (vad-batch-server), so a live recording
     // and an upload of the same audio keep the same words: a repetition loop is
@@ -53,12 +52,7 @@ async function postHandler(req: NextRequest, { params }: Params) {
     const totalMs = Date.now() - t0;
     safeLogError(`utterance failed after ${totalMs} ms`, err);
     emitLiveAudioUpload(req, {
-      actorUserId: session.user.id,
-      entityId: asEntityUuid(id),
-      outcome: 'error',
-      bytes: audioBytes,
-      durationMs: totalMs,
-      outcomeCode: outcomeCodeOf(err),
+      actorUserId: session.user.id, entityId: asEntityUuid(id), outcome: 'error', bytes: audioBytes, durationMs: totalMs, outcomeCode: outcomeCodeOf(err),
     });
     // 502, not 200-with-empty-text: callers must be able to tell "silence" from
     // "transcription failed" so failed batches are retried instead of silently

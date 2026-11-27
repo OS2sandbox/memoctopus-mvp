@@ -243,16 +243,13 @@ describe('HeroForm — sign-up submit', () => {
       mockSearchParamsGet.mockReturnValue(from);
       mockSignUpEmail.mockResolvedValueOnce({ error: null });
       mockSignInEmail.mockResolvedValueOnce({ error: null });
-
       renderForm();
       fireEvent.change(screen.getByLabelText('Navn'), { target: { value: 'Jane' } });
       fireEvent.change(screen.getByLabelText('E-mail'), { target: { value: 'jane@example.com' } });
       fireEvent.change(screen.getByLabelText('Adgangskode'), { target: { value: 'pw' } });
-
       await act(async () => {
         fireEvent.submit(screen.getByRole('button', { name: 'Opret konto' }).closest('form')!);
       });
-
       expect(mockPush).toHaveBeenCalledWith('/dashboard');
     },
   );
@@ -536,26 +533,15 @@ describe('HeroForm — generic OIDC sign-in', () => {
 });
 
 describe('HeroForm — SAML (sso) sign-in', () => {
-  it('labels the button with the operator-configured name', () => {
-    renderForm([SAML]);
-    expect(screen.getByText('Fortsæt med OS2faktor')).toBeInTheDocument();
-  });
-
-  it('calls signIn.sso with the provider id, and neither oauth2 nor social', async () => {
-    mockSignInSso.mockResolvedValueOnce({ error: null });
-    renderForm([SAML]);
-    await clickProvider('OS2faktor');
-    expect(mockSignInSso).toHaveBeenCalledWith({ providerId: 'os2faktor', callbackURL: '/dashboard' });
-    expect(mockSignInOAuth2).not.toHaveBeenCalled();
-    expect(mockSignInSocial).not.toHaveBeenCalled();
-  });
-
-  it('passes the "from" search param as callbackURL', async () => {
+  it('labels the button with the configured name (no Microsoft logo) and calls signIn.sso with the "from" callback', async () => {
     mockSearchParamsGet.mockReturnValue('/meeting/xyz');
     mockSignInSso.mockResolvedValueOnce({ error: null });
-    renderForm([SAML]);
+    const { container } = renderForm([SAML]);
+    expect(container.querySelector('svg path[fill="#f25022"]')).toBeNull();
     await clickProvider('OS2faktor');
     expect(mockSignInSso).toHaveBeenCalledWith({ providerId: 'os2faktor', callbackURL: '/meeting/xyz' });
+    expect(mockSignInOAuth2).not.toHaveBeenCalled();
+    expect(mockSignInSocial).not.toHaveBeenCalled();
   });
 
   it('names the provider in the error message, for a returned error and for a rejected call', async () => {
@@ -571,22 +557,13 @@ describe('HeroForm — SAML (sso) sign-in', () => {
 
   it('shows several OIDC providers and a SAML one side by side, and the right one calls its own method', async () => {
     mockSignInOAuth2.mockResolvedValue({ error: null });
-    mockSignInSso.mockResolvedValue({ error: null });
     renderForm([MICROSOFT, KEYCLOAK, { kind: 'oauth2', id: 'fka', label: 'FKA' }, SAML], false);
     expect(screen.getAllByText(/^Fortsæt med /).map((b) => b.textContent)).toEqual([
-      'Fortsæt med Microsoft',
-      'Fortsæt med Keycloak',
-      'Fortsæt med FKA',
-      'Fortsæt med OS2faktor',
+      'Fortsæt med Microsoft', 'Fortsæt med Keycloak', 'Fortsæt med FKA', 'Fortsæt med OS2faktor',
     ]);
     await clickProvider('FKA');
     expect(mockSignInOAuth2).toHaveBeenLastCalledWith({ providerId: 'fka', callbackURL: '/dashboard' });
     expect(mockSignInSso).not.toHaveBeenCalled();
-  });
-
-  it('does not give the SAML button the Microsoft logo', () => {
-    const { container } = renderForm([SAML]);
-    expect(container.querySelector('svg path[fill="#f25022"]')).toBeNull();
   });
 });
 

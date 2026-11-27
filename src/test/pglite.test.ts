@@ -15,7 +15,10 @@ describe('the PGlite test database', () => {
     const tables = await pgliteSql<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'u_user_1' ORDER BY 1`,
     );
-    expect(tables.map((t) => t.table_name)).toEqual(expect.arrayContaining(['skabeloner', 'teams_meetings']));
+    const names = tables.map((t) => t.table_name);
+    expect(names).toEqual(expect.arrayContaining(['skabeloner', 'skabelon_versions', 'skabelon_central_default', 'teams_meetings', 'teams_meeting_snapshots']));
+    // The old server-side meeting tables are no longer created.
+    expect(names.filter((n) => /^(meetings|transcripts|minutes|minute_versions|audio_files|templates)$/.test(n))).toEqual([]);
   });
 
   it("keeps each user's queries in that user's own schema", async () => {

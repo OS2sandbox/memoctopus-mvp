@@ -67,7 +67,7 @@ export async function POST(req: NextRequest) {
     occurrenceEnd = null;
   }
 
-  // Set once a registration is under way, for the audit event of a failure after it.
+  // For the audit event of a failure once a registration is under way.
   let meetingId: string | null = null;
   const progress: RegisterProgress = {};
 
@@ -107,15 +107,7 @@ export async function POST(req: NextRequest) {
       keepState: reuse != null,
     }, progress);
 
-    // Arming PATCHed the user's Teams meeting options on their behalf, as from the dashboard.
-    await recordTeamsRegister(req, {
-      userId,
-      meetingId,
-      outcome: 'success',
-      armed: row.armed,
-      isOrganizer: row.isOrganizer,
-      armResult,
-    });
+    await recordTeamsRegister(req, { userId, meetingId, outcome: 'success', armed: row.armed, isOrganizer: row.isOrganizer, armResult });
 
     console.log(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
 
@@ -133,10 +125,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     if (meetingId) {
       await recordTeamsRegister(req, {
-        userId,
-        meetingId,
-        outcome: 'error',
-        code: teamsFailureCode(err),
+        userId, meetingId, outcome: 'error', code: teamsFailureCode(err),
         // The meeting may be armed in Teams although saving the row failed afterwards.
         ...(progress.armResult !== undefined ? { armed: isArmed(progress.armResult), armResult: progress.armResult } : {}),
         ...(progress.isOrganizer !== undefined ? { isOrganizer: progress.isOrganizer } : {}),

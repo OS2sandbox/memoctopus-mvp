@@ -42,24 +42,15 @@ describe('middleware', () => {
       expect(res.headers.get('location')).toBe('http://localhost/dashboard');
     });
 
-    it('serves / (and drops the dead cookie) when the app layout sent a stale cookie back with ?expired', () => {
+    it('serves / and drops both cookies (the __Secure- one with Secure) when the layout sent a stale cookie back with ?expired', () => {
       // Without this, / -> /dashboard -> / loops forever for a cookie whose session row is gone.
       const res = middleware(makeReq('/?expired=1', { [SESSION_COOKIE]: TOKEN, [SECURE_SESSION_COOKIE]: TOKEN }));
       expect(res.status).toBe(200);
       expect(res.headers.get('location')).toBeNull();
-      const cleared = res.headers.getSetCookie().join('\n');
-      expect(cleared).toContain(`${SESSION_COOKIE}=;`);
-      expect(cleared).toContain(`${SECURE_SESSION_COOKIE}=;`);
-    });
-
-    it('clears the __Secure- cookie with the Secure attribute (the browser ignores a delete without it), and the plain one', () => {
-      const res = middleware(makeReq('/?expired=1', { [SECURE_SESSION_COOKIE]: TOKEN }));
       const cookies = res.headers.getSetCookie();
-      const secure = cookies.find((c) => c.startsWith(`${SECURE_SESSION_COOKIE}=`))!;
-      expect(secure).toMatch(/;\s*Secure/i);
-      expect(secure).toMatch(/Path=\//i);
-      expect(secure).toMatch(/Max-Age=0|Expires=/i);
-      expect(cookies.some((c) => c.startsWith(`${SESSION_COOKIE}=`))).toBe(true);
+      expect(cookies.some((c) => c.startsWith(`${SESSION_COOKIE}=;`))).toBe(true);
+      // The browser ignores a delete of a __Secure- cookie without the Secure attribute.
+      expect(cookies.find((c) => c.startsWith(`${SECURE_SESSION_COOKIE}=;`))).toMatch(/;\s*Secure/i);
     });
 
     // The middleware only sees that a cookie exists; (app)/layout.tsx is what
@@ -133,23 +124,17 @@ describe('middleware', () => {
   });
 });
 
-// The IdP's POST to the SAML ACS arrives with no session cookie and from another origin. It
-// must never be redirected to the sign-in page, so the auth API is outside the matcher.
-describe('middleware matcher and the identity-provider callbacks', () => {
+// The IdP's POST to the SAML ACS arrives with no session cookie and from another origin: the auth API is outside the matcher.
+describe('middleware matcher', () => {
   const matcher = new RegExp(`^${config.matcher[0]}$`);
 
   it.each([
-    '/api/auth/sso/saml2/sp/acs/kommune',
-    '/api/auth/sso/saml2/callback/kommune',
-    '/api/auth/sso/saml2/sp/metadata',
-    '/api/auth/oauth2/callback/fka',
-    '/api/auth/callback/microsoft',
-    '/api/auth/error',
-  ])('does not run for %s', (pathname) => {
-    expect(matcher.test(pathname)).toBe(false);
-  });
-
-  it('still runs for pages', () => {
-    for (const pathname of ['/', '/dashboard', '/admin/users']) expect(matcher.test(pathname)).toBe(true);
+    ['/api/auth/sso/saml2/sp/acs/kommune', false],
+    ['/api/auth/oauth2/callback/fka', false],
+    ['/api/auth/callback/microsoft', false],
+    ['/', true],
+    ['/admin/users', true],
+  ])('%s -> runs: %s', (pathname, runs) => {
+    expect(matcher.test(pathname)).toBe(runs);
   });
 });

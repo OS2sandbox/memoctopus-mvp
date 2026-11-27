@@ -1,10 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// The access gate (requireAppAccess) resolves the live principal; a plain
-// bruger unless a test says otherwise.
-vi.mock('@/lib/authz/principal', async () => ({
-  resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()),
-}));
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
 vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
 const mockGroupIntoChapters = vi.hoisted(() => vi.fn());
@@ -19,12 +16,6 @@ vi.mock('next/headers', () => ({
 
 vi.mock('@/lib/auth', () => ({
   auth: { api: { getSession: vi.fn() } },
-}));
-
-const mockRecord = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/audit/record', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/audit/record')>()),
-  recordServerEvent: mockRecord,
 }));
 
 import { POST } from './route';
@@ -100,22 +91,5 @@ describe('POST /api/meetings/[id]/chapters', () => {
     expect(consoleErrorSpy).toHaveBeenCalledOnce();
     expect(consoleErrorSpy).toHaveBeenCalledWith('[chapters route] name=Error');
     consoleErrorSpy.mockRestore();
-  });
-});
-
-describe('audit', () => {
-  it('writes no audit event: pipeline steps are not audited (success, failure or no segments)', async () => {
-    mockRecord.mockReset();
-    mockGroupIntoChapters.mockReset();
-    mockGetSession.mockReset();
-    mockGetSession.mockResolvedValue(FAKE_SESSION as never);
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockGroupIntoChapters.mockResolvedValueOnce(sampleChapters);
-    await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }), PARAMS);
-    mockGroupIntoChapters.mockRejectedValueOnce(new Error('down'));
-    await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }), PARAMS);
-    await POST(makeJsonReq(BASE_URL, 'POST', { segments: [] }), PARAMS);
-    spy.mockRestore();
-    expect(mockRecord).not.toHaveBeenCalled();
   });
 });

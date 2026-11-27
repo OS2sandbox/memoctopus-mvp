@@ -6,7 +6,6 @@ import { StorageScope } from '@/components/providers/StorageScope';
 import { NoAccess } from '@/components/layout/NoAccess';
 import { AccessUnavailable } from '@/components/layout/AccessUnavailable';
 import { safeLogError } from '@/lib/audit/safe-log';
-import type { Principal } from '@/lib/authz/types';
 import { auth } from '@/lib/auth';
 import { OnboardingProvider } from '@/lib/onboarding/context';
 import { WelcomeTour } from '@/components/onboarding/WelcomeTour';
@@ -26,12 +25,9 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   // the strength of the same cookie we just rejected (it would loop), see SESSION_EXPIRED_URL.
   if (!session) redirect(SESSION_EXPIRED_URL);
 
-  // Disabled directory users and (with REQUIRE_ROLE_TO_LOGIN=true) users without
-  // a role get no app shell. The /api routes apply the same refusal through
-  // requireAppAccess, so a client navigation cannot get around this gate.
-  // Fail closed: if the principal cannot be resolved, render a retry screen
-  // instead of the app shell (and instead of the global error page).
-  let principal: Principal;
+  // A refused principal (loginRefusal; the /api routes refuse it via requireAppAccess) gets no
+  // app shell, and an unresolvable one a retry screen: fail closed.
+  let principal;
   try {
     principal = await resolvePrincipal(session.user.id);
   } catch (err) {

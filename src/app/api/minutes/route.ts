@@ -14,7 +14,6 @@ import { safeLogError } from '@/lib/audit/safe-log';
 
 export const maxDuration = 120;
 
-/** Longest accepted free-text instruction from the user, after trimming. */
 const MAX_CUSTOM_PROMPT_CHARS = 2000;
 
 async function postHandler(req: NextRequest) {
@@ -57,8 +56,7 @@ async function postHandler(req: NextRequest) {
     return NextResponse.json({ error: 'Ugyldig skabelonkilde' }, { status: 400 });
   }
 
-  // The user's own instruction goes into the model's instruction for every template kind, so
-  // it is type-checked and capped before anything else uses it. Absent means none.
+  // Checked and capped for every template kind, before anything uses it.
   let userInstruction: string | undefined;
   if (customPrompt !== undefined) {
     if (typeof customPrompt !== 'string') {
@@ -76,17 +74,12 @@ async function postHandler(req: NextRequest) {
 
   const userId = session.user.id;
 
-  // Central (locked) templates are enforced here, never by the client: the STORED
-  // prompt and flags are used, and the client's customPrompt / include* overrides
-  // only count when the template explicitly allows them. One identical 404 for
-  // unknown, archived and not-a-recipient, so existence does not leak.
+  // Central (locked) templates are enforced here, never by the client: the STORED prompt and flags,
+  // client overrides only where the template allows them, and one identical 404 for unknown, archived
+  // and not-a-recipient. With no template named, the default may be a central one; only "not available"
+  // (null) falls back to the personal default, a resolver error is a 500.
   let central: ResolvedCentralTemplate | null = null;
-  // No template named at all: the person's default applies, and it may be a central one. If that central
-  // template is no longer available the personal default below applies instead (no 404: they chose nothing).
   if (skabelonId === undefined && skabelonSource === undefined) {
-    // Only "not available" (a null from the resolver) downgrades to the personal default. The pointer read is
-    // fail-soft like GET /api/skabeloner, but logged; a resolver error is not swallowed (500, as for an explicit
-    // central choice), so an infrastructure failure never silently drops the shared prompt.
     let defaultId: string | null = null;
     try {
       defaultId = await getCentralDefaultId(userId);
@@ -98,10 +91,7 @@ async function postHandler(req: NextRequest) {
   if (skabelonSource === 'central') {
     central = typeof skabelonId === 'string' ? await resolveCentralTemplate(userId, skabelonId) : null;
     if (!central) {
-      // The response is the same 404 for every cause; the log says that a generation was refused
-      // because the central template was not available (unknown, archived or not for this person).
-      // The template is named only when the id is a UUID: an event with a secondary type but no
-      // usable id is invalid and would be dropped, which is exactly the malformed-id probing case.
+      // Named only when a UUID: a secondary type without a usable id would make the event invalid.
       const requestedId = asEntityUuid(skabelonId);
       await emitTemplateDenied(req, {
         type: 'minutes.generate',
@@ -145,7 +135,6 @@ async function postHandler(req: NextRequest) {
   // Toggle overrides from the gennemgang UI win over the Skabelon defaults;
   // when neither is set we fall back to the Skabelon's own flags.
   const base = central ?? skabelon;
-  // A locked template takes the client's flag only when it allows overrides.
   const pick = (override: boolean | undefined, stored: boolean | undefined): boolean =>
     central
       ? central.allowToggleOverrides && typeof override === 'boolean'
@@ -166,8 +155,7 @@ async function postHandler(req: NextRequest) {
     ? { source: 'central', id: central.id, version: central.version }
     : { source: templateSource === 'none' ? 'none' : 'personal', id: skabelon?.id ?? null, version: null };
 
-  // Metadata only: ids, counts and a duration. The meeting id is client-supplied
-  // and unverified, so it is used only when it is a well-formed UUID.
+  // Metadata only; the client-supplied meeting id only when it is a UUID.
   const audit = (outcome: 'success' | 'error', t0: number, code?: string) =>
     emitAudit(req, {
       type: 'minutes.generate',
@@ -179,7 +167,6 @@ async function postHandler(req: NextRequest) {
       details: {
         templateSource,
         ...(central ? { templateVersion: central.version } : {}),
-        // Only whether an instruction took part, never its text.
         userInstruction: effectiveCustomPrompt !== undefined,
         durationMs: elapsedMs(t0),
         segmentCount: Array.isArray(segments) ? segments.length : 0,
@@ -187,9 +174,8 @@ async function postHandler(req: NextRequest) {
       },
     });
 
-  // Locked templates (best effort, see src/lib/ai/prompt-echo.ts): client strings
-  // that reach the instruction are flattened, the prompt goes in the system message
-  // (via `confidential`), and the output is scrubbed for verbatim prompt echoes.
+  // Locked templates (best effort, src/lib/ai/prompt-echo.ts): client strings flattened, the prompt in
+  // the system message (`confidential`), the output scrubbed for verbatim prompt echoes.
   const safeParticipants = central ? sanitizeParticipants(participants) : participants;
   const safeChapters = central ? sanitizeChapters(chapters) : chapters;
 
@@ -197,12 +183,7 @@ async function postHandler(req: NextRequest) {
   let content;
   try {
     content = await generateReferatBody(
-      segments,
-      spec,
-      safeParticipants,
-      safeChapters,
-      effectiveCustomPrompt,
-      central ? { confidential: true } : undefined,
+      segments, spec, safeParticipants, safeChapters, effectiveCustomPrompt, central ? { confidential: true } : undefined,
     );
   } catch (err) {
     await audit('error', t0, outcomeCodeOf(err));
@@ -211,7 +192,6 @@ async function postHandler(req: NextRequest) {
 
   let echoed = false;
   if (central) {
-    // Nothing about the matched text is logged or returned: only the flag.
     const scrubbed = redactPromptEchoDeep(content, central.prompt);
     content = scrubbed.value;
     echoed = scrubbed.redacted;
