@@ -241,6 +241,17 @@ Rows armed this way carry `origin = 'outlook'` and are **deferred**: the backgro
 poller leaves them until the user opens the meeting here (`opened_at`), 30 days at
 most. The dashboard/Arkiv import them from `GET /api/teams/meetings`.
 
+**Invite mailbox** (`TEAMS_INVITE_MAILBOX`, docs/outlook-addin.md): a third entry
+point. Inviting that shared mailbox to a Teams meeting arms it: `invite-poller.ts`
+runs `processInvites()` (`src/lib/teams/invite-mailbox.ts`) every minute, which lists
+the mailbox's calendar with **app-only** Graph (`app-token.ts`, `graphAppJson`; the
+app may read that one calendar only, via Exchange RBAC for Applications) and arms
+each invitation through `armFromOutlook()` with the organizer's own delegated grant.
+`public.teams_invites` (`invite-store.ts`) records what was done per event. A
+forwarded copy is refused, with the verdict kept per meeting for good. On a meeting
+with no Teams link yet, the add-in adds the address as a participant after
+`GET /api/outlook/ready` confirms the user can be armed.
+
 **Teams meeting state** (`teams_meetings.state`):
 `awaiting_teams` → `fetching` → `ready` | `failed` | `needs_reauth`. The client-side meeting
 status gains a matching `awaiting_teams`. `fetching` means a run holds this meeting's
