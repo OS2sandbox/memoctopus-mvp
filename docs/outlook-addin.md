@@ -185,8 +185,9 @@ attendees can see that the meeting is recorded.
 1. On the new-meeting form: switch **Teams-møde** on, then **OS2taletiltekst →
    Teams-møde med referat** (or the pane's **Tilføj OS2taletiltekst**). The add-in
    first checks with `GET /api/outlook/ready` that this user can be switched on (a
-   Microsoft sign-in with the Graph scopes, on the allow-list) and says why not if
-   they cannot. Then it adds the address to the optional attendees.
+   Microsoft sign-in with the Graph scopes, on the allow-list, and known to
+   OS2taletiltekst under the address they use in Outlook) and says why not if they
+   cannot. Then it adds the address to the optional attendees.
 2. Send. About a minute later the meeting is in the Arkiv.
 
 Typing the address by hand works the same way, so phones, the Teams calendar and
@@ -279,7 +280,8 @@ manifest does not change, so Outlook needs no new upload.
 - **A series is one Teams meeting**, as above. Occurrences more than 60 days ahead
   are picked up as they come into view.
 - **The organizer is matched by e-mail.** An organizer whose address differs from the
-  one OS2taletiltekst holds is refused (`unknown_organizer`).
+  one OS2taletiltekst holds is refused (`unknown_organizer`); the add-in's check
+  says so before it adds the address, but typing the address by hand gets no warning.
 - The participant never answers, and an external attendee who replies to all gets a
   bounce from it (internal senders only).
 - What Exchange does with invitations to a shared mailbox is not fully documented by

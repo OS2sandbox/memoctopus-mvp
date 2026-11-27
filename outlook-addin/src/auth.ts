@@ -38,9 +38,7 @@ export function parseConfig(raw: unknown): AddinConfig {
   if (value.enabled !== true) {
     throw new Error('OS2taletiltekst er ikke slået til for Outlook endnu. Kontakt jeres IT-administrator.');
   }
-  const { clientId, tenantId, scopes } = value;
-  // A server from before the `id` mode sends no `token`; it means `api`.
-  const token = value.token ?? 'api';
+  const { clientId, tenantId, scopes, token } = value;
   if (
     typeof clientId !== 'string' || !GUID_RE.test(clientId)
     || typeof tenantId !== 'string' || !GUID_RE.test(tenantId)

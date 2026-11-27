@@ -86,6 +86,14 @@ describe('deleteInvitesEndedBefore', () => {
     expect(await deleteInvitesEndedBefore(cutoff)).toBe(1);
     expect((await listInvites()).map((r) => r.eventId).sort()).toEqual(['at-cutoff', 'new']);
   });
+
+  it('keeps a forwarded row, which holds its meeting\'s verdict for good', async () => {
+    const cutoff = new Date('2026-12-01T00:00:00Z');
+    await saveInvite(invite({ eventId: 'old-forwarded', forwarded: true, occurrenceEnd: new Date('2026-11-30T10:00:00Z') }));
+
+    expect(await deleteInvitesEndedBefore(cutoff)).toBe(0);
+    expect((await listInvites()).map((r) => r.eventId)).toEqual(['old-forwarded']);
+  });
 });
 
 describe('userIdForEmail', () => {

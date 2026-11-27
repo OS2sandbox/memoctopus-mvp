@@ -72,6 +72,6 @@ export function disarmMeeting(id: string, token: string): Promise<{ ok: true; di
  * invite address is added, since nobody hears it when the mailbox poller fails to
  * arm the meeting later. Throws ApiError with the reason otherwise.
  */
-export function checkReady(token: string): Promise<{ ready: true }> {
-  return call('/api/outlook/ready', { method: 'GET' }, token);
+export function checkReady(token: string, email: string): Promise<{ ready: true }> {
+  return call(`/api/outlook/ready?email=${encodeURIComponent(email)}`, { method: 'GET' }, token);
 }

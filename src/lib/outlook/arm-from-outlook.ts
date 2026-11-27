@@ -1,4 +1,4 @@
-import { resolveJoinUrl, type ResolvedMeeting } from '@/lib/teams/meeting-resolver';
+import { resolveJoinUrl } from '@/lib/teams/meeting-resolver';
 import { registerTeamsMeeting } from '@/lib/teams/register';
 import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/store';
 
@@ -25,8 +25,6 @@ interface ArmFromOutlookInput {
   /** The appointment's own times; null when unknown or not a window. */
   occurrenceStart: Date | null;
   occurrenceEnd: Date | null;
-  /** Already resolved by the caller, to save a Graph call. */
-  resolved?: ResolvedMeeting;
 }
 
 export interface ArmFromOutlookResult {
@@ -43,27 +41,13 @@ export interface ArmFromOutlookResult {
 
 const ACTIVE = (row: TeamsMeetingRow) => row.state !== 'ready' && row.state !== 'failed';
 
-/** An ISO instant from the pane, or null. Anything unparseable is ignored. */
-function parseInstant(value: unknown): Date | null {
-  if (typeof value !== 'string' || value.length > 40) return null;
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-/** The appointment's start and end from the pane, both or neither: a window or nothing. */
-export function parseWindow(start: unknown, end: unknown): { start: Date | null; end: Date | null } {
-  const s = parseInstant(start);
-  const e = parseInstant(end);
-  return s && e && e > s ? { start: s, end: e } : { start: null, end: null };
-}
-
 function sameInstant(a: Date | null, b: Date | null): boolean {
   return a == null || b == null ? a === b : a.getTime() === b.getTime();
 }
 
 export async function armFromOutlook(userId: string, input: ArmFromOutlookInput): Promise<ArmFromOutlookResult> {
   const { joinUrl, occurrenceStart, occurrenceEnd } = input;
-  const resolved = input.resolved ?? (await resolveJoinUrl(userId, joinUrl));
+  const resolved = await resolveJoinUrl(userId, joinUrl);
   const rows = (await listTeamsMeetingsByGraphId(userId, resolved.graphMeetingId)).filter(ACTIVE);
 
   const fromDashboard = rows.find((r) => r.origin !== 'outlook');

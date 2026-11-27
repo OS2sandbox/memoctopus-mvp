@@ -147,7 +147,7 @@ async function invite(state: State): Promise<void> {
   say('Tilføjer OS2taletiltekst …', 'info');
   try {
     state.config ??= await loadConfig();
-    await checkReady(await getBearerToken(state.config));
+    await checkReady(await getBearerToken(state.config), state.office.context.mailbox.userProfile.emailAddress);
     await addInvite(state.office, state.item, state.invite.address);
     state.invite.added = true;
     say(INVITED, 'ok');

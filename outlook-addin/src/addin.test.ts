@@ -11,8 +11,8 @@ const CLIENT = '33333333-3333-3333-3333-333333333333';
 const TENANT = '11111111-1111-1111-1111-111111111111';
 
 describe('parseConfig', () => {
-  it('accepts the server config, defaulting to the access token', () => {
-    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`] }))
+  it('accepts the server config with the access token', () => {
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' }))
       .toEqual({
         clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api',
         deletesRecording: false, inviteAddress: null,
@@ -22,19 +22,19 @@ describe('parseConfig', () => {
     expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['openid', 'profile'], token: 'id' }))
       .toMatchObject({ token: 'id', scopes: ['openid', 'profile'] });
   });
-  it('refuses a token mode it does not know', () => {
-    expect(() => parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'saml' }))
+  it.each([['saml'], [undefined]])('refuses a token mode it does not know (%s)', (token) => {
+    expect(() => parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token }))
       .toThrow(/ufuldstændig/);
   });
   it('accepts the server config', () => {
-    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true }))
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: true }))
       .toEqual({
         clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api',
         deletesRecording: true, inviteAddress: null,
       });
   });
   it('takes the invite address the server names, and nothing that is not an address', () => {
-    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'] };
+    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'api' };
     expect(parseConfig({ ...base, inviteAddress: 'os2taletiltekst@kommune.dk' }).inviteAddress)
       .toBe('os2taletiltekst@kommune.dk');
     for (const inviteAddress of [null, undefined, '', 'kommune.dk', 42]) {
@@ -42,7 +42,7 @@ describe('parseConfig', () => {
     }
   });
   it('promises no deletion unless the server says it deletes the recording', () => {
-    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'] };
+    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'api' };
     expect(parseConfig({ ...base, deletesRecording: false }).deletesRecording).toBe(false);
     expect(parseConfig(base).deletesRecording).toBe(false);
     expect(parseConfig({ ...base, deletesRecording: 'true' }).deletesRecording).toBe(false);

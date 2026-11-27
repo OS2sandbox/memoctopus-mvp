@@ -2,6 +2,7 @@ import type { PoolClient } from 'pg';
 import { pool } from '@/lib/db';
 import { teamsInviteConfig } from '@/lib/auth/providers';
 import { processInvites } from './invite-mailbox';
+import { pollerDisabled } from './poller-switch';
 
 /**
  * Reads the invite mailbox once a minute (invite-mailbox.ts), so a meeting is
@@ -38,12 +39,6 @@ async function tick(config: { mailbox: string }): Promise<void> {
   }
 }
 
-function disabled(): boolean {
-  if (process.env.TEAMS_POLLER_DISABLED?.trim() === 'true') return true;
-  if (process.env.NODE_ENV === 'test') return true;
-  return Boolean(process.env.VITEST);
-}
-
 let stopCurrent: (() => void) | null = null;
 
 /**
@@ -58,7 +53,7 @@ export function startInvitePoller(): () => void {
     console.info('[invite] no invite mailbox, not starting');
     return () => {};
   }
-  if (disabled()) {
+  if (pollerDisabled()) {
     console.info('[invite] poller disabled, not starting');
     return () => {};
   }

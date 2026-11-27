@@ -71,7 +71,11 @@ export interface OfficeApi {
   CoercionType: { Html: string; Text: string };
   AsyncResultStatus: { Succeeded: string; Failed: string };
   context: {
-    mailbox: { item: OrganizerItem | null };
+    mailbox: {
+      item: OrganizerItem | null;
+      /** Mailbox 1.0: the signed-in user, which on the organizer's form is the organizer. */
+      userProfile: { emailAddress: string };
+    };
     requirements: { isSetSupported(name: string, minVersion?: string): boolean };
   };
 }

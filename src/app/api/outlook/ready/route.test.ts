@@ -6,6 +6,7 @@ vi.mock('@/lib/outlook/addin-auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/outlook/addin-auth')>()),
   authenticateAddinRequest: vi.fn(),
 }));
+vi.mock('@/lib/teams/invite-store', () => ({ userIdForEmail: vi.fn() }));
 vi.mock('@/lib/teams/graph-client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/teams/graph-client')>()),
   getGraphAccessToken: vi.fn(),
@@ -14,13 +15,16 @@ vi.mock('@/lib/teams/graph-client', async (importOriginal) => ({
 import { GET } from './route';
 import { AddinAuthError, authenticateAddinRequest } from '@/lib/outlook/addin-auth';
 import { GraphError, getGraphAccessToken } from '@/lib/teams/graph-client';
+import { userIdForEmail } from '@/lib/teams/invite-store';
 
 const mockAuth = vi.mocked(authenticateAddinRequest);
 const mockToken = vi.mocked(getGraphAccessToken);
+const mockByEmail = vi.mocked(userIdForEmail);
 
-function get() {
+function get(email: string | null = 'anna@syddjurs.dk') {
+  const query = email === null ? '' : `?email=${encodeURIComponent(email)}`;
   return GET(
-    new Request('http://localhost/api/outlook/ready', { headers: { authorization: 'Bearer a.b.c' } }) as never,
+    new Request(`http://localhost/api/outlook/ready${query}`, { headers: { authorization: 'Bearer a.b.c' } }) as never,
   );
 }
 
@@ -28,6 +32,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockAuth.mockResolvedValue('user-1');
   mockToken.mockResolvedValue('graph-token');
+  mockByEmail.mockResolvedValue('user-1');
 });
 
 describe('GET /api/outlook/ready', () => {
@@ -36,6 +41,23 @@ describe('GET /api/outlook/ready', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ready: true });
     expect(mockToken).toHaveBeenCalledWith('user-1');
+    expect(mockByEmail).toHaveBeenCalledWith('anna@syddjurs.dk');
+  });
+
+  it.each([
+    { name: 'another user', match: 'user-2' },
+    { name: 'nobody', match: null },
+  ])('refuses when the Outlook address finds $name, as the invite mailbox would', async ({ match }) => {
+    mockByEmail.mockResolvedValue(match);
+    const res = await get();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ error: 'email_mismatch' });
+  });
+
+  it('refuses a request without the Outlook address', async () => {
+    const res = await get(null);
+    expect(res.status).toBe(400);
+    expect(mockByEmail).not.toHaveBeenCalled();
   });
 
   it.each([

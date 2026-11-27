@@ -134,10 +134,17 @@ export async function saveInvite(row: Omit<InviteRow, 'updatedAt'>): Promise<voi
   );
 }
 
-/** Deletes the rows of events that ended before `cutoff`; returns how many. */
+/**
+ * Deletes the rows of events that ended before `cutoff`; returns how many. A
+ * forwarded row stays: it is the verdict for its meeting's later occurrences,
+ * which may lie further ahead than the listing reaches.
+ */
 export async function deleteInvitesEndedBefore(cutoff: Date): Promise<number> {
   await ensureTable();
-  const { rowCount } = await pool.query(`DELETE FROM public.teams_invites WHERE occurrence_end < $1`, [cutoff]);
+  const { rowCount } = await pool.query(
+    `DELETE FROM public.teams_invites WHERE occurrence_end < $1 AND NOT forwarded`,
+    [cutoff],
+  );
   return rowCount ?? 0;
 }
 

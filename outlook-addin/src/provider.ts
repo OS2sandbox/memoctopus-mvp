@@ -70,7 +70,7 @@ export type ProviderOutcome = 'armed' | 'already_ours' | 'invited' | 'no_link' |
  */
 async function invite(office: OfficeApi, item: ProviderItem, address: string, token: string): Promise<ProviderOutcome> {
   try {
-    await checkReady(token);
+    await checkReady(token, office.context.mailbox.userProfile.emailAddress);
     await addInvite(office, item, address);
   } catch (err) {
     console.warn('[os2taletiltekst] menu command: invite failed:', err);

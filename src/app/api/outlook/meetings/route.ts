@@ -1,8 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { authenticateAddinRequest } from '@/lib/outlook/addin-auth';
-import { armFromOutlook, parseWindow } from '@/lib/outlook/arm-from-outlook';
+import { armFromOutlook } from '@/lib/outlook/arm-from-outlook';
 import { addinErrorResponse } from '@/lib/outlook/http';
 import { validateTeamsUrl } from '@/lib/teams/url';
+
+/** An ISO instant from the pane, or null. Anything unparseable is ignored. */
+function parseInstant(value: unknown): Date | null {
+  if (typeof value !== 'string' || value.length > 40) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** The appointment's start and end from the pane, both or neither: a window or nothing. */
+function parseWindow(start: unknown, end: unknown): { start: Date | null; end: Date | null } {
+  const s = parseInstant(start);
+  const e = parseInstant(end);
+  return s && e && e > s ? { start: s, end: e } : { start: null, end: null };
+}
 
 /**
  * Arms a Teams meeting from the Outlook add-in, by the join link the pane read

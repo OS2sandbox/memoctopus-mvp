@@ -90,7 +90,7 @@ function fakeOutlook({
     onReady: async () => ({ host: 'Outlook', platform: 'OfficeOnline' }),
     CoercionType: { Html: 'html', Text: 'text' },
     AsyncResultStatus: { Succeeded: 'succeeded', Failed: 'failed' },
-    context: { mailbox: { item }, requirements: { isSetSupported: () => true } },
+    context: { mailbox: { item, userProfile: { emailAddress: 'anna@syddjurs.dk' } }, requirements: { isSetSupported: () => true } },
   } as unknown as OfficeApi;
   return { office, item, store, attendees, setCalls };
 }
@@ -382,7 +382,7 @@ describe('the invite address, on a meeting with no Teams link yet', () => {
     click('invite');
 
     await vi.waitFor(() => expect(text('status')).toBe(INVITED));
-    expect(checkReady).toHaveBeenCalledWith('token');
+    expect(checkReady).toHaveBeenCalledWith('token', 'anna@syddjurs.dk');
     expect(o.attendees.optional).toEqual([{ emailAddress: INVITE, displayName: 'OS2taletiltekst' }]);
     expect(visible('uninvite')).toBe(true);
     expect(visible('invite')).toBe(false);

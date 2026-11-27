@@ -272,17 +272,23 @@ async function armAndSave(tick: Tick, event: InviteEvent): Promise<void> {
 /** What to do with one listed event, given what was done with it before. */
 async function decideInvite(tick: Tick, event: InviteEvent, row: InviteRow | undefined): Promise<void> {
   if (event.isCancelled) {
-    if (row?.status === 'done' && row.changeKey === event.changeKey) return;
-    if (row?.status === 'armed') await switchOff(row, tick.now, 'cancelled');
+    // Never seen before: nothing to switch off, and a cancelled copy must not set
+    // the meeting's forwarding verdict.
+    if (!row) return;
+    if (row.status === 'done' && row.changeKey === event.changeKey) return;
+    if (row.status === 'armed') await switchOff(row, tick.now, 'cancelled');
     await save(tick, event, {
-      userId: row?.userId ?? null,
+      userId: row.userId,
       teamsMeetingId: null,
-      joinUrl: row?.joinUrl ?? event.joinUrl,
+      joinUrl: row.joinUrl ?? event.joinUrl,
       status: 'done',
       reason: 'cancelled',
     });
     return;
   }
+
+  // The user switched it off here; later edits by the organizer do not undo that.
+  if (row?.status === 'done' && row.reason === 'removed') return;
 
   if (row && row.changeKey === event.changeKey) {
     if (row.status !== 'refused') return;

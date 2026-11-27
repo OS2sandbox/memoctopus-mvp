@@ -260,11 +260,16 @@ describe('processInvites — refusals', () => {
     await processInvites(CONFIG, NOW);
     expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'refused', reason: 'unknown_organizer' }]);
 
+    // Measured from when the database stored the refusal, which a slow run puts
+    // minutes after NOW.
+    const [{ updatedAt }] = await listInvites();
+    const sinceRefusal = (ms: number) => new Date(updatedAt.getTime() + ms);
+
     await pgliteSql(`INSERT INTO public.users (id, email) VALUES ('user-1', $1)`, [ORGANIZER]);
-    await processInvites(CONFIG, later(30 * MINUTE));
+    await processInvites(CONFIG, sinceRefusal(59 * MINUTE));
     expect(mockArm).not.toHaveBeenCalled();
 
-    await processInvites(CONFIG, later(61 * MINUTE));
+    await processInvites(CONFIG, sinceRefusal(61 * MINUTE));
     expect(mockArm).toHaveBeenCalledTimes(1);
     expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'armed', reason: 'armed' }]);
   });
@@ -325,19 +330,34 @@ describe('processInvites — changes to an armed meeting', () => {
     expect((await listInvites())[0].updatedAt).toEqual(updatedAt);
   });
 
-  it('stores a cancellation it never armed as done, without switching anything off', async () => {
-    calendar = [event({ isCancelled: true })];
+  it('stores nothing for a cancellation it never saw, so the cancelled copy sets no verdict', async () => {
+    // A cancelled occurrence of a series, without the mailbox among its attendees,
+    // seen before any other occurrence.
+    calendar = [event({ isCancelled: true, seriesMasterId: 'series-1', attendees: FORWARDED_ATTENDEES })];
 
     await processInvites(CONFIG, NOW);
 
     expect(mockArm).not.toHaveBeenCalled();
     expect(mockUnregister).not.toHaveBeenCalled();
-    expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'done', reason: 'cancelled' }]);
+    expect(await stored()).toEqual([]);
 
-    const [{ updatedAt }] = await listInvites();
+    // The next occurrence, from the organizer, is armed.
+    calendar.push(event({ id: 'AAMkAGI2event0002', seriesMasterId: 'series-1', start: later(8 * DAY), end: later(8 * DAY + HOUR) }));
     await processInvites(CONFIG, later(MINUTE));
-    expect(mockArm).not.toHaveBeenCalled();
-    expect((await listInvites())[0].updatedAt).toEqual(updatedAt);
+    expect(mockArm).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a meeting the user switched off here off, however often the organizer edits it', async () => {
+    await processInvites(CONFIG, NOW);
+    mockGetMeeting.mockResolvedValue(null);
+
+    calendar = [event({ changeKey: 'ck-2' })];
+    await processInvites(CONFIG, later(MINUTE));
+    calendar = [event({ changeKey: 'ck-3' })];
+    await processInvites(CONFIG, later(2 * MINUTE));
+
+    expect(mockArm).toHaveBeenCalledTimes(1);
+    expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'done', reason: 'removed' }]);
   });
 });
 

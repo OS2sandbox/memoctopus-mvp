@@ -60,6 +60,7 @@ function fake(
   const office = {
     CoercionType: { Html: 'html', Text: 'text' },
     AsyncResultStatus: { Succeeded: 'succeeded', Failed: 'failed' },
+    context: { mailbox: { item, userProfile: { emailAddress: 'anna@syddjurs.dk' } } },
   } as unknown as OfficeApi;
   return { item, office, notices, saveAsync, store, attendees };
 }
@@ -136,7 +137,7 @@ describe('insertMeeting ("Teams-møde med referat")', () => {
     it('checks the user can be switched on, then adds OS2taletiltekst as an optional attendee', async () => {
       const { item, office, notices, saveAsync, attendees } = fake('<p>Dagsorden</p>');
       expect(await insertMeeting(office, item)).toBe('invited');
-      expect(checkReady).toHaveBeenCalledWith('token');
+      expect(checkReady).toHaveBeenCalledWith('token', 'anna@syddjurs.dk');
       expect(attendees.optional).toEqual([{ emailAddress: INVITE, displayName: 'OS2taletiltekst' }]);
       expect(armMeeting).not.toHaveBeenCalled();
       expect(saveAsync).not.toHaveBeenCalled();
