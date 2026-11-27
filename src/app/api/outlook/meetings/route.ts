@@ -16,7 +16,7 @@ const instant = z.string().max(40).pipe(z.coerce.date()).nullable().catch(null);
  * artifacts in.
  */
 const armRequest = z
-  .object({ joinUrl: z.string().trim().catch(''), start: instant, end: instant })
+  .object({ joinUrl: z.string().trim(), start: instant, end: instant })
   .catch({ joinUrl: '', start: null, end: null })
   .transform(({ joinUrl, start, end }) =>
     start && end && end > start ? { joinUrl, start, end } : { joinUrl, start: null, end: null },

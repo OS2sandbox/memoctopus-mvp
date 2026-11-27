@@ -360,6 +360,21 @@ describe('processInvites — changes to an armed meeting', () => {
     expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'done', reason: 'removed' }]);
   });
 
+  it('keeps a meeting switched off here off through an edit that leaves no Teams link', async () => {
+    await processInvites(CONFIG, NOW);
+    mockGetMeeting.mockResolvedValue(null);
+    calendar = [event({ changeKey: 'ck-2' })];
+    await processInvites(CONFIG, later(MINUTE));
+
+    calendar = [event({ changeKey: 'ck-3', onlineMeeting: null })];
+    await processInvites(CONFIG, later(2 * MINUTE));
+    calendar = [event({ changeKey: 'ck-4' })];
+    await processInvites(CONFIG, later(3 * MINUTE));
+
+    expect(mockArm).toHaveBeenCalledTimes(1);
+    expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'done', reason: 'removed' }]);
+  });
+
   it('arms the new meeting when the organizer replaces the Teams link of one switched off here', async () => {
     await processInvites(CONFIG, NOW);
     mockGetMeeting.mockResolvedValue(null);

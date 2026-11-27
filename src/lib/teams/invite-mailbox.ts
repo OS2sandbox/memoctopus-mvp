@@ -288,12 +288,13 @@ async function decideInvite(tick: Tick, event: InviteEvent, row: InviteRow | und
   }
 
   // The user switched it off here; later edits by the organizer do not undo that.
-  // A new Teams link is a new meeting, which is armed like any other.
+  // A new Teams link is a new meeting, which is armed like any other; no link at
+  // all is not, so the old one could come back still switched off.
   if (row?.status === 'done' && row.reason === 'removed') {
     if (row.changeKey === event.changeKey) return;
     const joinUrl = event.joinUrl ?? (await linkFromBody(tick.mailbox, event.id));
-    if (joinUrl === row.joinUrl) {
-      await save(tick, event, { userId: row.userId, teamsMeetingId: null, joinUrl, status: 'done', reason: 'removed' });
+    if (joinUrl === null || joinUrl === row.joinUrl) {
+      await save(tick, event, { userId: row.userId, teamsMeetingId: null, joinUrl: row.joinUrl, status: 'done', reason: 'removed' });
       return;
     }
   }
