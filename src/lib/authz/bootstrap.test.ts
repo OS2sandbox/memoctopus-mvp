@@ -350,8 +350,8 @@ describe('system_flags migration (static)', () => {
     expect(sql).toMatch(/CREATE TABLE "system_flags" \(\s*"key" text PRIMARY KEY NOT NULL,\s*"value" jsonb DEFAULT '\{\}'::jsonb NOT NULL,\s*"set_at" timestamp with time zone DEFAULT now\(\) NOT NULL\s*\)/);
   });
 
-  it.each(['0001', '0002', '0003'])('appears in snapshot %s (a table created in 0001 is in all three)', (n) => {
-    const snap = JSON.parse(readFileSync(path.join(root, `meta/${n}_snapshot.json`), 'utf8')) as {
+  it('appears in the 0001 snapshot', () => {
+    const snap = JSON.parse(readFileSync(path.join(root, 'meta/0001_snapshot.json'), 'utf8')) as {
       tables: Record<string, { columns: Record<string, { primaryKey: boolean; notNull: boolean }> }>;
     };
     const t = snap.tables['public.system_flags'];

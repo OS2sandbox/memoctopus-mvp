@@ -121,7 +121,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
-  it('migration 0003 applies after 0000-0002: tables exist, the trigger function exists', () =>
+  it('the migrations create the template tables and the changelog guard', () =>
     withFreshSchema(async (c, schema) => {
       const t = await c.query(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = $1 AND table_name LIKE 'central_template%' ORDER BY 1`,
@@ -138,6 +138,21 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
         [schema],
       );
       expect(f.rows).toHaveLength(1);
+    }));
+
+  it('a version row defaults principal_targets to [] and refuses anything but a JSON array', () =>
+    withFreshSchema(async (c) => {
+      const t = await c.query(`INSERT INTO central_templates (name, prompt) VALUES ('T', 'P') RETURNING id`);
+      const insert = (version: number, value?: string) =>
+        c.query(
+          `INSERT INTO central_template_versions (template_id, version, change_type, change_note, content, targets${value ? ', principal_targets' : ''})
+           VALUES ($1, $2, 'create', 'En tilstrækkelig note', '{}'::jsonb, '[]'::jsonb${value ? ', $3::jsonb' : ''})`,
+          value ? [t.rows[0].id, version, value] : [t.rows[0].id, version],
+        );
+      await insert(1);
+      expect((await c.query('SELECT principal_targets FROM central_template_versions')).rows[0].principal_targets).toEqual([]);
+      await expect(insert(2, '{"a":1}')).rejects.toMatchObject({ code: '23514' });
+      await expect(insert(3, '"text"')).rejects.toMatchObject({ code: '23514' });
     }));
 
   describe('create', () => {

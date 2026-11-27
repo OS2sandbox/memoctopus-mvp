@@ -13,9 +13,14 @@ import {
   bigserial,
   check,
   foreignKey,
+  pgEnum,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
+
+// The legacy meeting_status type from migration 0000. No table here uses it, but meeting tables in
+// older per-user schemas still do, so it cannot be dropped; declared only so drizzle-kit does not try.
+export const legacyMeetingStatus = pgEnum('meeting_status', ['joining', 'recording', 'processing', 'review', 'minutes', 'done', 'redacted']);
 
 // ─── Shared (public) schema — better-auth tables ───────────────────────────
 
@@ -297,7 +302,7 @@ export const systemFlags = pgTable('system_flags', {
 // Activity METADATA only: opaque entity ids and short codes, never content.
 // actor_user_id and actor_org_unit_uuid deliberately have NO foreign key so rows
 // survive user and org-unit deletion. The immutability triggers are hand-appended
-// to drizzle/0002_audit_events.sql (drizzle-kit cannot express them).
+// to drizzle/0001_central_access.sql (drizzle-kit cannot express them).
 
 export const auditEvents = pgTable(
   'audit_events',
@@ -347,7 +352,7 @@ export const auditEvents = pgTable(
 // Locked prompts a super user (template.manage, scoped to org units) delegates
 // to the people beneath an org unit. central_template_versions is the changelog:
 // append-only (immutability trigger hand-appended to
-// drizzle/0003_central_templates.sql, drizzle-kit cannot express it). The
+// drizzle/0001_central_access.sql, drizzle-kit cannot express it). The
 // *_user_id columns have NO foreign key so history survives user deletion.
 
 export const centralTemplates = pgTable(

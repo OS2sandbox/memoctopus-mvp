@@ -1,6 +1,6 @@
 # Audit log
 
-For operators who run the app and engineers who extend it. The audit log is an append-only table (`public.audit_events`, migration `drizzle/0002_audit_events.sql`) that records **who did what, when, and to which entity**, and nothing else: it logs ACTIONS, never content.
+For operators who run the app and engineers who extend it. The audit log is an append-only table (`public.audit_events`, migration `drizzle/0001_central_access.sql`) that records **who did what, when, and to which entity**, and nothing else: it logs ACTIONS, never content.
 
 ## What is and is not logged
 
@@ -115,7 +115,7 @@ The route is not behind a session: keep the secret long and random (`openssl ran
 
 ## Immutability and its honest limits
 
-A `BEFORE UPDATE OR DELETE` trigger and a `BEFORE TRUNCATE` trigger (hand-appended to `0002_audit_events.sql`) raise an exception. UPDATE and TRUNCATE are never allowed. DELETE is allowed only in a transaction that ran `set_config('audit.allow_prune', 'on', true)`, which only the pruner does.
+A `BEFORE UPDATE OR DELETE` trigger and a `BEFORE TRUNCATE` trigger (hand-appended to `0001_central_access.sql`) raise an exception. UPDATE and TRUNCATE are never allowed. DELETE is allowed only in a transaction that ran `set_config('audit.allow_prune', 'on', true)`, which only the pruner does.
 
 This guards against **bugs and casual misuse**. It does **not** stop the table owner or a superuser acting deliberately: either can disable the triggers, set the flag or alter the table. There is no hash chain. Recommendation if that matters: run the app with a non-owner database role that has INSERT and SELECT (and sequence usage) on `audit_events` but no UPDATE, DELETE, TRUNCATE or ALTER, keep migrations on a separate owner role, and prune with a separate role from your own scheduled SQL (`set_config`, then `DELETE`) instead of the route, with `AUDIT_RETENTION_DAYS=off` in the app. For tamper evidence against a privileged operator, also forward events off the database: `AUDIT_STDOUT=true` to a write-once log store (see "Forwarding to a log shipper"; a line printed for an event written on a transaction is printed at insert time, so a later rollback is not reflected).
 

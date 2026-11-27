@@ -1,6 +1,6 @@
 // Needs a real Postgres 15+; skipped unless TEST_DATABASE_URL is set (see src/test/pg.ts).
 // Proves what mocks cannot: the immutability triggers, the check constraints,
-// the idempotency index, and that migration 0002 applies after 0001.
+// the idempotency index, and that the migrations create the table and its triggers.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Client } from 'pg';
 import { createRunner, type SqlQueryable } from '@/lib/authz/pg-runner';
@@ -48,7 +48,7 @@ const asTx = (c: Client): SqlQueryable => ({ query: (t, p) => c.query(t, p as un
 afterEach(() => vi.unstubAllEnvs());
 
 describe.skipIf(!hasPg)('audit_events (real Postgres)', () => {
-  it('migration 0002 applies after 0001: central tables, audit table, function and triggers all exist', () =>
+  it('the migrations create the central tables, the audit table and its triggers', () =>
     withFreshSchema(async (c) => {
       const tables = (await c.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()`)).rows.map((r) => r.table_name);
       expect(tables).toEqual(expect.arrayContaining(['directory_users', 'role_assignments', 'audit_events']));

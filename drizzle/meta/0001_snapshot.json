@@ -1,5 +1,5 @@
 {
-  "id": "503be2d2-329f-4cea-99ac-22b2cc23fe36",
+  "id": "fd67018d-4429-4757-9e3f-849163b24bc0",
   "prevId": "0039dfb7-0a47-4fcf-adbc-8a81925e5aa3",
   "version": "7",
   "dialect": "postgresql",
@@ -111,6 +111,719 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.audit_events": {
+      "name": "audit_events",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "bigserial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "event_type": {
+          "name": "event_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "outcome": {
+          "name": "outcome",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_user_id": {
+          "name": "actor_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "actor_name": {
+          "name": "actor_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "actor_org_unit_uuid": {
+          "name": "actor_org_unit_uuid",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "entity_type": {
+          "name": "entity_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "entity_id": {
+          "name": "entity_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "secondary_entity_type": {
+          "name": "secondary_entity_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "secondary_entity_id": {
+          "name": "secondary_entity_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ip_address": {
+          "name": "ip_address",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "user_agent": {
+          "name": "user_agent",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "details": {
+          "name": "details",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "client_event_id": {
+          "name": "client_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "client_occurred_at": {
+          "name": "client_occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "audit_events_occurred_at_idx": {
+          "name": "audit_events_occurred_at_idx",
+          "columns": [
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_actor_idx": {
+          "name": "audit_events_actor_idx",
+          "columns": [
+            {
+              "expression": "actor_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_event_type_idx": {
+          "name": "audit_events_event_type_idx",
+          "columns": [
+            {
+              "expression": "event_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_entity_id_idx": {
+          "name": "audit_events_entity_id_idx",
+          "columns": [
+            {
+              "expression": "entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"audit_events\".\"entity_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_secondary_entity_id_idx": {
+          "name": "audit_events_secondary_entity_id_idx",
+          "columns": [
+            {
+              "expression": "secondary_entity_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"audit_events\".\"secondary_entity_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_org_unit_idx": {
+          "name": "audit_events_org_unit_idx",
+          "columns": [
+            {
+              "expression": "actor_org_unit_uuid",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "audit_events_client_event_unique": {
+          "name": "audit_events_client_event_unique",
+          "columns": [
+            {
+              "expression": "actor_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "client_event_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"audit_events\".\"client_event_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "audit_events_source_check": {
+          "name": "audit_events_source_check",
+          "value": "\"audit_events\".\"source\" in ('server', 'client', 'system')"
+        },
+        "audit_events_outcome_check": {
+          "name": "audit_events_outcome_check",
+          "value": "\"audit_events\".\"outcome\" in ('success', 'denied', 'error')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.central_template_principal_targets": {
+      "name": "central_template_principal_targets",
+      "schema": "",
+      "columns": {
+        "template_id": {
+          "name": "template_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "identifier": {
+          "name": "identifier",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "central_template_principal_targets_role_idx": {
+          "name": "central_template_principal_targets_role_idx",
+          "columns": [
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "identifier",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "central_template_principal_targets_template_id_central_templates_id_fk": {
+          "name": "central_template_principal_targets_template_id_central_templates_id_fk",
+          "tableFrom": "central_template_principal_targets",
+          "tableTo": "central_templates",
+          "columnsFrom": [
+            "template_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "central_template_principal_targets_role_fk": {
+          "name": "central_template_principal_targets_role_fk",
+          "tableFrom": "central_template_principal_targets",
+          "tableTo": "external_roles",
+          "columnsFrom": [
+            "kind",
+            "identifier"
+          ],
+          "columnsTo": [
+            "kind",
+            "identifier"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "central_template_principal_targets_template_id_kind_identifier_pk": {
+          "name": "central_template_principal_targets_template_id_kind_identifier_pk",
+          "columns": [
+            "template_id",
+            "kind",
+            "identifier"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.central_template_targets": {
+      "name": "central_template_targets",
+      "schema": "",
+      "columns": {
+        "template_id": {
+          "name": "template_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "org_unit_uuid": {
+          "name": "org_unit_uuid",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "include_descendants": {
+          "name": "include_descendants",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        }
+      },
+      "indexes": {
+        "central_template_targets_org_unit_idx": {
+          "name": "central_template_targets_org_unit_idx",
+          "columns": [
+            {
+              "expression": "org_unit_uuid",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "central_template_targets_template_id_central_templates_id_fk": {
+          "name": "central_template_targets_template_id_central_templates_id_fk",
+          "tableFrom": "central_template_targets",
+          "tableTo": "central_templates",
+          "columnsFrom": [
+            "template_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "central_template_targets_org_unit_uuid_org_units_uuid_fk": {
+          "name": "central_template_targets_org_unit_uuid_org_units_uuid_fk",
+          "tableFrom": "central_template_targets",
+          "tableTo": "org_units",
+          "columnsFrom": [
+            "org_unit_uuid"
+          ],
+          "columnsTo": [
+            "uuid"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "central_template_targets_template_id_org_unit_uuid_pk": {
+          "name": "central_template_targets_template_id_org_unit_uuid_pk",
+          "columns": [
+            "template_id",
+            "org_unit_uuid"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.central_template_versions": {
+      "name": "central_template_versions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "template_id": {
+          "name": "template_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "change_type": {
+          "name": "change_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "change_note": {
+          "name": "change_note",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "changed_by_user_id": {
+          "name": "changed_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "changed_by_name": {
+          "name": "changed_by_name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "changed_at": {
+          "name": "changed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "content": {
+          "name": "content",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "targets": {
+          "name": "targets",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "principal_targets": {
+          "name": "principal_targets",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'[]'::jsonb"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "central_template_versions_template_id_central_templates_id_fk": {
+          "name": "central_template_versions_template_id_central_templates_id_fk",
+          "tableFrom": "central_template_versions",
+          "tableTo": "central_templates",
+          "columnsFrom": [
+            "template_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "central_template_versions_template_version_unique": {
+          "name": "central_template_versions_template_version_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "template_id",
+            "version"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "central_template_versions_version_check": {
+          "name": "central_template_versions_version_check",
+          "value": "\"central_template_versions\".\"version\" >= 1"
+        },
+        "central_template_versions_change_type_check": {
+          "name": "central_template_versions_change_type_check",
+          "value": "\"central_template_versions\".\"change_type\" in ('create', 'update', 'retarget', 'archive', 'restore')"
+        },
+        "central_template_versions_change_note_check": {
+          "name": "central_template_versions_change_note_check",
+          "value": "char_length(\"central_template_versions\".\"change_note\") between 10 and 2000"
+        },
+        "central_template_versions_principal_targets_check": {
+          "name": "central_template_versions_principal_targets_check",
+          "value": "jsonb_typeof(\"central_template_versions\".\"principal_targets\") = 'array'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.central_templates": {
+      "name": "central_templates",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "created_by_user_id": {
+          "name": "created_by_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "''"
+        },
+        "prompt": {
+          "name": "prompt",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "include_deltagere": {
+          "name": "include_deltagere",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "include_beslutningspunkter": {
+          "name": "include_beslutningspunkter",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "include_dagsorden": {
+          "name": "include_dagsorden",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "include_dato": {
+          "name": "include_dato",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "allow_user_instruction": {
+          "name": "allow_user_instruction",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "allow_toggle_overrides": {
+          "name": "allow_toggle_overrides",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'active'"
+        },
+        "current_version": {
+          "name": "current_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "central_templates_created_by_idx": {
+          "name": "central_templates_created_by_idx",
+          "columns": [
+            {
+              "expression": "created_by_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "central_templates_status_check": {
+          "name": "central_templates_status_check",
+          "value": "\"central_templates\".\"status\" in ('active', 'archived')"
+        },
+        "central_templates_name_check": {
+          "name": "central_templates_name_check",
+          "value": "char_length(\"central_templates\".\"name\") between 1 and 120"
+        },
+        "central_templates_description_check": {
+          "name": "central_templates_description_check",
+          "value": "char_length(\"central_templates\".\"description\") <= 1000"
+        },
+        "central_templates_prompt_check": {
+          "name": "central_templates_prompt_check",
+          "value": "btrim(\"central_templates\".\"prompt\") <> '' and char_length(\"central_templates\".\"prompt\") <= 20000"
+        },
+        "central_templates_version_check": {
+          "name": "central_templates_version_check",
+          "value": "\"central_templates\".\"current_version\" >= 1"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.directory_users": {
       "name": "directory_users",
       "schema": "",
@@ -192,8 +905,8 @@
           "columns": [
             {
               "expression": "lower(\"ext_user_id\")",
-              "isExpression": true,
               "asc": true,
+              "isExpression": true,
               "nulls": "last"
             }
           ],
@@ -207,8 +920,8 @@
           "columns": [
             {
               "expression": "lower(\"email\")",
-              "isExpression": true,
               "asc": true,
+              "isExpression": true,
               "nulls": "last"
             }
           ],
@@ -254,7 +967,7 @@
       "checkConstraints": {
         "directory_users_source_check": {
           "name": "directory_users_source_check",
-          "value": "\"source\" in ('local', 'rollekatalog')"
+          "value": "\"source\" in ('local', 'rollekatalog', 'claims')"
         }
       },
       "isRLSEnabled": false
@@ -355,6 +1068,82 @@
       },
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.external_roles": {
+      "name": "external_roles",
+      "schema": "",
+      "columns": {
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "identifier": {
+          "name": "identifier",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "active": {
+          "name": "active",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "synced_at": {
+          "name": "synced_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "external_roles_kind_identifier_pk": {
+          "name": "external_roles_kind_identifier_pk",
+          "columns": [
+            "kind",
+            "identifier"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "external_roles_kind_check": {
+          "name": "external_roles_kind_check",
+          "value": "\"external_roles\".\"kind\" in ('role', 'group')"
+        },
+        "external_roles_source_check": {
+          "name": "external_roles_source_check",
+          "value": "\"external_roles\".\"source\" in ('rollekatalog', 'config', 'claims')"
+        },
+        "external_roles_identifier_check": {
+          "name": "external_roles_identifier_check",
+          "value": "char_length(\"external_roles\".\"identifier\") between 1 and 200"
+        },
+        "external_roles_name_check": {
+          "name": "external_roles_name_check",
+          "value": "char_length(\"external_roles\".\"name\") between 1 and 200"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.org_unit_members": {
@@ -534,7 +1323,7 @@
       "checkConstraints": {
         "org_units_source_check": {
           "name": "org_units_source_check",
-          "value": "\"source\" in ('local', 'rollekatalog')"
+          "value": "\"source\" in ('local', 'rollekatalog', 'claims')"
         }
       },
       "isRLSEnabled": false
@@ -675,7 +1464,7 @@
       "checkConstraints": {
         "role_assignments_source_check": {
           "name": "role_assignments_source_check",
-          "value": "\"source\" in ('local', 'rollekatalog')"
+          "value": "\"source\" in ('local', 'rollekatalog', 'claims')"
         },
         "role_assignments_dates_check": {
           "name": "role_assignments_dates_check",
@@ -947,6 +1736,104 @@
       "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.user_external_roles": {
+      "name": "user_external_roles",
+      "schema": "",
+      "columns": {
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "identifier": {
+          "name": "identifier",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seen_at": {
+          "name": "seen_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "user_external_roles_role_idx": {
+          "name": "user_external_roles_role_idx",
+          "columns": [
+            {
+              "expression": "kind",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "identifier",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "user_external_roles_user_id_users_id_fk": {
+          "name": "user_external_roles_user_id_users_id_fk",
+          "tableFrom": "user_external_roles",
+          "tableTo": "users",
+          "columnsFrom": [
+            "user_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "user_external_roles_role_fk": {
+          "name": "user_external_roles_role_fk",
+          "tableFrom": "user_external_roles",
+          "tableTo": "external_roles",
+          "columnsFrom": [
+            "kind",
+            "identifier"
+          ],
+          "columnsTo": [
+            "kind",
+            "identifier"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "user_external_roles_user_id_kind_identifier_pk": {
+          "name": "user_external_roles_user_id_kind_identifier_pk",
+          "columns": [
+            "user_id",
+            "kind",
+            "identifier"
+          ]
+        }
+      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
