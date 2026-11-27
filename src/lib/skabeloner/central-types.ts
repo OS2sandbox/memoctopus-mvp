@@ -1,48 +1,24 @@
-// Shared contract for central (locked) templates. Everything that crosses the
-// manager/user boundary lives here so the service, routes and UI cannot drift.
-// The prompt text is ONLY ever part of the manager-side shapes: the user-facing
-// CentralSkabelonSummary deliberately has no `prompt` field.
+// Shared contract for central (locked) templates (service, routes, UI). The prompt is ONLY part of the
+// manager-side shapes: the user-facing CentralSkabelonSummary deliberately has no `prompt` field.
 
 export type CentralStatus = 'active' | 'archived';
 
 export type CentralChangeType = 'create' | 'update' | 'retarget' | 'archive' | 'restore';
 
 /** Field names that may appear in an update's `changedFields` (names only, never values). */
-export const CENTRAL_CONTENT_FIELDS = [
-  'name',
-  'description',
-  'prompt',
-  'includeDeltagere',
-  'includeBeslutningspunkter',
-  'includeDagsorden',
-  'includeDato',
-  'allowUserInstruction',
-  'allowToggleOverrides',
-] as const;
+export const CENTRAL_CONTENT_FIELDS = ['name', 'description', 'prompt', 'includeDeltagere', 'includeBeslutningspunkter', 'includeDagsorden', 'includeDato', 'allowUserInstruction', 'allowToggleOverrides'] as const;
 export type CentralContentField = (typeof CENTRAL_CONTENT_FIELDS)[number];
 
 export const CENTRAL_LIMITS = {
-  name: 120,
-  description: 1000,
-  prompt: 20000,
-  changeNoteMin: 10,
-  changeNoteMax: 2000,
-  targets: 200,
-  principalTargets: 200,
-  principalIdentifier: 200,
+  name: 120, description: 1000, prompt: 20000, changeNoteMin: 10, changeNoteMax: 2000, targets: 200, principalTargets: 200, principalIdentifier: 200,
 } as const;
 
-export interface CentralTarget {
-  orgUnitUuid: string;
-  includeDescendants: boolean;
-}
+export interface CentralTarget { orgUnitUuid: string; includeDescendants: boolean }
 
-/** What a role or group target points at: a value of the catalogue (public.external_roles). */
-type PrincipalKind = 'role' | 'group';
+/** A role or group target: a value of the catalogue (public.external_roles). */
 export const PRINCIPAL_KINDS = ['role', 'group'] as const;
-
 export interface CentralPrincipalTarget {
-  kind: PrincipalKind;
+  kind: (typeof PRINCIPAL_KINDS)[number];
   identifier: string;
 }
 
@@ -55,10 +31,7 @@ export const sortPrincipal = <T extends CentralPrincipalTarget>(targets: readonl
     a.kind !== b.kind ? (a.kind < b.kind ? -1 : 1) : a.identifier < b.identifier ? -1 : a.identifier > b.identifier ? 1 : 0,
   );
 
-export function diffPrincipals<T extends CentralPrincipalTarget>(
-  before: readonly T[],
-  after: readonly T[],
-): { added: T[]; removed: T[] } {
+export function diffPrincipals<T extends CentralPrincipalTarget>(before: readonly T[], after: readonly T[]): { added: T[]; removed: T[] } {
   const prev = new Set(before.map(principalKey));
   const next = new Set(after.map(principalKey));
   return {
@@ -72,19 +45,11 @@ export function principalsEqual(a: readonly CentralPrincipalTarget[], b: readonl
   return d.added.length === 0 && d.removed.length === 0;
 }
 
-/**
- * A role/group target as the manager sees it: with the catalogue's current name. `inactive` = the
- * catalogue entry was withdrawn (nobody matches it any more); `unknown` = not in the catalogue
- * at all (only possible in an old snapshot).
- */
+/** A target with the catalogue's current name; `inactive` = withdrawn, `unknown` = not in the catalogue. */
 export interface CentralPrincipalTargetView extends CentralPrincipalTarget {
   name: string;
   status: 'active' | 'inactive' | 'unknown';
-  /**
-   * How many people hold this role/group from their latest login (fresh claims, linked and enabled
-   * user). A count, never who. 0 means the target cannot reach anybody right now; the usual cause
-   * is an identifier that differs from what the IdP sends.
-   */
+  /** How many people hold it from their latest (fresh) login: a count, never who. 0 reaches nobody now. */
   holders: number;
 }
 
@@ -98,7 +63,6 @@ export interface CentralCatalogueEntry extends CentralPrincipalTarget {
   name: string;
   source: 'rollekatalog' | 'config' | 'claims';
   active: boolean;
-  /** Same count as CentralPrincipalTargetView.holders: people only as a number. */
   holders: number;
 }
 
@@ -114,36 +78,24 @@ export interface CentralTemplateContent {
   allowToggleOverrides: boolean;
 }
 
-/** Manager-side view: includes the prompt. Never returned to ordinary users. */
-export interface CentralTemplateAdmin extends CentralTemplateContent {
-  id: string;
-  status: CentralStatus;
-  currentVersion: number;
-  targets: CentralTarget[];
-  principalTargets: CentralPrincipalTargetView[];
-  createdAt: string;
-  updatedAt: string;
-  createdByName: string | null;
-  /** Name snapshot (changelog) of whoever wrote the current version, and when. Manager-side only. */
-  lastEditedByName: string | null;
-  lastEditedAt: string;
-}
-
 export interface CentralTemplateListItem {
   id: string;
   name: string;
   description: string;
   status: CentralStatus;
   currentVersion: number;
-  /** Org-unit targets (names are resolved by the client from the scope list). */
   targets: CentralTarget[];
   principalTargets: CentralPrincipalTargetView[];
   updatedAt: string;
-  /** Name snapshot of whoever wrote version 1. Manager-side only, never in CentralSkabelonSummary. */
+  /** Name snapshots (changelog) of whoever wrote version 1 / the current version. Manager-side only. */
   createdByName: string | null;
-  /** Name snapshot of whoever wrote the current version, and when. */
   lastEditedByName: string | null;
   lastEditedAt: string;
+}
+
+/** Manager-side view: includes the prompt. Never returned to ordinary users. */
+export interface CentralTemplateAdmin extends CentralTemplateContent, CentralTemplateListItem {
+  createdAt: string;
 }
 
 /** One changelog entry. `content` and `targets` are the full snapshot as of that version. */
@@ -176,15 +128,7 @@ export interface CentralSkabelonSummary {
   isDefault?: boolean;
 }
 
-export interface TemplateRef {
-  source: 'personal' | 'central' | 'none';
-  id: string | null;
-  version: number | null;
-}
+export interface TemplateRef { source: 'personal' | 'central' | 'none'; id: string | null; version: number | null }
 
 /** An org unit as offered to the audience picker. */
-export interface CentralScopeOrgUnit {
-  uuid: string;
-  name: string;
-  parentUuid: string | null;
-}
+export interface CentralScopeOrgUnit { uuid: string; name: string; parentUuid: string | null }

@@ -80,40 +80,18 @@ describe('POST /api/skabeloner/[id]/default', () => {
     expect(body.error).toBe('Ikke fundet');
   });
 
-  describe('a central template', () => {
+  it('a central template becomes the default only when it is available to the person; otherwise the same 404', async () => {
     const CENTRAL_ID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
     const central = { id: CENTRAL_ID, source: 'central', name: 'Test skabelon', version: 1, locked: true };
-
-    it('becomes the default when it is available to the person', async () => {
-      mockSetDefaultSkabelon.mockResolvedValueOnce(null);
-      mockListCentral.mockResolvedValueOnce([central]);
-      const res = await POST(makeReq() as never, { params: Promise.resolve({ id: CENTRAL_ID }) });
-      expect(res.status).toBe(200);
-      expect((await res.json()).centralSkabelon).toMatchObject({ id: CENTRAL_ID, isDefault: true });
-      expect(mockSetCentralDefault).toHaveBeenCalledWith('user-123', CENTRAL_ID);
-    });
-
-    it('answers the same 404 when it is not available to the person (unknown, archived, not a recipient)', async () => {
-      mockSetDefaultSkabelon.mockResolvedValueOnce(null);
-      mockListCentral.mockResolvedValueOnce([{ ...central, id: 'ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee' }]);
-      const res = await POST(makeReq() as never, { params: Promise.resolve({ id: CENTRAL_ID }) });
-      expect(res.status).toBe(404);
-      expect((await res.json()).error).toBe('Ikke fundet');
-      expect(mockSetCentralDefault).not.toHaveBeenCalled();
-    });
-
-    it('does not look at the central list when the id is a personal template', async () => {
-      await POST(makeReq() as never, { params: Promise.resolve({ id: SK_ID }) });
-      expect(mockListCentral).not.toHaveBeenCalled();
-      expect(mockSetCentralDefault).not.toHaveBeenCalled();
-    });
-
-    it('writes no audit event either', async () => {
-      mockSetDefaultSkabelon.mockResolvedValueOnce(null);
-      mockListCentral.mockResolvedValueOnce([central]);
-      await POST(makeReq() as never, { params: Promise.resolve({ id: CENTRAL_ID }) });
-      expect(mockRecord).not.toHaveBeenCalled();
-    });
+    mockSetDefaultSkabelon.mockResolvedValue(null);
+    mockListCentral.mockResolvedValueOnce([{ ...central, id: 'ffffffff-bbbb-4ccc-8ddd-eeeeeeeeeeee' }]).mockResolvedValueOnce([central]);
+    const missing = await POST(makeReq() as never, { params: Promise.resolve({ id: CENTRAL_ID }) });
+    expect(missing.status).toBe(404);
+    expect((await missing.json()).error).toBe('Ikke fundet');
+    expect(mockSetCentralDefault).not.toHaveBeenCalled();
+    const res = await POST(makeReq() as never, { params: Promise.resolve({ id: CENTRAL_ID.toUpperCase() }) });
+    expect((await res.json()).centralSkabelon).toMatchObject({ id: CENTRAL_ID, isDefault: true });
+    expect(mockSetCentralDefault).toHaveBeenCalledWith('user-123', CENTRAL_ID);
   });
 
   it('returns the updated skabelon on success', async () => {
@@ -132,8 +110,9 @@ describe('POST /api/skabeloner/[id]/default', () => {
     expect(typeof body.error).toBe('string');
   });
 
-  it('writes no audit event: choosing a default is a preference, not an audited action', async () => {
+  it('a personal id never looks at the central list, and choosing a default writes no audit event (a preference)', async () => {
     await POST(makeReq() as never, { params: Promise.resolve({ id: SK_ID }) });
+    expect(mockListCentral).not.toHaveBeenCalled();
     expect(mockRecord).not.toHaveBeenCalled();
   });
 });

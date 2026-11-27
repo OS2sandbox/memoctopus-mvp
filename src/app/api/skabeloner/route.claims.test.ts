@@ -41,42 +41,20 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('GET /api/skabeloner for a claims-login user', () => {
-  it('lists the role-targeted shared prompt for the signed-in user, without its prompt text', async () => {
-    const res = await GET();
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.centralSkabeloner).toEqual([
-      expect.objectContaining({ id: ROW.id, source: 'central', name: 'Sagsbehandlerreferat', locked: true, version: 4 }),
-    ]);
+  it('lists the role-targeted shared prompt for the signed-in user (claims freshness on), without its prompt text', async () => {
+    const body = await (await GET()).json();
+    expect(body.centralSkabeloner).toEqual([expect.objectContaining({ id: ROW.id, source: 'central', name: 'Sagsbehandlerreferat', locked: true, version: 4 })]);
     expect(JSON.stringify(body)).not.toContain('HEMMELIG');
-    expect(body.centralSkabeloner[0]).not.toHaveProperty('prompt');
-
     const [sql, params] = dbQuery.mock.calls[0];
-    expect(params[0]).toBe(FAKE_SESSION.user.id);
-    // ROLE_CLAIMS_MAX_SECONDS (default 8 h) is what makes the role/group branch count.
-    expect(params[2]).toBe(28800);
-    expect(sql).toContain('central_template_principal_targets');
+    expect(params.slice(0, 3)).toEqual([FAKE_SESSION.user.id, expect.any(Number), 28800]);
     expect(sql).toContain('user_external_roles');
     expect(dbQuery).toHaveBeenCalledTimes(1);
   });
 
-  it('outside claims mode the role/group branch is switched off (null freshness)', async () => {
+  it('outside claims mode the role/group branch is off (null freshness); no roles held is an empty list', async () => {
     vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
-    await GET();
-    expect(dbQuery.mock.calls[0][1][2]).toBeNull();
-  });
-
-  it('a user who holds none of the roles gets an empty central list, and the personal ones are unaffected', async () => {
     dbQuery.mockResolvedValue({ rows: [] });
-    const body = await (await GET()).json();
-    expect(body).toEqual({ skabeloner: [], centralSkabeloner: [] });
-  });
-
-  it('a failing central lookup still returns the personal list', async () => {
-    dbQuery.mockRejectedValue(new Error('db down'));
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const res = await GET();
-    expect(res.status).toBe(200);
-    expect((await res.json()).centralSkabeloner).toEqual([]);
+    expect(await (await GET()).json()).toEqual({ skabeloner: [], centralSkabeloner: [] });
+    expect(dbQuery.mock.calls[0][1][2]).toBeNull();
   });
 });

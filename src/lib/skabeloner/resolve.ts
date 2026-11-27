@@ -1,29 +1,8 @@
-// User-side resolution of central (locked) templates: which ones a user
-// RECEIVES, and the one the server uses for generation.
-//
-// Recipient rule: a user receives a template iff they are linked to a
-// NON-disabled directory user (directory_users.app_user_id) AND EITHER
-//  - ORG UNITS (dormant unless the directory is in use): they are a member of a target
-//    unit, or of a DESCENDANT of a target unit when that target has include_descendants; or
-//  - ROLES/GROUPS (claims mode): they hold, from their latest IdP login, a catalogue role or
-//    group the template targets (public.user_external_roles). The row must be younger than
-//    ROLE_CLAIMS_MAX_SECONDS (the same freshness the claims roles have) and the catalogue entry
-//    must still be active; the branch is off outside ACCESS_SOURCE=claims.
-// Unlinked or disabled users receive nothing (fail closed), archived templates are never
-// returned. resolveCentralTemplate uses the very same predicate, so a non-recipient gets
-// the identical "not found".
-//
-// The membership is computed with ONE query: a cycle-safe, depth-capped upward
-// walk from the user's own units (UNION + MAX_ORG_DEPTH, scope.ts), so cost
-// follows the user's ancestry chain, not the size of the org tree. Bad data
-// (a cycle) terminates; anything deeper than MAX_ORG_DEPTH is not covered.
-//
-// Prompt confidentiality is structural:
-//  - listCentralForUser returns the prompt-free CentralSkabelonSummary and its
-//    SQL does not even select the prompt column.
-//  - Only resolveCentralTemplate (one id, server-side generation) reads the
-//    prompt, and returns the separate internal ResolvedCentralTemplate type.
-//    That value must never be serialised to a response, a log or an audit event.
+// Which ACTIVE central templates a user RECEIVES: a member (via a non-disabled, linked directory user) of a
+// target unit or, with include_descendants, of a descendant; or, in claims mode only, a holder of a targeted
+// active catalogue role/group from a fresh login. Everybody else gets nothing (fail closed); the list and
+// resolveCentralTemplate share the predicate, so a non-recipient gets the identical "not found". ONE query
+// per call (cycle-safe, depth-capped). Only resolveCentralTemplate reads the prompt, into an internal type.
 import { pool } from '@/lib/db';
 import { claimsFreshnessSeconds } from '@/lib/authz/config';
 import { MAX_ORG_DEPTH } from '@/lib/authz/scope';
@@ -32,32 +11,14 @@ import { heldRoleSql, qualifyTable } from './audience-sql';
 import type { CentralSkabelonSummary } from './central-types';
 
 export interface ResolveEnv {
-  /** Postgres schema holding the central/directory tables; 'public' in production. A trusted constant, never request input. */
+  /** 'public' in production; a trusted constant, never request input. */
   schema: string;
   query: (text: string, params: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
-  /**
-   * How old (seconds) a user's role/group claims may be to count; null switches the role/group
-   * branch off. Omitted: ROLE_CLAIMS_MAX_SECONDS in claims mode, else off. Test seam.
-   */
+  /** Test seam: claims freshness in seconds, null = no role/group branch. Omitted: from the access mode. */
   claimsMaxSeconds?: number | null;
 }
 
-function defaultResolveEnv(): ResolveEnv {
-  return { schema: 'public', query: (text, params) => pool.query(text, params) };
-}
-
-/** Server-internal: carries the prompt. Distinct from CentralSkabelonSummary on purpose. */
-export interface ResolvedCentralTemplate {
-  id: string;
-  version: number;
-  prompt: string;
-  includeDeltagere: boolean;
-  includeBeslutningspunkter: boolean;
-  includeDagsorden: boolean;
-  includeDato: boolean;
-  allowUserInstruction: boolean;
-  allowToggleOverrides: boolean;
-}
+const defaultResolveEnv = (): ResolveEnv => ({ schema: 'public', query: (text, params) => pool.query(text, params) });
 
 const qualified = (env: ResolveEnv) => (table: string) => qualifyTable(env.schema, table);
 
@@ -67,15 +28,9 @@ const SUMMARY_COLUMNS = `ct.id, ct.name, ct.description, ct.include_deltagere, c
        ct.current_version`;
 
 /**
- * The recipient predicate; `$1` is the app user id, `$2` the depth cap, `$3` the claims freshness in
- * seconds (null = no role/group branch) and `$4` the template id when `byId`. Prefixed with a WITH
- * clause by the callers.
- *
- * Org-unit branch, three steps in one statement:
- *  - mine:  the user's own units (non-disabled linked directory user).
- *  - chain: those units plus their ancestors (capped upward walk).
- *  - cand:  templates with an ACTIVE status and a target that matches the user by membership: one of
- *           the user's own units, or an ancestor of one when the target includes descendants.
+ * The recipient predicate: $1 user id, $2 depth cap, $3 claims freshness (null = no role/group branch),
+ * $4 template id when `byId`. Org units: mine (own units) -> chain (plus ancestors) -> cand (templates
+ * targeting one of mine, or an ancestor when the target includes descendants).
  */
 function audienceSql(t: (table: string) => string, byId: boolean): { cte: string; where: string } {
   return {
@@ -103,8 +58,6 @@ function audienceSql(t: (table: string) => string, byId: boolean): { cte: string
             AND (tg.org_unit_uuid IN (SELECT uuid FROM mine)
                  OR (tg.include_descendants AND tg.org_unit_uuid IN (SELECT uuid FROM chain)))
        )`,
-    // Role/group branch: the user's claim row is fresh, the catalogue entry still active, and the
-    // user is a linked, non-disabled directory user (same gate as the org-unit branch).
     where: `ct.status = 'active'
         AND (
           ct.id IN (SELECT template_id FROM cand)
@@ -120,27 +73,22 @@ function audienceSql(t: (table: string) => string, byId: boolean): { cte: string
   };
 }
 
-function summaryOf(r: Record<string, unknown>): CentralSkabelonSummary {
-  return {
-    id: String(r.id),
-    source: 'central',
-    name: String(r.name),
-    description: String(r.description ?? ''),
-    includeDeltagere: r.include_deltagere === true,
-    includeBeslutningspunkter: r.include_beslutningspunkter === true,
-    includeDagsorden: r.include_dagsorden === true,
-    includeDato: r.include_dato === true,
-    locked: true,
-    version: Number(r.current_version),
-    allowUserInstruction: r.allow_user_instruction === true,
-    allowToggleOverrides: r.allow_toggle_overrides === true,
-  };
-}
+const flagsOf = (r: Record<string, unknown>) => ({
+  includeDeltagere: r.include_deltagere === true,
+  includeBeslutningspunkter: r.include_beslutningspunkter === true,
+  includeDagsorden: r.include_dagsorden === true,
+  includeDato: r.include_dato === true,
+  allowUserInstruction: r.allow_user_instruction === true,
+  allowToggleOverrides: r.allow_toggle_overrides === true,
+});
 
-export async function listCentralForUser(
-  userId: string,
-  env: ResolveEnv = defaultResolveEnv(),
-): Promise<CentralSkabelonSummary[]> {
+/** Server-internal: carries the prompt. Distinct from CentralSkabelonSummary on purpose. */
+export type ResolvedCentralTemplate = { id: string; version: number; prompt: string } & ReturnType<typeof flagsOf>;
+
+const summaryOf = (r: Record<string, unknown>): CentralSkabelonSummary =>
+  ({ id: String(r.id), source: 'central', name: String(r.name), description: String(r.description ?? ''), ...flagsOf(r), locked: true, version: Number(r.current_version) });
+
+export async function listCentralForUser(userId: string, env: ResolveEnv = defaultResolveEnv()): Promise<CentralSkabelonSummary[]> {
   if (!userId) return [];
   const t = qualified(env);
   const { cte, where } = audienceSql(t, false);
@@ -155,16 +103,8 @@ export async function listCentralForUser(
   return rows.map(summaryOf);
 }
 
-/**
- * The template the server generates with, or null when the id is not a uuid,
- * unknown, archived or the user is not a recipient (callers must answer all
- * four identically so existence does not leak).
- */
-export async function resolveCentralTemplate(
-  userId: string,
-  id: string,
-  env: ResolveEnv = defaultResolveEnv(),
-): Promise<ResolvedCentralTemplate | null> {
+/** The template the server generates with, or null (not a uuid, unknown, archived, not a recipient: answer all alike). */
+export async function resolveCentralTemplate(userId: string, id: string, env: ResolveEnv = defaultResolveEnv()): Promise<ResolvedCentralTemplate | null> {
   if (!userId || typeof id !== 'string' || !UUID_RE.test(id)) return null;
   const t = qualified(env);
   const { cte, where } = audienceSql(t, true);
@@ -176,16 +116,5 @@ export async function resolveCentralTemplate(
     [userId, MAX_ORG_DEPTH, claimsFreshnessSeconds(env.claimsMaxSeconds), id.toLowerCase()],
   );
   const r = rows[0];
-  if (!r) return null;
-  return {
-    id: String(r.id),
-    version: Number(r.current_version),
-    prompt: String(r.prompt ?? ''),
-    includeDeltagere: r.include_deltagere === true,
-    includeBeslutningspunkter: r.include_beslutningspunkter === true,
-    includeDagsorden: r.include_dagsorden === true,
-    includeDato: r.include_dato === true,
-    allowUserInstruction: r.allow_user_instruction === true,
-    allowToggleOverrides: r.allow_toggle_overrides === true,
-  };
+  return r ? { id: String(r.id), version: Number(r.current_version), prompt: String(r.prompt ?? ''), ...flagsOf(r) } : null;
 }

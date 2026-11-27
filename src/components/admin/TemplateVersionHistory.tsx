@@ -6,14 +6,7 @@ import { ErrorBanner } from '@/components/ui/error-banner';
 import { diffLines, hasChanges } from '@/lib/skabeloner/diff';
 import { diffPrincipals, type CentralTemplateVersion } from '@/lib/skabeloner/central-types';
 import { apiRequest } from './api';
-import {
-  changeTypeLabels,
-  changedContentFields,
-  contentFieldLabels,
-  diffTargets,
-  formatTime,
-  principalKindLabels,
-} from './central-template-utils';
+import { changeTypeLabels, changedContentFields, contentFieldLabels, diffTargets, formatTime, principalKindLabels } from './central-template-utils';
 
 const LINE_STYLE = {
   insert: { background: 'color-mix(in oklch, var(--ok) 14%, var(--surface))', mark: '+', sr: 'Tilføjet: ' },
@@ -22,15 +15,7 @@ const LINE_STYLE = {
 } as const;
 
 /** Unified line diff of two prompt texts. */
-export function PromptDiff({
-  before,
-  after,
-  label = 'Forskel i prompt',
-}: {
-  before: string;
-  after: string;
-  label?: string;
-}) {
+export function PromptDiff({ before, after, label = 'Forskel i prompt' }: { before: string; after: string; label?: string }) {
   const result = useMemo(() => diffLines(before, after), [before, after]);
   if (!hasChanges(result)) {
     return <p className="text-[13px] text-[var(--muted)]">Prompten er uændret.</p>;
@@ -50,15 +35,8 @@ export function PromptDiff({
         {result.lines.map((line, i) => {
           const s = LINE_STYLE[line.type];
           return (
-            <div
-              key={i}
-              data-diff={line.type}
-              className="flex gap-2 whitespace-pre-wrap break-words px-2"
-              style={{ background: s.background }}
-            >
-              <span aria-hidden className="select-none text-[var(--muted)]">
-                {s.mark}
-              </span>
+            <div key={i} data-diff={line.type} className="flex gap-2 whitespace-pre-wrap break-words px-2" style={{ background: s.background }}>
+              <span aria-hidden className="select-none text-[var(--muted)]">{s.mark}</span>
               <span className="sr-only">{s.sr}</span>
               <span>{line.text === '' ? ' ' : line.text}</span>
             </div>
@@ -70,15 +48,7 @@ export function PromptDiff({
 }
 
 /** Compact list of what changed besides the prompt text. */
-function OtherChanges({
-  before,
-  after,
-  unitName,
-}: {
-  before: CentralTemplateVersion | null;
-  after: CentralTemplateVersion;
-  unitName: (uuid: string) => string;
-}) {
+function OtherChanges({ before, after, unitName }: { before: CentralTemplateVersion | null; after: CentralTemplateVersion; unitName: (uuid: string) => string }) {
   const fields = before ? changedContentFields(before.content, after.content).filter((f) => f !== 'prompt') : [];
   const targets = diffTargets(before?.targets ?? [], after.targets);
   // Names are the ones the roles and groups had when each version was written.
@@ -101,21 +71,14 @@ function OtherChanges({
     <div className="flex flex-col gap-1">
       <p className="text-[13px] font-medium text-[var(--ink)]">Øvrige ændringer</p>
       <ul aria-label="Øvrige ændringer" className="list-disc pl-5 text-[13px] text-[var(--ink-2)]">
-        {lines.map((l) => (
-          <li key={l}>{l}</li>
-        ))}
+        {lines.map((l) => <li key={l}>{l}</li>)}
       </ul>
     </div>
   );
 }
 
-interface Props {
-  templateId: string;
-  unitName: (uuid: string) => string;
-}
-
 /** Changelog of one central template, newest first, with a diff against the previous version. */
-export function TemplateVersionHistory({ templateId, unitName }: Props) {
+export function TemplateVersionHistory({ templateId, unitName }: { templateId: string; unitName: (uuid: string) => string }) {
   const [versions, setVersions] = useState<CentralTemplateVersion[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -124,9 +87,7 @@ export function TemplateVersionHistory({ templateId, unitName }: Props) {
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const res = await apiRequest<{ versions: CentralTemplateVersion[] }>(
-      `/api/admin/central-templates/${templateId}/versions`,
-    );
+    const res = await apiRequest<{ versions: CentralTemplateVersion[] }>(`/api/admin/central-templates/${templateId}/versions`);
     if (res.ok) {
       setVersions(res.data.versions);
       setSelected((cur) => cur ?? res.data.versions[0]?.version ?? null);
@@ -135,9 +96,7 @@ export function TemplateVersionHistory({ templateId, unitName }: Props) {
     }
     setLoading(false);
   }, [templateId]);
-  useEffect(() => {
-    load();
-  }, [load]);
+  useEffect(() => void load(), [load]);
 
   const index = versions.findIndex((v) => v.version === selected);
   const current = index >= 0 ? versions[index] : null;
@@ -150,10 +109,7 @@ export function TemplateVersionHistory({ templateId, unitName }: Props) {
       {versions.length === 0 && !error && <p className="text-sm text-[var(--muted)]">Ingen versioner</p>}
 
       {versions.length > 0 && (
-        <ol
-          aria-label="Versioner"
-          className="flex max-h-60 flex-col overflow-y-auto rounded-[var(--radius)] border border-[var(--line)]"
-        >
+        <ol aria-label="Versioner" className="flex max-h-60 flex-col overflow-y-auto rounded-[var(--radius)] border border-[var(--line)]">
           {versions.map((v) => {
             const active = v.version === selected;
             return (

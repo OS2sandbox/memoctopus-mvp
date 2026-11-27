@@ -3,20 +3,8 @@
 import { useMemo, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
-import type {
-  CentralCatalogueEntry,
-  CentralPrincipalTarget,
-  CentralPrincipalTargetView,
-} from '@/lib/skabeloner/central-types';
-import { principalKey } from '@/lib/skabeloner/central-types';
-import {
-  FLAG_TEXT,
-  NO_HOLDERS_TEXT,
-  holdersLabel,
-  principalKindLabels,
-  rolesLockedText,
-  type SharingSource,
-} from './central-template-utils';
+import { principalKey, type CentralCatalogueEntry, type CentralPrincipalTarget, type CentralPrincipalTargetView } from '@/lib/skabeloner/central-types';
+import { FLAG_TEXT, NO_HOLDERS_TEXT, holdersLabel, principalKindLabels, rolesLockedText, type SharingSource } from './central-template-utils';
 
 interface Props {
   /** The role/group catalogue (both sources merged). Only active entries are offered for picking. */
@@ -33,28 +21,13 @@ interface Props {
   hasOtherAudience?: boolean;
   /** Show the "nobody gets it" warning for an empty choice (the unit picker shows its own when it is on screen). */
   warnWhenEmpty?: boolean;
-  disabled?: boolean;
 }
 
 // Rendering thousands of checkboxes would stall the dialog; a search narrows the list instead.
 const MAX_ROWS = 100;
 
-/**
- * Availability by role or group ("who has the template at their disposal", beside the unit picker).
- * A choice is a catalogue entry (names shown, the identifier small); one that is no longer in the
- * catalogue stays visible, flagged, and removable, so it cannot get stuck on a template.
- */
-export function PrincipalTargetPicker({
-  catalogue,
-  value,
-  onChange,
-  canEdit,
-  lockedReason = null,
-  accessSource = null,
-  hasOtherAudience = false,
-  warnWhenEmpty = false,
-  disabled,
-}: Props) {
+/** Availability by role or group. A choice no longer in the catalogue stays visible, flagged and removable, so it cannot get stuck. */
+export function PrincipalTargetPicker({ catalogue, value, onChange, canEdit, lockedReason = null, accessSource = null, hasOtherAudience = false, warnWhenEmpty = false }: Props) {
   const [query, setQuery] = useState('');
   const chosen = useMemo(() => new Set(value.map(principalKey)), [value]);
 
@@ -66,14 +39,12 @@ export function PrincipalTargetPicker({
   }, [catalogue, query]);
   const rows = matches.slice(0, MAX_ROWS);
 
-  function toggle(e: CentralCatalogueEntry, on: boolean) {
-    if (on) onChange([...value, { kind: e.kind, identifier: e.identifier, name: e.name, status: 'active', holders: e.holders }]);
-    else onChange(value.filter((t) => principalKey(t) !== principalKey(e)));
-  }
   const remove = (t: CentralPrincipalTarget) => onChange(value.filter((x) => principalKey(x) !== principalKey(t)));
+  const toggle = (e: CentralCatalogueEntry, on: boolean) =>
+    on ? onChange([...value, { kind: e.kind, identifier: e.identifier, name: e.name, status: 'active', holders: e.holders }]) : remove(e);
 
   return (
-    <fieldset className="flex flex-col gap-2" disabled={disabled}>
+    <fieldset className="flex flex-col gap-2">
       <legend className="text-sm font-medium text-[var(--ink)]">Hvilke roller og grupper skal have skabelonen til rådighed?</legend>
       <p className="text-[13px] text-[var(--muted)]">
         Medarbejdere med en af de valgte roller eller grupper får automatisk skabelonen til rådighed, og ændringer i
@@ -90,12 +61,7 @@ export function PrincipalTargetPicker({
               {t.status !== 'active' && <Badge variant="warning">{FLAG_TEXT}</Badge>}
               {t.status === 'active' && t.holders === 0 && <HoldersNote n={0} />}
               {canEdit && (
-                <button
-                  type="button"
-                  className="text-[13px] underline underline-offset-2"
-                  aria-label={`Fjern ${principalKindLabels[t.kind].toLowerCase()}: ${t.name}`}
-                  onClick={() => remove(t)}
-                >
+                <button type="button" className="text-[13px] underline underline-offset-2" aria-label={`Fjern ${principalKindLabels[t.kind].toLowerCase()}: ${t.name}`} onClick={() => remove(t)}>
                   Fjern
                 </button>
               )}
@@ -116,17 +82,8 @@ export function PrincipalTargetPicker({
         </p>
       ) : (
         <>
-          <Input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Søg i roller og grupper"
-            aria-label="Søg i roller og grupper"
-          />
-          <ul
-            className="max-h-56 overflow-y-auto rounded-[var(--radius)] border border-[var(--line)] py-1"
-            aria-label="Roller og grupper"
-          >
+          <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Søg i roller og grupper" aria-label="Søg i roller og grupper" />
+          <ul className="max-h-56 overflow-y-auto rounded-[var(--radius)] border border-[var(--line)] py-1" aria-label="Roller og grupper">
             {rows.map((e) => (
               <li key={principalKey(e)} className="flex items-center gap-2 px-3 py-1.5">
                 <label className="flex flex-wrap items-center gap-2 text-sm text-[var(--ink)]">
@@ -162,16 +119,7 @@ export function PrincipalTargetPicker({
   );
 }
 
-/**
- * How many people hold the role from their latest login. Zero is flagged: targeting it cannot match
- * anybody yet, and the usual cause is an identifier that differs from what the IdP sends.
- */
+/** Holders from their latest login; zero is flagged (usually an identifier that differs from what the IdP sends). */
 function HoldersNote({ n }: { n: number }) {
-  return n === 0 ? (
-    <span className="text-[12px]" style={{ color: 'var(--warn)' }}>
-      {NO_HOLDERS_TEXT}
-    </span>
-  ) : (
-    <span className="text-[12px] text-[var(--muted)]">{holdersLabel(n)}</span>
-  );
+  return n === 0 ? <span className="text-[12px]" style={{ color: 'var(--warn)' }}>{NO_HOLDERS_TEXT}</span> : <span className="text-[12px] text-[var(--muted)]">{holdersLabel(n)}</span>;
 }

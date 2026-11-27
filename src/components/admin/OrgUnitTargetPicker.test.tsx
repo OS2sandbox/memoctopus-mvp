@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { OrgUnitTargetPicker } from './OrgUnitTargetPicker';
 import type { CentralTarget } from '@/lib/skabeloner/central-types';
@@ -27,46 +27,28 @@ function setup(value: CentralTarget[] = []) {
 }
 
 describe('OrgUnitTargetPicker', () => {
-  it('offers every unit of the organisation, across separate trees', () => {
+  it('is a labelled group offering every unit across separate trees, indented by depth, explained without the word recipient', () => {
     setup();
-    for (const name of ['Kommune', 'Børn', 'Vuggestue', 'Ældre', 'Andet']) {
-      expect(screen.getByLabelText(`Til rådighed for: ${name}`)).toBeInTheDocument();
-    }
+    const group = screen.getByRole('group', { name: 'Hvem skal have skabelonen til rådighed?' });
+    for (const name of ['Kommune', 'Børn', 'Vuggestue', 'Ældre', 'Andet']) expect(screen.getByLabelText(`Til rådighed for: ${name}`)).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem').map((li) => li.getAttribute('data-depth'))).toEqual(['0', '0', '1', '2', '1']);
+    expect(group).toHaveTextContent('Vælg de enheder, hvis medarbejdere kan bruge skabelonen. Underenheder kan vælges med.');
+    expect(group.textContent ?? '').not.toMatch(/modtag/i);
+    expect(screen.getByRole('status')).toHaveTextContent('Skabelonen er ikke til rådighed for nogen');
   });
 
-  it('indents the tree by depth', () => {
-    setup();
-    const depths = screen.getAllByRole('listitem').map((li) => li.getAttribute('data-depth'));
-    expect(depths).toEqual(['0', '0', '1', '2', '1']);
-  });
-
-  it('adds a target with descendants included by default', async () => {
+  it('adds a target with descendants by default, toggles inkl. underenheder and removes it', async () => {
     const onChange = setup();
     await userEvent.click(screen.getByLabelText('Til rådighed for: Børn'));
     expect(onChange).toHaveBeenCalledWith([{ orgUnitUuid: CHILD, includeDescendants: true }]);
-  });
-
-  it('toggles inkl. underenheder per target and removes a target', async () => {
-    const onChange = setup([{ orgUnitUuid: CHILD, includeDescendants: true }]);
+    cleanup();
+    const chosen = setup([{ orgUnitUuid: CHILD, includeDescendants: true }]);
+    expect(screen.queryByRole('status')).toBeNull();
     expect(screen.queryByLabelText('Inkl. underenheder: Ældre')).toBeNull();
     await userEvent.click(screen.getByLabelText('Inkl. underenheder: Børn'));
-    expect(onChange).toHaveBeenLastCalledWith([{ orgUnitUuid: CHILD, includeDescendants: false }]);
+    expect(chosen).toHaveBeenLastCalledWith([{ orgUnitUuid: CHILD, includeDescendants: false }]);
     await userEvent.click(screen.getByLabelText('Til rådighed for: Børn'));
-    expect(onChange).toHaveBeenLastCalledWith([]);
-  });
-
-  it('warns that nobody has the template with zero targets and not otherwise', () => {
-    const { unmount } = render(<OrgUnitTargetPicker units={UNITS} value={[]} onChange={() => {}} />);
-    expect(screen.getByRole('status')).toHaveTextContent('Skabelonen er ikke til rådighed for nogen');
-    unmount();
-    render(
-      <OrgUnitTargetPicker
-        units={UNITS}
-        value={[{ orgUnitUuid: ROOT, includeDescendants: true }]}
-        onChange={() => {}}
-      />,
-    );
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(chosen).toHaveBeenLastCalledWith([]);
   });
 
   it('keeps a target whose unit no longer exists removable', async () => {
@@ -74,18 +56,5 @@ describe('OrgUnitTargetPicker', () => {
     expect(screen.getByText('Enhed, der ikke findes længere')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Fjern' }));
     expect(onChange).toHaveBeenCalledWith([]);
-  });
-
-  it('is a labelled group', () => {
-    setup();
-    expect(screen.getByRole('group', { name: 'Hvem skal have skabelonen til rådighed?' })).toBeInTheDocument();
-  });
-
-  it('explains the choice in terms of who may use the template, without the word recipient', () => {
-    const { container } = render(<OrgUnitTargetPicker units={UNITS} value={[]} onChange={() => {}} />);
-    expect(container).toHaveTextContent(
-      'Vælg de enheder, hvis medarbejdere kan bruge skabelonen. Underenheder kan vælges med.',
-    );
-    expect(container.textContent ?? '').not.toMatch(/modtag/i);
   });
 });

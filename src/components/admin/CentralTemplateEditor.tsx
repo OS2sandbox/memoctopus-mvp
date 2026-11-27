@@ -16,7 +16,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/components/ui/toast';
-import { CENTRAL_LIMITS, diffPrincipals, principalKey, principalsEqual } from '@/lib/skabeloner/central-types';
+import { CENTRAL_CONTENT_FIELDS, CENTRAL_LIMITS, diffPrincipals, principalKey, principalsEqual } from '@/lib/skabeloner/central-types';
 import type {
   CentralCatalogueEntry,
   CentralPrincipalTargetView,
@@ -64,22 +64,9 @@ interface Props {
   onSaved: () => void;
 }
 
-export function CentralTemplateEditor({
-  open,
-  onOpenChange,
-  template,
-  units,
-  catalogue = [],
-  catalogueLoaded = true,
-  canTargetPrincipals = false,
-  targetLockedReason = null,
-  accessSource = null,
-  onSaved,
-}: Props) {
-  // The form reports whether it holds unsaved text and whether a save is in flight. While either
-  // is true the dialog cannot be dismissed by Escape or an outside click, and a dirty form asks
-  // before it is closed by any other route (Annuller): a long prompt and note are not thrown away
-  // silently, and a request in flight is not orphaned.
+export function CentralTemplateEditor({ open, onOpenChange, ...form }: Props) {
+  // While the form holds unsaved text or a save is in flight, Escape and an outside click do not
+  // dismiss it, and a dirty form asks before any other close (Annuller).
   const [guard, setGuard] = useState({ dirty: false, saving: false });
   const [confirming, setConfirming] = useState(false);
 
@@ -104,17 +91,10 @@ export function CentralTemplateEditor({
           onInteractOutside={blockDismiss}
         >
           <EditorForm
-            template={template}
-            units={units}
-            catalogue={catalogue}
-            catalogueLoaded={catalogueLoaded}
-            canTargetPrincipals={canTargetPrincipals}
-            targetLockedReason={targetLockedReason}
-            accessSource={accessSource}
+            {...form}
             onClose={() => onOpenChange(false)}
             onRequestClose={requestClose}
             onGuardChange={(dirty, saving) => setGuard((g) => (g.dirty === dirty && g.saving === saving ? g : { dirty, saving }))}
-            onSaved={onSaved}
           />
         </DialogContent>
       </Dialog>
@@ -154,58 +134,38 @@ const CATEGORIES = [
 ] as const;
 
 const EMPTY: CentralTemplateContent = {
-  name: '',
-  description: '',
-  prompt: '',
-  includeDeltagere: false,
-  includeBeslutningspunkter: false,
-  includeDagsorden: false,
-  includeDato: false,
-  allowUserInstruction: false,
-  allowToggleOverrides: false,
+  name: '', description: '', prompt: '', includeDeltagere: false, includeBeslutningspunkter: false,
+  includeDagsorden: false, includeDato: false, allowUserInstruction: false, allowToggleOverrides: false,
 };
 
-function contentOf(t: CentralTemplateAdmin | null): CentralTemplateContent {
-  if (!t) return EMPTY;
-  return {
-    name: t.name,
-    description: t.description,
-    prompt: t.prompt,
-    includeDeltagere: t.includeDeltagere,
-    includeBeslutningspunkter: t.includeBeslutningspunkter,
-    includeDagsorden: t.includeDagsorden,
-    includeDato: t.includeDato,
-    allowUserInstruction: t.allowUserInstruction,
-    allowToggleOverrides: t.allowToggleOverrides,
-  };
-}
+const contentOf = (t: CentralTemplateAdmin | null): CentralTemplateContent =>
+  t ? (Object.fromEntries(CENTRAL_CONTENT_FIELDS.map((f) => [f, t[f]])) as unknown as CentralTemplateContent) : EMPTY;
+
+const SWITCHES = [
+  ['allowUserInstruction', 'ct-allow-instr-help', 'Tillad bruger at tilføje en egen instruktion',
+    'Slået fra: prompten bruges uændret. Slået til: brugeren kan skrive en ekstra instruktion, som lægges efter din prompt.'],
+  ['allowToggleOverrides', 'ct-allow-toggle-help', 'Tillad bruger at slå kategorier til og fra',
+    'Slået fra: kategorierne ovenfor er faste. Slået til: brugeren kan vælge andre kategorier ved generering.'],
+] as const;
 
 function EditorForm({
   template,
   units,
-  catalogue,
-  catalogueLoaded,
-  canTargetPrincipals,
-  targetLockedReason,
-  accessSource,
+  catalogue = [],
+  catalogueLoaded = true,
+  canTargetPrincipals = false,
+  targetLockedReason = null,
+  accessSource = null,
   onClose,
   onRequestClose,
   onGuardChange,
   onSaved,
-}: {
-  template: CentralTemplateAdmin | null;
-  units: CentralScopeOrgUnit[];
-  catalogue: CentralCatalogueEntry[];
-  catalogueLoaded: boolean;
-  canTargetPrincipals: boolean;
-  targetLockedReason: 'needs_claims' | null;
-  accessSource: SharingSource | null;
+}: Omit<Props, 'open' | 'onOpenChange'> & {
   /** Closes at once (after a successful save). */
   onClose: () => void;
   /** Closes on the user's request: asks first when there is unsaved text. */
   onRequestClose: () => void;
   onGuardChange: (dirty: boolean, saving: boolean) => void;
-  onSaved: () => void;
 }) {
   const { toast } = useToast();
   // What the edit is based on. Replaced only by an explicit reload after a conflict.
@@ -433,37 +393,15 @@ function EditorForm({
 
       <fieldset className="flex flex-col gap-3">
         <legend className="text-sm font-medium text-[var(--ink)]">Hvad må brugeren selv ændre?</legend>
-        <div className="flex flex-col gap-1">
-          <label className="flex items-center gap-2 text-sm text-[var(--ink)]">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={content.allowUserInstruction}
-              onChange={(e) => set('allowUserInstruction', e.target.checked)}
-              aria-describedby="ct-allow-instr-help"
-            />
-            Tillad bruger at tilføje en egen instruktion
-          </label>
-          <p id="ct-allow-instr-help" className="pl-6 text-[13px] text-[var(--muted)]">
-            Slået fra: prompten bruges uændret. Slået til: brugeren kan skrive en ekstra instruktion, som lægges efter
-            din prompt.
-          </p>
-        </div>
-        <div className="flex flex-col gap-1">
-          <label className="flex items-center gap-2 text-sm text-[var(--ink)]">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={content.allowToggleOverrides}
-              onChange={(e) => set('allowToggleOverrides', e.target.checked)}
-              aria-describedby="ct-allow-toggle-help"
-            />
-            Tillad bruger at slå kategorier til og fra
-          </label>
-          <p id="ct-allow-toggle-help" className="pl-6 text-[13px] text-[var(--muted)]">
-            Slået fra: kategorierne ovenfor er faste. Slået til: brugeren kan vælge andre kategorier ved generering.
-          </p>
-        </div>
+        {SWITCHES.map(([key, help, label, text]) => (
+          <div key={key} className="flex flex-col gap-1">
+            <label className="flex items-center gap-2 text-sm text-[var(--ink)]">
+              <input type="checkbox" role="switch" checked={content[key]} onChange={(e) => set(key, e.target.checked)} aria-describedby={help} />
+              {label}
+            </label>
+            <p id={help} className="pl-6 text-[13px] text-[var(--muted)]">{text}</p>
+          </div>
+        ))}
       </fieldset>
 
       {/* Without org units (claims mode) there is nothing to pick; the roles and groups below carry the audience. */}

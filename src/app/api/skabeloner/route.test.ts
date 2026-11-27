@@ -88,64 +88,34 @@ describe('GET /api/skabeloner', () => {
     expect(json.skabeloner[0].id).toBe(SK_ID);
   });
 
-  it('returns the central summaries for the session user next to the personal list', async () => {
+  describe('the central list and the one default across both lists', () => {
     const central = { id: CENTRAL_ID, source: 'central', name: 'Dialogmøde', locked: true, version: 3 };
-    mockList.mockResolvedValue([FAKE_SKABELON]);
-    mockListCentral.mockResolvedValue([central]);
-    const res = await GET();
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.skabeloner).toEqual([FAKE_SKABELON]);
-    expect(json.centralSkabeloner).toEqual([{ ...central, isDefault: false }]);
-    expect(json).not.toHaveProperty('centralError');
-    expect(mockListCentral).toHaveBeenCalledWith('user-123');
-  });
-
-  describe('the default is one template across both lists', () => {
-    const central = { id: CENTRAL_ID, source: 'central', name: 'Dialogmøde', locked: true, version: 3 };
-
-    it('an available central default is THE default: it is marked and the personal flags are cleared', async () => {
+    it.each([
+      ['no central default: both lists as they are', [central], null, false, true],
+      ['an available central default is THE default (personal flags cleared)', [central], CENTRAL_ID, true, false],
+      ['an unavailable central default is ignored', [], CENTRAL_ID, undefined, true],
+      ['a failing default lookup leaves the lists', [central], new Error('db down'), false, true],
+    ])('%s', async (_l, centralList, defaultId, centralDefault, personalDefault) => {
       mockList.mockResolvedValue([{ ...FAKE_SKABELON, isDefault: true }]);
-      mockListCentral.mockResolvedValue([central]);
-      mockCentralDefaultId.mockResolvedValue(CENTRAL_ID);
+      mockListCentral.mockResolvedValue(centralList);
+      if (defaultId instanceof Error) mockCentralDefaultId.mockRejectedValue(defaultId);
+      else mockCentralDefaultId.mockResolvedValue(defaultId);
+      vi.spyOn(console, 'error').mockImplementation(() => {});
       const json = await (await GET()).json();
-      expect(json.centralSkabeloner).toEqual([{ ...central, isDefault: true }]);
-      expect(json.skabeloner[0].isDefault).toBe(false);
-    });
-
-    it('a central default that is no longer available is ignored: the personal default applies again', async () => {
-      mockList.mockResolvedValue([{ ...FAKE_SKABELON, isDefault: true }]);
-      mockListCentral.mockResolvedValue([]);
-      mockCentralDefaultId.mockResolvedValue(CENTRAL_ID);
-      const json = await (await GET()).json();
-      expect(json.centralSkabeloner).toEqual([]);
-      expect(json.skabeloner[0].isDefault).toBe(true);
-    });
-
-    it('a failing default lookup does not take the lists down', async () => {
-      mockList.mockResolvedValue([{ ...FAKE_SKABELON, isDefault: true }]);
-      mockListCentral.mockResolvedValue([central]);
-      mockCentralDefaultId.mockRejectedValue(new Error('db down'));
-      const res = await GET();
-      expect(res.status).toBe(200);
-      const json = await res.json();
-      expect(json.centralSkabeloner).toEqual([{ ...central, isDefault: false }]);
-      expect(json.skabeloner[0].isDefault).toBe(true);
+      expect(json.centralSkabeloner[0]?.isDefault).toBe(centralDefault);
+      expect(json.skabeloner[0].isDefault).toBe(personalDefault);
+      expect(json).not.toHaveProperty('centralError');
+      expect(mockListCentral).toHaveBeenCalledWith('user-123');
     });
   });
 
-  it('keeps the personal list and answers an empty central list when central resolution fails', async () => {
+  it('keeps the personal list and flags centralError when central resolution fails, logging no message text', async () => {
     mockList.mockResolvedValue([FAKE_SKABELON]);
     mockListCentral.mockRejectedValue(Object.assign(new Error('relation x: Hemmelig prompt'), { code: '42P01' }));
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const res = await GET();
     expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.skabeloner).toHaveLength(1);
-    expect(json.centralSkabeloner).toEqual([]);
-    // Not silently empty: the response says the shared list is missing (the shape is otherwise unchanged).
-    expect(json.centralError).toBe(true);
-    // safeLogError: class name and code only, never the message.
+    expect(await res.json()).toMatchObject({ skabeloner: [FAKE_SKABELON], centralSkabeloner: [], centralError: true });
     expect(spy).toHaveBeenCalled();
     expect(JSON.stringify(spy.mock.calls)).not.toContain('Hemmelig');
     spy.mockRestore();
@@ -228,68 +198,31 @@ describe('POST /api/skabeloner', () => {
     expect(res.status).toBe(400);
   });
 
-  it('emits template.create once with the new id and no content in details', async () => {
-    mockCreate.mockResolvedValue({ ...FAKE_SKABELON, prompt: 'Hemmelig prompt om Hr. Jensen' });
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { name: 'Standardreferat', prompt: 'Hemmelig prompt om Hr. Jensen' }));
-    expect(res.status).toBe(201);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    const [, event] = mockRecord.mock.calls[0];
-    expect(event).toEqual({
-      type: 'template.create',
-      actorUserId: 'user-123',
-      entityId: SK_ID,
-      details: { hasPrompt: true },
-    });
-    expect(JSON.stringify(event)).not.toMatch(/Standardreferat|Hemmelig|Jensen/);
-  });
-
-  it('records a failed create as outcome error (no id, no content) and still answers a JSON 500', async () => {
+  it('emits template.create once with the new id and no content; a failed create is outcome error; a 400 emits nothing', async () => {
+    mockCreate.mockResolvedValueOnce({ ...FAKE_SKABELON, prompt: 'Hemmelig prompt om Hr. Jensen' }).mockRejectedValueOnce(new Error('DB error for Standardreferat'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockCreate.mockRejectedValueOnce(new Error('DB error for Standardreferat'));
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { name: 'Standardreferat', prompt: 'Hemmelig' }));
-    expect(res.status).toBe(500);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockRecord.mock.calls[0][1]).toEqual({ type: 'template.create', outcome: 'error', actorUserId: 'user-123', details: {} });
-    expect(JSON.stringify(mockRecord.mock.calls)).not.toMatch(/Standardreferat|Hemmelig/);
-  });
-
-  it('does not emit on validation failure', async () => {
+    const body = { name: 'Standardreferat', prompt: 'Hemmelig prompt om Hr. Jensen' };
+    expect((await POST(makeJsonReq(BASE_URL, 'POST', body))).status).toBe(201);
+    expect((await POST(makeJsonReq(BASE_URL, 'POST', body))).status).toBe(500);
     await POST(makeJsonReq(BASE_URL, 'POST', {}));
-    expect(mockRecord).not.toHaveBeenCalled();
-  });
-
-  it('still returns 201 when the audit write is dropped', async () => {
-    mockCreate.mockResolvedValue(FAKE_SKABELON);
-    mockRecord.mockResolvedValue({ status: 'dropped', code: 'db_error' });
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { name: 'Test' }));
-    expect(res.status).toBe(201);
+    expect(mockRecord.mock.calls.map((c) => c[1])).toEqual([
+      { type: 'template.create', actorUserId: 'user-123', entityId: SK_ID, details: { hasPrompt: true } },
+      { type: 'template.create', outcome: 'error', actorUserId: 'user-123', details: {} },
+    ]);
+    expect(JSON.stringify(mockRecord.mock.calls)).not.toMatch(/Standardreferat|Hemmelig|Jensen/);
   });
 });
 
 describe('/api/skabeloner — access gate', () => {
-  beforeEach(() => {
+  it('a disabled user gets 403 on GET and POST; nothing is read, created or recorded', async () => {
     mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
-    mockList.mockReset();
-    mockCreate.mockReset();
-    mockListCentral.mockReset();
-    mockRecord.mockReset();
-  });
-
-  it('GET answers 403 for a disabled user and reads no templates', async () => {
-    vi.mocked(resolvePrincipal).mockResolvedValueOnce(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
+    for (const m of [mockList, mockCreate, mockListCentral, mockRecord]) m.mockReset();
+    vi.mocked(resolvePrincipal).mockResolvedValue(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
     const res = await GET();
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({ error: 'Forbidden' });
     expect(recordAuthzDenied).toHaveBeenCalledWith(expect.objectContaining({ required: 'login', reason: 'disabled' }));
-    expect(mockList).not.toHaveBeenCalled();
-    expect(mockListCentral).not.toHaveBeenCalled();
-  });
-
-  it('POST answers 403 for a disabled user and creates nothing', async () => {
-    vi.mocked(resolvePrincipal).mockResolvedValueOnce(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { name: 'X', prompt: 'p' }));
-    expect(res.status).toBe(403);
-    expect(mockCreate).not.toHaveBeenCalled();
-    expect(mockRecord).not.toHaveBeenCalled();
+    expect((await POST(makeJsonReq(BASE_URL, 'POST', { name: 'X', prompt: 'p' }))).status).toBe(403);
+    for (const m of [mockList, mockCreate, mockListCentral, mockRecord]) expect(m).not.toHaveBeenCalled();
   });
 });

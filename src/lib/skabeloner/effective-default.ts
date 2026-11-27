@@ -1,15 +1,12 @@
-// The person's ONE default template, as every response reports it. setCentralDefault leaves the
-// personal is_default flag set (the fallback once the central template is withdrawn), so the stored
-// rows can carry two defaults: an AVAILABLE central default wins and the personal flags read false;
-// an unavailable one is ignored (the personal flag applies again). GET and POST /api/skabeloner and
-// PUT /api/skabeloner/[id] answer through here, so no client has to recompute the rule.
+// The person's ONE default template, as every response reports it: the stored rows can carry a personal
+// flag (the fallback) and a central choice; an AVAILABLE central default wins, an unavailable one is ignored.
 import { safeLogError } from '@/lib/audit/safe-log';
 import type { Skabelon } from '@/types';
 import type { CentralSkabelonSummary } from './central-types';
 import { listCentralForUser } from './resolve';
 import { getCentralDefaultId } from './server';
 
-/** `central` = the central templates available to the person. The pointer read is fail-soft (logged). */
+/** `central` = the templates available to the person; the pointer read is fail-soft (logged). */
 export async function effectiveDefaults(
   userId: string,
   personal: Skabelon[],
@@ -28,10 +25,7 @@ export async function effectiveDefaults(
   };
 }
 
-/**
- * One just-saved personal template as the list reports it. Only a flagged row can be masked, so an
- * unflagged one costs no query; a central list that cannot be resolved leaves the flag (as GET does).
- */
+/** One just-saved personal template as the list reports it (an unflagged one costs no query). */
 export async function effectiveSkabelon(userId: string, skabelon: Skabelon): Promise<Skabelon> {
   if (!skabelon.isDefault) return skabelon;
   let central: CentralSkabelonSummary[] = [];

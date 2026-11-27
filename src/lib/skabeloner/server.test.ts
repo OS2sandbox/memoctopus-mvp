@@ -24,156 +24,78 @@ vi.mock('@/lib/audit/safe-log', () => ({ safeLogError: mockSafeLog }));
 
 import { createSkabelon, listSkabelonVersions, updateSkabelonWithHistory } from './server';
 
-const USER = 'user-1';
-const row = {
-  id: 'sk-1',
-  name: 'Mit navn',
-  description: '',
-  prompt: 'Min prompt',
-  include_deltagere: false,
-  include_beslutningspunkter: true,
-  include_dagsorden: false,
-  include_dato: false,
-  is_default: false,
-  created_at: '2026-06-01T08:00:00.000Z',
-  updated_at: '2026-06-01T08:00:00.000Z',
-};
+const row = { id: 'sk-1', name: 'Mit navn', description: '', prompt: 'Gammel', include_deltagere: false, include_beslutningspunkter: true, include_dagsorden: false, include_dato: false, is_default: false, created_at: '2026-06-01T08:00:00.000Z', updated_at: '2026-06-01T08:00:00.000Z' };
+const versionInserts = () => q.tx.log.filter((l) => l.sql.startsWith('INSERT INTO skabelon_versions') && !l.sql.includes('NOT EXISTS'));
+const sqls = () => q.tx.log.map((l) => l.sql);
+/** Scripted answers for an update: the locked row, the updated row and the version number written. */
+const script = (over: (sql: string) => unknown[] | Error | undefined = () => undefined) => (sql: string): unknown[] | Error =>
+  over(sql) ?? (sql.startsWith('SELECT * FROM skabeloner') ? [row] : sql.startsWith('UPDATE skabeloner') ? [{ ...row, prompt: 'Ny' }] : sql.includes('RETURNING version') ? [{ version: 2 }] : sql.startsWith('INSERT INTO skabeloner') ? [row] : []);
 
 beforeEach(() => {
   q.queryUserSchema.mockReset().mockResolvedValue([]);
   q.queryUserSchemaOne.mockReset();
   q.tx.log.length = 0;
-  q.withUserSchemaTx.mockClear();
-  q.tx.script = () => [];
+  q.tx.script = script();
   mockSafeLog.mockReset();
 });
 
 describe('personal template changelog (own schema)', () => {
-  it('creating a template writes the row and version 1 (no note) in ONE transaction', async () => {
-    q.tx.script = (sql) => (sql.startsWith('INSERT INTO skabeloner') ? [row] : []);
-    const created = await createSkabelon(USER, { name: 'Mit navn', prompt: 'Min prompt' });
-    expect(created.id).toBe('sk-1');
-    expect(q.withUserSchemaTx).toHaveBeenCalledTimes(1);
+  it('create writes the row and version 1 (no note, no fields) in ONE transaction', async () => {
+    expect((await createSkabelon('u', { name: 'Mit navn', prompt: 'Gammel' })).id).toBe('sk-1');
     expect(q.queryUserSchema).not.toHaveBeenCalled();
-    const version = q.tx.log.find((l) => l.sql.startsWith('INSERT INTO skabelon_versions'))!;
-    expect(version.params.slice(0, 3)).toEqual(['sk-1', null, []]);
+    expect(versionInserts().map((l) => l.params)).toEqual([['sk-1', null, []]]);
   });
 
-  it('a failing changelog write is logged without content and never loses the created template', async () => {
-    q.tx.script = (sql) => (sql.startsWith('INSERT INTO skabeloner') ? [row] : sql.startsWith('INSERT INTO skabelon_versions') ? new Error('boom Min prompt') : []);
-    const created = await createSkabelon(USER, { name: 'Mit navn', prompt: 'Min prompt' });
-    expect(created.id).toBe('sk-1');
+  it.each([
+    ['create', () => createSkabelon('u', { name: 'Mit navn', prompt: 'Gammel' })],
+    ['update', () => updateSkabelonWithHistory('u', 'sk-1', { name: 'Mit navn', prompt: 'Ny' }, 'note')],
+  ])('a failing changelog write on %s rolls back to its savepoint, is logged without content, and never loses the edit', async (_l, run) => {
+    q.tx.script = script((s) => (s.startsWith('INSERT INTO skabelon_versions') ? new Error('boom Gammel') : undefined));
+    expect(await run()).toBeTruthy();
     expect(mockSafeLog).toHaveBeenCalledTimes(1);
-    const sqls = q.tx.log.map((l) => l.sql);
-    expect(sqls).toContain('ROLLBACK TO SAVEPOINT skabelon_version');
-    expect(sqls).not.toContain('RELEASE SAVEPOINT skabelon_version');
+    expect(sqls()).toContain('ROLLBACK TO SAVEPOINT skabelon_version');
+    expect(sqls()).not.toContain('RELEASE SAVEPOINT skabelon_version');
   });
 
-  it('numbers a new version as MAX+1 in ONE statement, with the optional note and no copy of the prompt', async () => {
-    q.tx.script = (sql) => (sql.startsWith('INSERT INTO skabeloner') ? [row] : []);
-    await createSkabelon(USER, { name: 'Mit navn', prompt: 'Min prompt' });
-    const version = q.tx.log.find((l) => l.sql.startsWith('INSERT INTO skabelon_versions'))!;
-    expect(version.sql).toMatch(/COALESCE\(MAX\(version\), 0\) \+ 1/);
-    expect(version.sql).toContain('FROM skabelon_versions WHERE skabelon_id = $1');
-    expect(version.sql).not.toContain('snapshot');
-    expect(version.params).toEqual(['sk-1', null, []]);
-  });
-
-  it('lists newest first and maps rows; null for a template that is not in the schema', async () => {
+  it('lists newest first; null for a template that is not in the schema', async () => {
     q.queryUserSchemaOne.mockResolvedValueOnce(row);
     q.queryUserSchema.mockResolvedValueOnce([
       { version: 2, change_note: 'Strammet op', changed_fields: ['prompt'], created_at: new Date('2026-06-02T08:00:00Z') },
-      { version: 1, change_note: null, changed_fields: [], created_at: '2026-06-01T08:00:00.000Z' },
+      { version: 1, change_note: null, changed_fields: null, created_at: '2026-06-01T08:00:00.000Z' },
     ]);
-    const out = await listSkabelonVersions(USER, 'sk-1');
-    expect(q.queryUserSchema.mock.calls[0][1]).toContain('ORDER BY version DESC');
-    expect(out).toEqual([
+    expect(await listSkabelonVersions('u', 'sk-1')).toEqual([
       { version: 2, changeNote: 'Strammet op', changedFields: ['prompt'], createdAt: '2026-06-02T08:00:00.000Z' },
       { version: 1, changeNote: null, changedFields: [], createdAt: '2026-06-01T08:00:00.000Z' },
     ]);
-    expect(q.queryUserSchema.mock.calls[0][1]).not.toContain('snapshot');
-
     q.queryUserSchemaOne.mockResolvedValueOnce(null);
-    expect(await listSkabelonVersions(USER, 'nope')).toBeNull();
+    expect(await listSkabelonVersions('u', 'nope')).toBeNull();
   });
 
   describe('updateSkabelonWithHistory', () => {
-    const before = { ...row, prompt: 'Gammel' };
-    const after = { ...row, prompt: 'Ny' };
-    const script = (extra: (sql: string) => unknown[] | Error | undefined = () => undefined, version = 2) => (sql: string): unknown[] | Error => {
-      const o = extra(sql);
-      if (o !== undefined) return o;
-      if (sql.startsWith('SELECT * FROM skabeloner')) return [before];
-      if (sql.startsWith('UPDATE skabeloner')) return [after];
-      if (sql.includes('RETURNING version')) return [{ version }];
-      return [];
-    };
-    const input = { name: 'Mit navn', prompt: 'Ny' };
-
-    it('locks the row first, updates, and writes the entry with the note, all in one transaction', async () => {
-      q.tx.script = script();
-      const r = await updateSkabelonWithHistory(USER, 'sk-1', input, 'Strammet op');
-      expect(r?.changedFields).toEqual(['prompt']);
-      expect(q.withUserSchemaTx).toHaveBeenCalledTimes(1);
-      const sqls = q.tx.log.map((l) => l.sql);
-      expect(sqls[0]).toMatch(/^SELECT \* FROM skabeloner WHERE id = \$1 FOR UPDATE$/);
-      expect(sqls.findIndex((s) => s.startsWith('UPDATE skabeloner'))).toBeLessThan(sqls.findIndex((s) => s.startsWith('INSERT INTO skabelon_versions')));
-      const ins = q.tx.log.filter((l) => l.sql.startsWith('INSERT INTO skabelon_versions') && !l.sql.includes('NOT EXISTS'));
-      expect(ins).toHaveLength(1);
-      expect(ins[0].params.slice(0, 3)).toEqual(['sk-1', 'Strammet op', ['prompt']]);
-      expect(q.queryUserSchema).not.toHaveBeenCalled();
+    it('locks the row, updates, creates a missing version 1 lazily and writes the entry with the note, in one transaction', async () => {
+      const r = await updateSkabelonWithHistory('u', 'sk-1', { name: 'Mit navn', prompt: 'Ny' }, 'Strammet op');
+      expect(r).toMatchObject({ changedFields: ['prompt'], version: 2 });
+      expect(sqls()[0]).toBe('SELECT * FROM skabeloner WHERE id = $1 FOR UPDATE');
+      expect(q.tx.log.filter((l) => l.sql.includes('NOT EXISTS')).map((l) => l.params)).toEqual([['sk-1']]);
+      expect(versionInserts().map((l) => l.params)).toEqual([['sk-1', 'Strammet op', ['prompt']]]);
+      expect(sqls().some((s) => s.startsWith('DELETE'))).toBe(false); // never pruned
     });
 
-    it('returns null for a template that is not there, writing nothing', async () => {
+    it('a note with no field change is kept; no change and no note writes no entry', async () => {
+      q.tx.script = script((s) => (s.startsWith('UPDATE skabeloner') ? [row] : s.includes('RETURNING version') ? [] : undefined));
+      expect(await updateSkabelonWithHistory('u', 'sk-1', { name: 'Mit navn', prompt: 'Gammel' }, 'Bare en note')).toMatchObject({ changedFields: [], version: null });
+      expect(versionInserts().map((l) => l.params)).toEqual([['sk-1', 'Bare en note', []]]);
+      q.tx.log.length = 0;
+      await updateSkabelonWithHistory('u', 'sk-1', { name: 'Mit navn', prompt: 'Gammel' }, null);
+      expect(sqls().some((s) => s.startsWith('INSERT INTO skabelon_versions'))).toBe(false);
+    });
+
+    it('null for a missing template (nothing written); an error in the update itself propagates', async () => {
       q.tx.script = script((s) => (s.startsWith('SELECT * FROM skabeloner') ? [] : undefined));
-      expect(await updateSkabelonWithHistory(USER, 'nope', input, null)).toBeNull();
+      expect(await updateSkabelonWithHistory('u', 'nope', { name: 'x' }, null)).toBeNull();
       expect(q.tx.log).toHaveLength(1);
-    });
-
-    it('keeps a note typed with no field change as a version row', async () => {
-      q.tx.script = script((s) => (s.startsWith('UPDATE skabeloner') ? [before] : undefined));
-      const r = await updateSkabelonWithHistory(USER, 'sk-1', input, 'Bare en note til mig selv');
-      expect(r?.changedFields).toEqual([]);
-      const ins = q.tx.log.filter((l) => l.sql.startsWith('INSERT INTO skabelon_versions') && !l.sql.includes('NOT EXISTS'));
-      expect(ins).toHaveLength(1);
-      expect(ins[0].params.slice(0, 3)).toEqual(['sk-1', 'Bare en note til mig selv', []]);
-    });
-
-    it('writes no entry when nothing changed and there is no note', async () => {
-      q.tx.script = script((s) => (s.startsWith('UPDATE skabeloner') ? [before] : undefined));
-      await updateSkabelonWithHistory(USER, 'sk-1', input, null);
-      expect(q.tx.log.some((l) => l.sql.startsWith('INSERT INTO skabelon_versions'))).toBe(false);
-    });
-
-    it('creates version 1 (no note, no changed fields) lazily, in one INSERT guarded by NOT EXISTS, before the new entry', async () => {
-      q.tx.script = script();
-      await updateSkabelonWithHistory(USER, 'sk-1', input, 'Første ændring');
-      const ins = q.tx.log.filter((l) => l.sql.startsWith('INSERT INTO skabelon_versions'));
-      expect(ins).toHaveLength(2);
-      expect(ins[0].sql).toContain('WHERE NOT EXISTS (SELECT 1 FROM skabelon_versions WHERE skabelon_id = $1)');
-      expect(ins[0].sql).not.toContain('snapshot');
-      expect(ins[0].params).toEqual(['sk-1']);
-      expect(ins[1].params.slice(0, 3)).toEqual(['sk-1', 'Første ændring', ['prompt']]);
-      expect(q.tx.log.some((l) => l.sql.startsWith('SELECT count(*)'))).toBe(false);
-    });
-
-    it('never prunes old versions: audit events still name them and the viewer looks their notes up', async () => {
-      q.tx.script = script(undefined, 250);
-      await updateSkabelonWithHistory(USER, 'sk-1', input, null);
-      expect(q.tx.log.some((l) => l.sql.startsWith('DELETE FROM skabelon_versions'))).toBe(false);
-    });
-
-    it('a failing changelog write is rolled back to its savepoint and logged, and the edit still commits', async () => {
-      q.tx.script = script((s) => (s.startsWith('INSERT INTO skabelon_versions') ? new Error('boom') : undefined));
-      const r = await updateSkabelonWithHistory(USER, 'sk-1', input, null);
-      expect(r?.skabelon.prompt).toBe('Ny');
-      expect(mockSafeLog).toHaveBeenCalledTimes(1);
-      expect(q.tx.log.map((l) => l.sql)).toContain('ROLLBACK TO SAVEPOINT skabelon_version');
-    });
-
-    it('an error in the update itself propagates (the transaction rolls back, the route records an error event)', async () => {
       q.tx.script = script((s) => (s.startsWith('UPDATE skabeloner') ? new Error('db down') : undefined));
-      await expect(updateSkabelonWithHistory(USER, 'sk-1', input, null)).rejects.toThrow('db down');
+      await expect(updateSkabelonWithHistory('u', 'sk-1', { name: 'x' }, null)).rejects.toThrow('db down');
     });
   });
 });

@@ -418,33 +418,23 @@ describe('SkabelonEditor — change note and history (edit mode)', () => {
       (global.fetch as ReturnType<typeof vi.fn>).mock.calls.find(([, init]) => init?.method === 'PUT')![1].body,
     );
 
-  it('offers an optional "Hvad ændrede du?" field only when editing, and says who can see it', () => {
-    const { unmount } = renderEditor({ skabelon: SAMPLE_SKABELON });
-    expect(screen.getByLabelText('Hvad ændrede du? (valgfri)')).toHaveValue('');
-    expect(screen.getByText(/Administratorer kan se den i auditloggen/)).toBeInTheDocument();
-    unmount();
-    renderEditor();
+  it('offers an optional "Hvad ændrede du?" field only when editing, and sends it only when written', async () => {
+    const create = renderEditor();
     expect(screen.queryByLabelText('Hvad ændrede du? (valgfri)')).toBeNull();
-  });
-
-  it('sends the note when written, and nothing when it is blank (saving works without one)', async () => {
+    create.unmount();
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue(okJson({ skabelon: SAMPLE_SKABELON }));
-    const { unmount } = renderEditor({ skabelon: SAMPLE_SKABELON });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Gem' }));
-    });
-    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
-    expect(putBody()).not.toHaveProperty('changeNote');
-    unmount();
-
-    (global.fetch as ReturnType<typeof vi.fn>).mockClear();
-    renderEditor({ skabelon: SAMPLE_SKABELON });
-    fireEvent.change(screen.getByLabelText('Hvad ændrede du? (valgfri)'), { target: { value: 'Strammet op' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Gem' }));
-    });
-    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
-    expect(putBody().changeNote).toBe('Strammet op');
+    for (const note of ['', 'Strammet op']) {
+      (global.fetch as ReturnType<typeof vi.fn>).mockClear();
+      const { unmount } = renderEditor({ skabelon: SAMPLE_SKABELON });
+      expect(screen.getByText(/Administratorer kan se den i auditloggen/)).toBeInTheDocument();
+      if (note) fireEvent.change(screen.getByLabelText('Hvad ændrede du? (valgfri)'), { target: { value: note } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Gem' }));
+      });
+      await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+      expect(putBody().changeNote).toBe(note || undefined);
+      unmount();
+    }
   });
 
   it('shows the own history only when asked for, newest first, with notes and the field names that changed', async () => {

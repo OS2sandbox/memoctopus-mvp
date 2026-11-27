@@ -986,66 +986,37 @@ function makeCentral(overrides: Partial<CentralSkabelonSummary> = {}): CentralSk
 }
 
 describe('SkabelonerList — central templates (read-only)', () => {
-  it('lists central templates in their own locked section from the same response', async () => {
-    setupFetch([makeSkabelon()], { code: true, link: false }, [makeCentral()]);
+  it('lists central templates in their own locked section from the same response: no controls but the heart, never a prompt', async () => {
+    const leaky = { ...makeCentral({ allowUserInstruction: true }), prompt: 'HEMMELIG PROMPT' } as CentralSkabelonSummary;
+    setupFetch([makeSkabelon()], { code: true, link: false }, [leaky]);
     render(<SkabelonerList />);
-
     expect(await screen.findByText('Centrale skabeloner (låst)')).toBeInTheDocument();
     const card = screen.getByTestId('central-skabelon');
-    expect(card).toHaveTextContent('Bestyrelsesmøde');
-    expect(card).toHaveTextContent('Fast referatformat');
-    expect(card).toHaveTextContent('v4');
-    expect(card).toHaveTextContent('Deltagere');
-    expect(card).toHaveTextContent('Dato');
+    for (const text of ['Bestyrelsesmøde', 'Fast referatformat', 'v4', 'Deltagere', 'Dato', 'Du kan tilføje egne instruktioner.']) expect(card).toHaveTextContent(text);
     expect(screen.getByText(/stillet til rådighed af din organisation/)).toBeInTheDocument();
-
-    // One list request only, no extra central fetch.
-    const listCalls = vi.mocked(fetch).mock.calls.filter((c) => c[0] === '/api/skabeloner');
-    expect(listCalls).toHaveLength(1);
-  });
-
-  it('offers no edit, delete, share or code controls on central cards, only the favourite heart', async () => {
-    setupFetch([], { code: true, link: false }, [makeCentral()]);
-    render(<SkabelonerList />);
-    const card = await screen.findByTestId('central-skabelon');
-
+    expect(vi.mocked(fetch).mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(1);
     const buttons = card.querySelectorAll('button');
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0]).toHaveAttribute('aria-label', 'Gør til standard');
-    for (const label of ['Rediger', 'Slet', 'Del']) {
-      expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument();
-    }
+    expect([...buttons].map((b) => b.getAttribute('aria-label'))).toEqual(['Gør til standard']);
+    expect(document.body.textContent).not.toContain('HEMMELIG PROMPT');
   });
 
-  it('shows the central section even when the user has no personal templates', async () => {
+  it('shows the section without personal templates; omits it when the response has none (or no field: an older server)', async () => {
     setupFetch([], { code: true, link: false }, [makeCentral()]);
-    render(<SkabelonerList />);
+    const first = render(<SkabelonerList />);
     expect(await screen.findByText(/Du har ingen egne skabeloner endnu\./)).toBeInTheDocument();
     expect(screen.queryByText('Ingen skabeloner endnu.')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '+ Opret en egen skabelon' })).toBeInTheDocument();
-    expect(screen.getByTestId('central-skabelon')).toBeInTheDocument();
+    first.unmount();
+    for (const central of [undefined, []]) {
+      setupFetch([makeSkabelon()], { code: true, link: false }, central);
+      const view = render(<SkabelonerList />);
+      await screen.findByText('Test skabelon');
+      expect(screen.queryByText('Centrale skabeloner (låst)')).not.toBeInTheDocument();
+      view.unmount();
+    }
   });
 
-  it('hints when users may add their own instructions', async () => {
-    setupFetch([], { code: true, link: false }, [makeCentral({ allowUserInstruction: true })]);
-    render(<SkabelonerList />);
-    expect(await screen.findByText('Du kan tilføje egne instruktioner.')).toBeInTheDocument();
-  });
-
-  it('omits the section when the response has no centralSkabeloner (older server) or none delegated', async () => {
-    setupFetch([makeSkabelon()]);
-    const { unmount } = render(<SkabelonerList />);
-    await screen.findByText('Test skabelon');
-    expect(screen.queryByText('Centrale skabeloner (låst)')).not.toBeInTheDocument();
-    unmount();
-
-    setupFetch([makeSkabelon()], { code: true, link: false }, []);
-    render(<SkabelonerList />);
-    await screen.findByText('Test skabelon');
-    expect(screen.queryByText('Centrale skabeloner (låst)')).not.toBeInTheDocument();
-  });
-
-  it('says so when the server could not resolve the shared list (centralError), and stays silent otherwise', async () => {
+  it('says so when the server could not resolve the shared list (centralError)', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn((url: string) =>
@@ -1057,29 +1028,11 @@ describe('SkabelonerList — central templates (read-only)', () => {
       ),
     );
     render(<SkabelonerList />);
-    await screen.findByText('Test skabelon');
     expect(await screen.findByText(/Fælles skabeloner kunne ikke hentes/)).toBeInTheDocument();
-  });
-
-  it('never renders a prompt, even if one slipped into the payload', async () => {
-    const leaky = { ...makeCentral(), prompt: 'HEMMELIG PROMPT' } as CentralSkabelonSummary;
-    setupFetch([], { code: true, link: false }, [leaky]);
-    render(<SkabelonerList />);
-    await screen.findByTestId('central-skabelon');
-    expect(document.body.textContent).not.toContain('HEMMELIG PROMPT');
   });
 });
 
 describe('SkabelonerList — central templates as default', () => {
-  it('shows the default label and a pressed heart on a central default', async () => {
-    setupFetch([makeSkabelon()], { code: true, link: false }, [makeCentral({ isDefault: true })]);
-    render(<SkabelonerList />);
-    const card = await screen.findByTestId('central-skabelon');
-
-    expect(card).toHaveTextContent('Skabelon valgt som standard');
-    expect(within(card).getByRole('button', { name: 'Standardskabelon' })).toHaveAttribute('aria-pressed', 'true');
-  });
-
   it('calls POST /api/skabeloner/:id/default for a central id and leaves exactly one default', async () => {
     const user = userEvent.setup();
     setupFetch([makeSkabelon({ id: 'per-1', name: 'Min skabelon', isDefault: true })], { code: true, link: false }, [
@@ -1108,6 +1061,7 @@ describe('SkabelonerList — central templates as default', () => {
     render(<SkabelonerList />);
     const card = await screen.findByTestId('central-skabelon');
     expect(card).toHaveTextContent('Skabelon valgt som standard');
+    expect(within(card).getByRole('button', { name: 'Standardskabelon' })).toHaveAttribute('aria-pressed', 'true');
 
     const personalHeart = screen.getAllByRole('button', { name: 'Gør til standard' })[0];
     await user.click(personalHeart);

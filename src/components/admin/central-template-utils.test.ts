@@ -11,65 +11,30 @@ import {
   viewAgainstCatalogue,
 } from './central-template-utils';
 
-describe('noteProblem', () => {
-  it('trims and counts code points like the server', () => {
+describe('noteProblem / noteLength (the UI counter)', () => {
+  it('counts like the server: trimmed, visible code points only, and agrees with the schema on any input', () => {
     expect(noteProblem('   kort   ')).toBe('Beskriv ændringen (mindst 10 tegn)');
-    expect(noteProblem('123456789')).not.toBeNull();
     expect(noteProblem('1234567890')).toBeNull();
     expect(noteLength('😀😀😀😀😀')).toBe(5);
-    expect(noteProblem('😀😀😀😀😀')).not.toBeNull();
-    expect(noteProblem('x'.repeat(2001))).toMatch(/for lang/);
-  });
-});
-
-describe('noteLength matches the server counter', () => {
-  it('does not count interior whitespace or invisible characters', () => {
     expect(noteLength(`a${' '.repeat(9)}b`)).toBe(2);
-    expect(noteProblem(`a${' '.repeat(9)}b`)).not.toBeNull();
     expect(noteLength('\u200B'.repeat(10))).toBe(0);
-    expect(noteProblem('\u200B'.repeat(10))).not.toBeNull();
-    expect(noteProblem('abcde\u200Bfghij')).toBeNull();
-  });
-  it('gives the same number as the schema for any input', () => {
-    for (const raw of ['  hej  verden og mere  ', '😀'.repeat(7), 'a\u00A0b\u3164c', 'x\n\ny\tz']) {
-      const parsed = changeNoteSchema.safeParse(raw);
-      expect(noteProblem(raw) === null).toBe(parsed.success);
+    expect(noteProblem('x'.repeat(2001))).toMatch(/for lang/);
+    for (const raw of ['123456789', '😀'.repeat(5), '😀'.repeat(7), 'abcde\u200Bfghij', '  hej  verden og mere  ', 'a\u00A0b\u3164c', 'x\n\ny\tz']) {
+      expect(noteProblem(raw) === null, raw).toBe(changeNoteSchema.safeParse(raw).success);
     }
   });
 });
 
 describe('diff helpers', () => {
-  it('lists changed content fields by name', () => {
-    const a = {
-      name: 'a',
-      description: '',
-      prompt: 'p',
-      includeDeltagere: false,
-      includeBeslutningspunkter: false,
-      includeDagsorden: false,
-      includeDato: false,
-      allowUserInstruction: false,
-      allowToggleOverrides: false,
-    };
+  it('lists changed content fields by name, and classifies added, removed and changed units', () => {
+    const a = { name: 'a', description: '', prompt: 'p', includeDeltagere: false, includeBeslutningspunkter: false, includeDagsorden: false, includeDato: false, allowUserInstruction: false, allowToggleOverrides: false };
     expect(changedContentFields(a, { ...a, prompt: 'q', includeDato: true })).toEqual(['prompt', 'includeDato']);
-  });
-
-  it('classifies added, removed and changed targets', () => {
     const d = diffTargets(
-      [
-        { orgUnitUuid: 'a', includeDescendants: true },
-        { orgUnitUuid: 'b', includeDescendants: true },
-      ],
-      [
-        { orgUnitUuid: 'b', includeDescendants: false },
-        { orgUnitUuid: 'c', includeDescendants: true },
-      ],
+      [{ orgUnitUuid: 'a', includeDescendants: true }, { orgUnitUuid: 'b', includeDescendants: true }],
+      [{ orgUnitUuid: 'b', includeDescendants: false }, { orgUnitUuid: 'c', includeDescendants: true }],
     );
-    expect(d.added.map((t) => t.orgUnitUuid)).toEqual(['c']);
-    expect(d.removed.map((t) => t.orgUnitUuid)).toEqual(['a']);
-    expect(d.changed.map((t) => t.orgUnitUuid)).toEqual(['b']);
+    expect([d.added, d.removed, d.changed].map((l) => l.map((t) => t.orgUnitUuid))).toEqual([['c'], ['a'], ['b']]);
   });
-
 });
 
 describe('role/group targets', () => {
@@ -77,12 +42,8 @@ describe('role/group targets', () => {
   const role = (identifier: string, name = identifier, status: 'active' | 'inactive' | 'unknown' = 'active') => ({ kind: 'role' as Kind, identifier, name, status, holders: 1 });
   const group = (identifier: string) => ({ kind: 'group' as Kind, identifier, name: identifier, status: 'active' as const, holders: 1 });
 
-  it('a role and a group with the same identifier are different targets', () => {
-    expect(principalKey(role('x'))).not.toBe(principalKey(group('x')));
+  it('diffs added and removed (a role and a group with one identifier differ), ignoring order, name and status', () => {
     expect(diffPrincipals([role('x')], [group('x')])).toEqual({ added: [group('x')], removed: [role('x')] });
-  });
-
-  it('diffs added and removed, and ignores order and name/status', () => {
     expect(principalsEqual([role('a'), group('b')], [group('b'), role('a', 'Andet navn', 'inactive')])).toBe(true);
     expect(diffPrincipals([role('a')], [role('a'), role('b')])).toEqual({ added: [role('b')], removed: [] });
   });

@@ -1,26 +1,16 @@
-// Best-effort confidentiality helpers for LOCKED CENTRAL template prompts.
-//
-// These raise the bar, they do not make a leak impossible: the transcript itself
-// cannot be sanitised, paraphrased leaks are not detected and short prompts are
-// not checked. Nothing in here ever logs or returns the prompt text itself.
-
-// ─── Sanitising client-controlled strings that end up in the instruction ─────
+// Best-effort confidentiality helpers for LOCKED CENTRAL template prompts: they raise the bar, they do
+// not make a leak impossible (paraphrases and short prompts are not caught). Nothing here logs or returns
+// the prompt itself.
 
 export const MAX_PARTICIPANTS = 100;
 const MAX_PARTICIPANT_CHARS = 80;
 export const MAX_CHAPTERS = 200;
 const MAX_CHAPTER_FIELD_CHARS = 120;
 
-/**
- * One line of plain text: control characters and line/paragraph separators become
- * spaces, whitespace is collapsed, the result is trimmed and cut at `maxChars`.
- * Non-strings yield ''.
- */
+/** One trimmed line of plain text (controls, separators and bidi/zero-width formatting become spaces), cut at `maxChars`; non-strings yield ''. */
 export function sanitizeForInstruction(value: unknown, maxChars: number): string {
   if (typeof value !== 'string') return '';
   const flat = value
-    // C0/C1 controls (incl. \n \r \t), DEL, line/paragraph separators, BOM and
-    // zero-width / bidi formatting characters.
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -47,11 +37,7 @@ interface ChapterLike {
   segmentIndices: number[];
 }
 
-/**
- * Caps the count and flattens the free-text fields (title, summary) of
- * client-supplied chapters. `segmentIndices` are kept only as non-negative
- * integers, so they stay indices and cannot carry text.
- */
+/** Caps client-supplied chapters, flattens title and summary, and keeps segmentIndices as non-negative integers only. */
 export function sanitizeChapters<T extends ChapterLike>(chapters: T[] | undefined): T[] | undefined {
   if (!Array.isArray(chapters)) return undefined;
   return chapters.slice(0, MAX_CHAPTERS).map((ch) => ({
@@ -64,48 +50,39 @@ export function sanitizeChapters<T extends ChapterLike>(chapters: T[] | undefine
   }));
 }
 
-// ─── Output echo detection ────────────────────────────────────────────────────
-
-// All thresholds are measured in LETTERS (see `normalise`), not characters of the raw text.
+// ─── Output echo detection (thresholds in LETTERS of the normalised stream) ──────
 const ECHO_MIN_CHECKED_CHARS = 30;
 const ECHO_WINDOW_CHARS = 60;
 const ECHO_SHORT_PROMPT_BELOW = 75;
 const ECHO_PLACEHOLDER = '[udeladt]';
 
+/** Offsets into the ORIGINAL output text (end exclusive). */
 interface EchoSpan {
-  /** Inclusive start / exclusive end, as offsets into the ORIGINAL output text. */
   start: number;
   end: number;
 }
 
 interface Normalised {
-  /** Letters only, lower-case, NFKD-folded (no digits, spaces, punctuation or marks). */
   text: string;
-  /** For each letter: start offset / end offset of its source character in the original. */
+  /** Per letter: the start / end offset of its source character in the original. */
   from: number[];
   to: number[];
 }
 
 const LETTER = /\p{L}/u;
-// Invisible code points that are still "letters" by category: Hangul fillers (U+115F, U+1160,
-// U+3164, U+FFA0) and friends. They render as nothing, so they must not break up a word.
+// Invisible "letters" such as Hangul fillers render as nothing, so they must not break up a word.
 const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
 
 /**
- * Reduces text to a stream of LETTERS ONLY so trivial transformations of an echoed prompt
- * (digits or punctuation between words, letter-spacing, hyphenated letters, zero-width or
- * soft-hyphen characters, fullwidth or other compatibility forms, NFC vs NFD, markdown bold
- * or bullets around every word) all collapse to the same stream. Each character is
- * NFKD-decomposed, lower-cased, and only letters are kept: digits, punctuation, whitespace,
- * combining marks (accents decompose to base + mark, the mark is dropped) and
- * Default_Ignorable / format characters are deleted. An offset map back to the original
- * text lets a match be redacted in place. Single pass, linear in the input.
+ * Reduces text to a stream of lower-case NFKD LETTERS ONLY (digits, punctuation, whitespace, marks and
+ * ignorable characters dropped), so trivial transformations of an echoed prompt (spacing, digits,
+ * markdown, compatibility forms, NFC vs NFD) collapse to the same stream; an offset map leads back to
+ * the original for redaction. Single pass, linear in the input.
  */
 function normalise(input: string): Normalised {
   const chars: string[] = [];
   const from: number[] = [];
   const to: number[] = [];
-  // One entry per UTF-16 unit of `text`, so offsets into the joined string index the maps.
   const emit = (c: string, start: number, end: number) => {
     chars.push(c);
     for (let k = 0; k < c.length; k++) {
@@ -119,7 +96,6 @@ function normalise(input: string): Normalised {
     i += ch.length;
     const code = ch.charCodeAt(0);
     if (code < 128) {
-      // ASCII fast path.
       if ((code >= 97 && code <= 122) || (code >= 65 && code <= 90)) {
         emit(ch.toLowerCase(), start, i);
       }
@@ -144,7 +120,6 @@ function windowFor(normalisedLength: number): number {
   return ECHO_WINDOW_CHARS;
 }
 
-/** Windows of a prompt, built once and reused over many output fields. */
 interface PromptEchoMatcher {
   windowSize: number;
   grams: Set<string>;
@@ -164,7 +139,7 @@ function detectWith(matcher: PromptEchoMatcher, output: string): EchoSpan[] {
   const w = matcher.windowSize;
   if (n.text.length < w) return [];
 
-  // Merge overlapping / adjacent matching windows into runs (letter-stream coordinates).
+  // Merge overlapping / adjacent matching windows into runs, then map them back to the original.
   const runs: Array<[number, number]> = [];
   for (let i = 0; i + w <= n.text.length; i++) {
     if (!matcher.grams.has(n.text.slice(i, i + w))) continue;
@@ -173,18 +148,12 @@ function detectWith(matcher: PromptEchoMatcher, output: string): EchoSpan[] {
     else runs.push([i, i + w]);
   }
 
-  // `text` holds letters only, so a run needs no trimming; map it back to the original.
-  const spans: EchoSpan[] = [];
-  for (const [s, e] of runs) spans.push({ start: n.from[s], end: n.to[e - 1] });
-  return spans;
+  return runs.map(([s, e]) => ({ start: n.from[s], end: n.to[e - 1] }));
 }
 
 /**
- * Finds verbatim runs of the prompt in `output`, compared as a stream of letters only (case,
- * accents, digits, whitespace, punctuation, markdown and invisible characters are all
- * ignored): at least 60 letters, or for prompts under 75 letters max(30, floor(0.8 * length)).
- * Prompts under 30 letters are not checked. Returns spans in the original output text;
- * O(n * window) on the output with a constant window of at most 60 letters.
+ * Verbatim runs of the prompt in `output`, letters only: windows of 60 letters, or max(30, 0.8 x length)
+ * for prompts under 75 letters; prompts under 30 letters are not checked. O(n x window).
  */
 export function detectPromptEcho(output: string, prompt: string): EchoSpan[] {
   const matcher = buildPromptEchoMatcher(prompt);
@@ -209,11 +178,7 @@ export function redactPromptEcho(output: string, prompt: string): { text: string
   return matcher ? redactWith(matcher, output) : { text: output, redacted: false };
 }
 
-/**
- * Walks every string in a structured value (arrays and plain objects, e.g. a
- * MinutesContent) and redacts echoed prompt spans. Returns a new value; the input
- * is not mutated. `redacted` is true when anything was replaced.
- */
+/** Redacts echoes in every string of a structured value (e.g. a MinutesContent) into a new value. */
 export function redactPromptEchoDeep<T>(value: T, prompt: string): { value: T; redacted: boolean } {
   const matcher = buildPromptEchoMatcher(prompt);
   if (!matcher) return { value, redacted: false };

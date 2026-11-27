@@ -1,16 +1,7 @@
 // Pure helpers shared by the central template admin UI.
 import { CHANGE_NOTE_MESSAGE, changeNoteLength, stripInvisible } from '@/lib/skabeloner/change-note';
-import { CENTRAL_LIMITS, principalKey } from '@/lib/skabeloner/central-types';
-import type {
-  CentralCatalogueEntry,
-  CentralChangeType,
-  CentralContentField,
-  CentralPrincipalTarget,
-  CentralPrincipalTargetView,
-  CentralTarget,
-  CentralTemplateContent,
-} from '@/lib/skabeloner/central-types';
-import { CENTRAL_CONTENT_FIELDS } from '@/lib/skabeloner/central-types';
+import { CENTRAL_CONTENT_FIELDS, CENTRAL_LIMITS, principalKey } from '@/lib/skabeloner/central-types';
+import type { CentralCatalogueEntry, CentralChangeType, CentralContentField, CentralPrincipalTarget, CentralPrincipalTargetView, CentralTarget, CentralTemplateContent } from '@/lib/skabeloner/central-types';
 import { formatDateTime } from './format';
 import type { TreeUnit } from './org-tree';
 
@@ -36,10 +27,7 @@ export const contentFieldLabels: Record<CentralContentField, string> = {
   allowToggleOverrides: 'Tillad brugeren at ændre kategorier',
 };
 
-/**
- * The number the server enforces (src/lib/skabeloner/change-note.ts, shared): invisible
- * characters stripped, whitespace not counted, counted in code points.
- */
+/** The count the server enforces (shared with change-note.ts). */
 export const noteLength = changeNoteLength;
 
 export function noteProblem(note: string): string | null {
@@ -84,10 +72,7 @@ export function targetsEqual(a: readonly CentralTarget[], b: readonly CentralTar
 
 export const principalKindLabels: Record<CentralPrincipalTarget['kind'], string> = { role: 'Rolle', group: 'Gruppe' };
 
-/**
- * Re-reads a target against the current catalogue: the catalogue's name wins, a target that
- * is not in it is `unknown`, one that was withdrawn is `inactive`.
- */
+/** Re-reads a target against the catalogue: its name wins; missing is `unknown`, withdrawn `inactive`. */
 export function viewAgainstCatalogue(
   t: CentralPrincipalTarget & { name?: string },
   catalogue: ReadonlyMap<string, CentralCatalogueEntry>,
@@ -97,7 +82,6 @@ export function viewAgainstCatalogue(
   return { kind: t.kind, identifier: t.identifier, name: hit.name, status: hit.active ? 'active' : 'inactive', holders: hit.holders };
 }
 
-/** "0 personer har den ved seneste login": the zero-match feedback for a role or group. */
 export const NO_HOLDERS_TEXT = '0 personer har den ved seneste login';
 
 /** How many people hold a role/group from their latest login, as a short Danish phrase (a count, never who). */
@@ -106,11 +90,7 @@ export const holdersLabel = (n: number): string => (n === 0 ? NO_HOLDERS_TEXT : 
 /** The access mode the server runs in (from the role catalogue endpoint); the sharing route differs per mode. */
 export type SharingSource = 'local' | 'rollekatalog' | 'claims';
 
-/**
- * Why roles and groups cannot be picked as an audience, and which route applies instead. Roles and
- * groups only reach a person with the login (claims); the Rollekatalog sync knows org units, not the
- * role/group values of a login. Plain Danish for a manager, with the one step the municipality takes.
- */
+/** Why roles and groups cannot be picked (they only reach a person with the login, in claims mode) and what to do instead. */
 export function rolesLockedText(source?: SharingSource | null): string {
   const how =
     'Vil I dele efter rolle eller gruppe, skal kommunens identitetsudbyder (login) sende rollerne med, og appen sættes til ACCESS_SOURCE=claims. ' +

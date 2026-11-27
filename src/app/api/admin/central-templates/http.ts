@@ -1,6 +1,5 @@
-// Shared plumbing of the manager-side central template routes: strict param and
-// body parsing, and explicit DTO whitelists so a column added to the service
-// (or a raw row) can never reach the browser by accident. These responses carry
+// Shared plumbing of the manager-side central template routes: strict parsing and explicit DTO
+// whitelists (a column added to the service never reaches the browser by accident). Responses carry
 // prompt text, so they are never cached.
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
@@ -27,9 +26,7 @@ export function json(body: unknown, status = 200): NextResponse {
   return NextResponse.json(body, { status, headers: NO_STORE });
 }
 
-// Only issues on our own fields with Danish, static messages are forwarded. Zod's own
-// messages are English and can echo input (unrecognized keys), so for everything else
-// the client gets path + code only (see parseBody).
+// Only our own Danish field messages are forwarded; zod's English ones can echo input (path + code only).
 const OWN_MESSAGE_FIELDS = new Set(['name', 'description', 'prompt', 'changeNote', 'targets', 'principalTargets']);
 
 type Parsed<S extends ZodTypeAny> = { ok: true; data: z.output<S> } | { ok: false; response: NextResponse };
@@ -40,38 +37,24 @@ export async function parseBody<S extends ZodTypeAny>(req: NextRequest, schema: 
   try {
     raw = await req.json();
   } catch {
-    return {
-      ok: false,
-      response: json({ error: 'Ugyldig JSON', code: 'invalid_json' }, 400),
-    };
+    return { ok: false, response: json({ error: 'Ugyldig JSON', code: 'invalid_json' }, 400) };
   }
   const r = schema.safeParse(raw);
   if (r.success) return { ok: true, data: r.data };
 
   const issues = r.error.issues.map((i) => {
-    const field = String(i.path[0] ?? '');
-    const own = OWN_MESSAGE_FIELDS.has(field) && i.code !== 'unrecognized_keys' && i.code !== 'invalid_string';
-    return {
-      path: i.path.join('.'),
-      code: i.code,
-      ...(own ? { message: i.message } : {}),
-    };
+    const own = OWN_MESSAGE_FIELDS.has(String(i.path[0] ?? '')) && i.code !== 'unrecognized_keys' && i.code !== 'invalid_string';
+    return { path: i.path.join('.'), code: i.code, ...(own ? { message: i.message } : {}) };
   });
   const first = issues.find((i) => 'message' in i) as { message: string } | undefined;
-  return {
-    ok: false,
-    response: json({ error: first?.message ?? 'Ugyldigt input', code: 'invalid', issues }, 400),
-  };
+  return { ok: false, response: json({ error: first?.message ?? 'Ugyldigt input', code: 'invalid', issues }, 400) };
 }
 
 export function parseParams(params: unknown): Parsed<typeof idParamsSchema> {
   return parseWith(idParamsSchema, params);
 }
 
-const target = (t: CentralTarget): CentralTarget => ({
-  orgUnitUuid: t.orgUnitUuid,
-  includeDescendants: t.includeDescendants,
-});
+const target = (t: CentralTarget): CentralTarget => ({ orgUnitUuid: t.orgUnitUuid, includeDescendants: t.includeDescendants });
 
 const principalView = (t: CentralPrincipalTargetView): CentralPrincipalTargetView => ({
   kind: t.kind,
@@ -81,11 +64,7 @@ const principalView = (t: CentralPrincipalTargetView): CentralPrincipalTargetVie
   holders: t.holders ?? 0,
 });
 
-const principalSnapshot = (t: CentralPrincipalTargetSnapshot): CentralPrincipalTargetSnapshot => ({
-  kind: t.kind,
-  identifier: t.identifier,
-  name: t.name,
-});
+const principalSnapshot = (t: CentralPrincipalTargetSnapshot): CentralPrincipalTargetSnapshot => ({ kind: t.kind, identifier: t.identifier, name: t.name });
 
 export const catalogueEntryDto = (e: CentralCatalogueEntry): CentralCatalogueEntry => ({
   kind: e.kind,
@@ -108,22 +87,6 @@ const content = (c: CentralTemplateContent): CentralTemplateContent => ({
   allowToggleOverrides: c.allowToggleOverrides,
 });
 
-export function adminDto(t: CentralTemplateAdmin): CentralTemplateAdmin {
-  return {
-    ...content(t),
-    id: t.id,
-    status: t.status,
-    currentVersion: t.currentVersion,
-    targets: t.targets.map(target),
-    principalTargets: t.principalTargets.map(principalView),
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-    createdByName: t.createdByName ?? null,
-    lastEditedByName: t.lastEditedByName ?? null,
-    lastEditedAt: t.lastEditedAt,
-  };
-}
-
 export function listItemDto(t: CentralTemplateListItem): CentralTemplateListItem {
   return {
     id: t.id,
@@ -139,6 +102,8 @@ export function listItemDto(t: CentralTemplateListItem): CentralTemplateListItem
     lastEditedAt: t.lastEditedAt,
   };
 }
+
+export const adminDto = (t: CentralTemplateAdmin): CentralTemplateAdmin => ({ ...listItemDto(t), ...content(t), createdAt: t.createdAt });
 
 export function versionDto(v: CentralTemplateVersion): CentralTemplateVersion {
   return {

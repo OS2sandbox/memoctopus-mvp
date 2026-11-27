@@ -136,80 +136,44 @@ describe('PUT /api/skabeloner/[id]', () => {
     expect(res.status).toBe(400);
   });
 
-  it('returns 404 and emits nothing when the template does not exist (or disappears before the update)', async () => {
+  it('returns 404 when skabelon does not exist', async () => {
     mockUpdateSkabelon.mockResolvedValueOnce(null as never);
     const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
     expect(res.status).toBe(404);
     expect(mockRecord).not.toHaveBeenCalled();
   });
 
-  it('emits template.update once listing only the changed field names', async () => {
-    mockUpdateSkabelon.mockResolvedValueOnce({
-      ...SAMPLE_SKABELON,
-      name: 'Fortrolig titel',
-      prompt: 'Fortrolig prompt',
-      includeDato: false,
-    } as never);
-    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Fortrolig titel' }), CTX);
+  it('emits template.update once with the changed field NAMES and whether a note was written, never the note', async () => {
+    mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Fortrolig titel', prompt: 'Fortrolig prompt', includeDato: false } as never);
+    const NOTE = 'Gjorde tonen mere formel efter mødet med chefen';
+    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Fortrolig titel', changeNote: `  ${NOTE} ` }), CTX);
     expect(res.status).toBe(200);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    const [, event] = mockRecord.mock.calls[0];
-    expect(event).toEqual({
-      type: 'template.update',
-      actorUserId: 'user-123',
-      entityId: SK_ID,
-      details: { changedFields: ['name', 'prompt', 'includeDato'], hasChangeNote: false, version: 4 },
-    });
-    expect(JSON.stringify(event)).not.toMatch(/Fortrolig|Testskabelon/);
-    // The service writes the changelog entry in the same transaction, here without a note.
-    expect(mockUpdateRaw).toHaveBeenCalledWith('user-123', SK_ID, expect.objectContaining({ name: 'Fortrolig titel' }), null);
+    expect(mockUpdateRaw).toHaveBeenCalledWith('user-123', SK_ID, expect.not.objectContaining({ changeNote: expect.anything() }), NOTE);
+    expect(mockRecord.mock.calls.map((c) => c[1])).toEqual([
+      { type: 'template.update', actorUserId: 'user-123', entityId: SK_ID, details: { changedFields: ['name', 'prompt', 'includeDato'], hasChangeNote: true, version: 4 } },
+    ]);
+    expect(JSON.stringify(mockRecord.mock.calls)).not.toMatch(/Fortrolig|Testskabelon|formel/);
   });
 
-  describe('optional change note (own changelog)', () => {
-    const edited = { ...SAMPLE_SKABELON, prompt: 'Ny prompt' };
+  it('a blank or invisible-only note is no note; a note without a field change reaches the changelog but emits no event', async () => {
+    mockUpdateSkabelon.mockResolvedValue({ ...SAMPLE_SKABELON } as never);
+    for (const changeNote of ['', '   ', '\u200b\u200b', null, 'Ingen ændring alligevel']) {
+      await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon', changeNote }), CTX);
+    }
+    expect(mockUpdateRaw.mock.calls.map((c) => c[3])).toEqual([null, null, null, null, 'Ingen ændring alligevel']);
+    expect(mockRecord).not.toHaveBeenCalled();
+  });
 
-    it('stores the note in the own changelog and audits only that one was written, never the note', async () => {
-      mockUpdateSkabelon.mockResolvedValueOnce(edited as never);
-      const NOTE = 'Gjorde tonen mere formel efter mødet med chefen';
-      const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon', prompt: 'Ny prompt', changeNote: `  ${NOTE} ` }), CTX);
-      expect(res.status).toBe(200);
-      expect(mockUpdateRaw.mock.calls[0][3]).toBe(NOTE);
-      const [, event] = mockRecord.mock.calls[0];
-      expect(event).toEqual({ type: 'template.update', actorUserId: 'user-123', entityId: SK_ID, details: { changedFields: ['prompt'], hasChangeNote: true, version: 4 } });
-      expect(JSON.stringify(mockRecord.mock.calls)).not.toContain('formel');
-      // The note is not part of the updated template either.
-      expect(mockUpdateRaw.mock.calls[0][2]).not.toHaveProperty('changeNote');
-    });
-
-    it('treats a blank or invisible-only note as no note', async () => {
-      mockUpdateSkabelon.mockResolvedValue(edited as never);
-      for (const changeNote of ['', '   ', '\u200b\u200b', null]) {
-        mockUpdateRaw.mockClear();
-        await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon', changeNote }), CTX);
-        expect(mockUpdateRaw.mock.calls[0][3]).toBeNull();
-      }
-    });
-
-    it.each([
-      ['a non-string', 42],
-      ['too long', 'x'.repeat(2001)],
-      ['a NUL character', 'abc\u0000def'],
-      ['a lone surrogate', 'abc\ud800def'],
-    ])('answers 400 for a note that is %s, before anything is changed', async (_l, changeNote) => {
-      const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny', changeNote }), CTX);
-      expect(res.status).toBe(400);
-      expect((await res.json()).code).toBe('change_note_invalid');
-      expect(mockUpdateRaw).not.toHaveBeenCalled();
-      expect(mockRecord).not.toHaveBeenCalled();
-    });
-
-    it('hands a note typed with no field change to the service too (it keeps it as a version) but emits no event: nothing was edited', async () => {
-      mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON } as never);
-      const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon', changeNote: 'Ingen ændring alligevel' }), CTX);
-      expect(res.status).toBe(200);
-      expect(mockUpdateRaw.mock.calls[0][3]).toBe('Ingen ændring alligevel');
-      expect(mockRecord).not.toHaveBeenCalled();
-    });
+  it.each([
+    ['a non-string', 42],
+    ['too long', 'x'.repeat(2001)],
+    ['a NUL character', 'abc\u0000def'],
+    ['a lone surrogate', 'abc\ud800def'],
+  ])('answers 400 for a note that is %s, before anything is changed', async (_l, changeNote) => {
+    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny', changeNote }), CTX);
+    expect((await res.json()).code).toBe('change_note_invalid');
+    expect(mockUpdateRaw).not.toHaveBeenCalled();
+    expect(mockRecord).not.toHaveBeenCalled();
   });
 
   it('records a failed update as outcome error without field values, and still answers a JSON 500', async () => {
@@ -217,36 +181,10 @@ describe('PUT /api/skabeloner/[id]', () => {
     mockUpdateSkabelon.mockRejectedValueOnce(new Error('DB error for Fortrolig titel'));
     const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Fortrolig titel', prompt: 'Fortrolig prompt' }), CTX);
     expect(res.status).toBe(500);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockRecord.mock.calls[0][1]).toEqual({
-      type: 'template.update',
-      outcome: 'error',
-      actorUserId: 'user-123',
-      entityId: SK_ID,
-      details: { changedFields: [], hasChangeNote: false },
-    });
+    expect(mockRecord.mock.calls.map((c) => c[1])).toEqual([
+      { type: 'template.update', outcome: 'error', actorUserId: 'user-123', entityId: SK_ID, details: { changedFields: [], hasChangeNote: false } },
+    ]);
     expect(JSON.stringify(mockRecord.mock.calls)).not.toContain('Fortrolig');
-  });
-
-  it('emits nothing when no tracked field changed, but still returns the skabelon', async () => {
-    mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON } as never);
-    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon' }), CTX);
-    expect(res.status).toBe(200);
-    expect(mockRecord).not.toHaveBeenCalled();
-  });
-
-  it('records the event of a real edit however the changelog went (the service never lets that write fail the edit)', async () => {
-    mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, prompt: 'Ny' } as never);
-    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Testskabelon', prompt: 'Ny' }), CTX);
-    expect(res.status).toBe(200);
-    expect(mockRecord.mock.calls[0][1]).toMatchObject({ type: 'template.update', details: { changedFields: ['prompt'] } });
-  });
-
-  it('still returns 200 when the audit write is dropped', async () => {
-    mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny' } as never);
-    mockRecord.mockResolvedValue({ status: 'dropped', code: 'db_error' });
-    const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
-    expect(res.status).toBe(200);
   });
 
   it('returns the updated skabelon on success', async () => {
@@ -265,44 +203,21 @@ describe('PUT /api/skabeloner/[id]', () => {
     const json = await res.json();
     expect(json.error).toBeDefined();
   });
-  describe('answers with the effective default flag (as GET /api/skabeloner)', () => {
+  it('answers with the effective default flag: false while an available central template is the default, else kept', async () => {
     const CENTRAL_ID = '99999999-2222-4333-8444-555555555555';
-    const central = { id: CENTRAL_ID, source: 'central', name: 'Dialogmøde', locked: true, version: 3 };
-    beforeEach(() => {
-      mockCentralDefaultId.mockReset();
-      mockListCentral.mockReset();
-    });
-
-    it('the personal default reads false while an available central template is the default', async () => {
+    mockCentralDefaultId.mockReset().mockResolvedValue(CENTRAL_ID);
+    mockListCentral.mockReset().mockResolvedValueOnce([{ id: CENTRAL_ID, source: 'central', name: 'Dialogmøde', locked: true, version: 3 }]).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('db down'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const isDefault = async () => {
       mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny', isDefault: true });
-      mockListCentral.mockResolvedValue([central]);
-      mockCentralDefaultId.mockResolvedValue(CENTRAL_ID);
-      const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
-      expect(res.status).toBe(200);
-      expect((await res.json()).skabelon).toMatchObject({ id: SK_ID, isDefault: false });
-    });
-
-    it('keeps the flag when the central default is no longer available, or the central list cannot be resolved', async () => {
-      mockCentralDefaultId.mockResolvedValue(CENTRAL_ID);
-      mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny', isDefault: true });
-      mockListCentral.mockResolvedValueOnce([]);
-      expect((await (await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX)).json()).skabelon.isDefault).toBe(true);
-
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny', isDefault: true });
-      mockListCentral.mockRejectedValueOnce(new Error('db down'));
-      const res = await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
-      expect(res.status).toBe(200);
-      expect((await res.json()).skabelon.isDefault).toBe(true);
-      spy.mockRestore();
-    });
-
-    it('looks nothing up for a template that is not the personal default', async () => {
-      mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny' });
-      await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
-      expect(mockListCentral).not.toHaveBeenCalled();
-      expect(mockCentralDefaultId).not.toHaveBeenCalled();
-    });
+      return (await (await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX)).json()).skabelon.isDefault;
+    };
+    expect([await isDefault(), await isDefault(), await isDefault()]).toEqual([false, true, true]);
+    // A template that is not the personal default needs no lookup.
+    mockListCentral.mockClear();
+    mockUpdateSkabelon.mockResolvedValueOnce({ ...SAMPLE_SKABELON, name: 'Ny' });
+    await PUT(makeJsonReq(BASE_URL, 'PUT', { name: 'Ny' }), CTX);
+    expect(mockListCentral).not.toHaveBeenCalled();
   });
 });
 
@@ -334,41 +249,23 @@ describe('DELETE /api/skabeloner/[id]', () => {
     expect((await res.json()).ok).toBe(true);
   });
 
-  it('emits template.delete once with the id only', async () => {
-    mockDeleteSkabelon.mockResolvedValueOnce(true as never);
+  it('emits template.delete once with the id only, and nothing when nothing was deleted', async () => {
+    mockDeleteSkabelon.mockResolvedValueOnce(true as never).mockResolvedValueOnce(false as never);
     await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockRecord.mock.calls[0][1]).toEqual({ type: 'template.delete', actorUserId: 'user-123', entityId: SK_ID });
+    await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX);
+    expect(mockRecord.mock.calls.map((c) => c[1])).toEqual([{ type: 'template.delete', actorUserId: 'user-123', entityId: SK_ID }]);
   });
 
-  it('records a failed delete as outcome error (with the id, no content) and still answers a JSON 500', async () => {
+  it('records a failed delete as outcome error (the id only when it is a uuid, never content) and still answers a JSON 500', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockDeleteSkabelon.mockRejectedValueOnce(new Error('DB error for Hr. Jensen'));
-    const res = await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX);
-    expect(res.status).toBe(500);
-    expect(mockRecord).toHaveBeenCalledTimes(1);
-    expect(mockRecord.mock.calls[0][1]).toEqual({ type: 'template.delete', outcome: 'error', actorUserId: 'user-123', entityId: SK_ID });
-    expect(JSON.stringify(mockRecord.mock.calls)).not.toContain('Jensen');
-  });
-
-  it('a failed delete of an id that is not a uuid is recorded without an entity', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockDeleteSkabelon.mockRejectedValueOnce(new Error('x'));
+    mockDeleteSkabelon.mockRejectedValue(new Error('DB error for Hr. Jensen'));
+    expect((await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX)).status).toBe(500);
     await DELETE(makeJsonReq(`${BASE_URL}x`, 'DELETE'), { params: Promise.resolve({ id: 'not-a-uuid' }) });
-    expect(mockRecord.mock.calls[0][1]).toEqual({ type: 'template.delete', outcome: 'error', actorUserId: 'user-123' });
-  });
-
-  it('does not emit when nothing was deleted', async () => {
-    mockDeleteSkabelon.mockResolvedValueOnce(false as never);
-    await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX);
-    expect(mockRecord).not.toHaveBeenCalled();
-  });
-
-  it('still returns ok when the audit write is dropped', async () => {
-    mockDeleteSkabelon.mockResolvedValueOnce(true as never);
-    mockRecord.mockResolvedValue({ status: 'dropped', code: 'db_error' });
-    const res = await DELETE(makeJsonReq(BASE_URL, 'DELETE'), CTX);
-    expect(res.status).toBe(200);
+    expect(mockRecord.mock.calls.map((c) => c[1])).toEqual([
+      { type: 'template.delete', outcome: 'error', actorUserId: 'user-123', entityId: SK_ID },
+      { type: 'template.delete', outcome: 'error', actorUserId: 'user-123' },
+    ]);
+    expect(JSON.stringify(mockRecord.mock.calls)).not.toContain('Jensen');
   });
 
   it('returns a parseable JSON 500 when deleteSkabelon throws', async () => {

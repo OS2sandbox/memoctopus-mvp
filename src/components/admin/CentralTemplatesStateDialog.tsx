@@ -2,14 +2,7 @@
 
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import { useToast } from '@/components/ui/toast';
 import type { CentralTemplateListItem } from '@/lib/skabeloner/central-types';
@@ -56,17 +49,7 @@ export function CentralTemplatesStateDialog({ open, onOpenChange, template, mode
   );
 }
 
-function StateForm({
-  template,
-  mode,
-  onClose,
-  onDone,
-}: {
-  template: NonNullable<Props['template']>;
-  mode: StateChange;
-  onClose: () => void;
-  onDone: () => void;
-}) {
+function StateForm({ template, mode, onClose, onDone }: Pick<Props, 'mode' | 'onDone'> & { template: NonNullable<Props['template']>; onClose: () => void }) {
   const { toast } = useToast();
   const copy = COPY[mode];
   const [note, setNote] = useState('');
@@ -87,17 +70,12 @@ function StateForm({
     });
     setSaving(false);
     if (!res.ok) {
-      if (res.status === 409 && res.code === 'version_conflict') {
-        setConflict(true);
-        setError(res.currentVersion !== undefined ? conflictMessage(res.currentVersion) : res.message);
-      } else {
-        setError(res.message);
-      }
-      return;
+      const isConflict = res.status === 409 && res.code === 'version_conflict';
+      setConflict(isConflict);
+      return setError(isConflict && res.currentVersion !== undefined ? conflictMessage(res.currentVersion) : res.message);
     }
     toast({ message: copy.toast, variant: 'success' });
-    onDone();
-    onClose();
+    reload();
   }
 
   // Nothing is retried on its own: the list is refreshed and the person starts over knowingly.

@@ -9,13 +9,12 @@ interface Props {
   units: readonly TreeUnit[];
   value: readonly CentralTarget[];
   onChange: (targets: CentralTarget[]) => void;
-  disabled?: boolean;
   /** Roles or groups are chosen too, so zero units is not "nobody". */
   hasOtherAudience?: boolean;
 }
 
 /** Availability picker ("who has the template at their disposal"): any unit of the organisation. */
-export function OrgUnitTargetPicker({ units, value, onChange, disabled, hasOtherAudience }: Props) {
+export function OrgUnitTargetPicker({ units, value, onChange, hasOtherAudience }: Props) {
   const rows = useMemo(() => flattenOrgTree(units), [units]);
 
   const byUuid = useMemo(() => new Map(value.map((t) => [t.orgUnitUuid, t])), [value]);
@@ -23,52 +22,31 @@ export function OrgUnitTargetPicker({ units, value, onChange, disabled, hasOther
   // Targets the list cannot show (a unit deleted since): still removable so they cannot get stuck.
   const orphans = value.filter((t) => !offered.has(t.orgUnitUuid));
 
-  function toggle(uuid: string, on: boolean) {
-    if (on) onChange([...value, { orgUnitUuid: uuid, includeDescendants: true }]);
-    else onChange(value.filter((t) => t.orgUnitUuid !== uuid));
-  }
-  function setDescendants(uuid: string, includeDescendants: boolean) {
+  const toggle = (uuid: string, on: boolean) =>
+    onChange(on ? [...value, { orgUnitUuid: uuid, includeDescendants: true }] : value.filter((t) => t.orgUnitUuid !== uuid));
+  const setDescendants = (uuid: string, includeDescendants: boolean) =>
     onChange(value.map((t) => (t.orgUnitUuid === uuid ? { ...t, includeDescendants } : t)));
-  }
 
   return (
-    <fieldset className="flex flex-col gap-2" disabled={disabled}>
+    <fieldset className="flex flex-col gap-2">
       <legend className="text-sm font-medium text-[var(--ink)]">Hvem skal have skabelonen til rådighed?</legend>
       <p className="text-[13px] text-[var(--muted)]">
         Vælg de enheder, hvis medarbejdere kan bruge skabelonen. Underenheder kan vælges med.
       </p>
 
-      <ul
-        className="max-h-56 overflow-y-auto rounded-[var(--radius)] border border-[var(--line)] py-1"
-        aria-label="Enheder"
-      >
+      <ul className="max-h-56 overflow-y-auto rounded-[var(--radius)] border border-[var(--line)] py-1" aria-label="Enheder">
         {rows.map(({ unit, depth }) => {
           const target = byUuid.get(unit.uuid);
           const checked = target !== undefined;
           return (
-            <li
-              key={unit.uuid}
-              className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5"
-              style={{ paddingLeft: 12 + depth * 20 }}
-              data-depth={depth}
-            >
+            <li key={unit.uuid} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5" style={{ paddingLeft: 12 + depth * 20 }} data-depth={depth}>
               <label className="flex items-center gap-2 text-sm text-[var(--ink)]">
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={(e) => toggle(unit.uuid, e.target.checked)}
-                  aria-label={`Til rådighed for: ${unit.name}`}
-                />
+                <input type="checkbox" checked={checked} onChange={(e) => toggle(unit.uuid, e.target.checked)} aria-label={`Til rådighed for: ${unit.name}`} />
                 {unit.name}
               </label>
               {checked && (
                 <label className="flex items-center gap-2 text-[13px] text-[var(--ink-2)]">
-                  <input
-                    type="checkbox"
-                    checked={target.includeDescendants}
-                    onChange={(e) => setDescendants(unit.uuid, e.target.checked)}
-                    aria-label={`Inkl. underenheder: ${unit.name}`}
-                  />
+                  <input type="checkbox" checked={target.includeDescendants} onChange={(e) => setDescendants(unit.uuid, e.target.checked)} aria-label={`Inkl. underenheder: ${unit.name}`} />
                   inkl. underenheder
                 </label>
               )}
@@ -82,13 +60,7 @@ export function OrgUnitTargetPicker({ units, value, onChange, disabled, hasOther
           {orphans.map((t) => (
             <li key={t.orgUnitUuid} className="flex items-center gap-3 text-[13px] text-[var(--ink-2)]">
               <span>Enhed, der ikke findes længere</span>
-              <button
-                type="button"
-                className="underline underline-offset-2"
-                onClick={() => toggle(t.orgUnitUuid, false)}
-              >
-                Fjern
-              </button>
+              <button type="button" className="underline underline-offset-2" onClick={() => toggle(t.orgUnitUuid, false)}>Fjern</button>
             </li>
           ))}
         </ul>

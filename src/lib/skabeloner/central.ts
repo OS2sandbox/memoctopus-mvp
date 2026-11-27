@@ -1,43 +1,17 @@
-// Manager-side service layer for central (locked) templates. The only code that
-// writes central_templates, central_template_targets and the changelog
-// central_template_versions.
-//
-// Rules (docs/central-access/templates.md):
-//  - A template belongs to the person who created it (created_by_user_id). A bygger
-//    (template.manage) reads and manages the templates they created; an administrator
-//    (template.manage_all) every template. Anybody else's template is NotFound (existence
-//    is not revealed); a principal without template.manage gets the same, so the service
-//    fails closed even if a route forgot the guard.
-//  - Whoever manages a template chooses its audience freely: any existing org unit, and
-//    roles/groups of the catalogue. Role/group targets can only be ADDED while
-//    ACCESS_SOURCE=claims (that is the only mode in which anybody holds a role from a login
-//    claim; elsewhere they would silently reach nobody); every one must be an ACTIVE
-//    catalogue entry when it is added (one that is kept while the catalogue later
-//    deactivates it just stops matching).
-//  - Every write is ONE transaction: the template row (+ targets), a version
-//    row with the mandatory change note, and the audit event (recordEvent with
-//    `tx`, which throws, so everything rolls back together).
-//  - Optimistic concurrency: writes carry baseVersion. The row is locked
-//    FOR UPDATE first, so two concurrent writers with the same baseVersion are
-//    serialised and the second sees the new version and gets a
-//    VersionConflictError (409). The UPDATE also filters on current_version, as a
-//    tripwire: if it matches no row the lock was violated, which is a bug (500), not a 409.
-//
-// Refusals are audited too: a manager who is refused (a bygger touching another person's template,
-//    role/group targets outside claims mode, a stale baseVersion) leaves an `authz.denied` row
-//    (required 'template.manage', a closed reason, the template as entity), written AFTER the
-//    transaction has rolled back and never carrying a name, prompt or change note. The answer to the
-//    caller is unchanged (another person's template is the same 404 as one that does not exist).
-//
-// Reading the prompt: every function here returns it, so they must only be
-// called from manager-scoped routes. Ordinary users get the prompt-free
-// CentralSkabelonSummary from the resolver instead.
-//
-// Inputs are the PARSED bodies (z.output of central-schemas.ts): the routes validate
-// once, at the edge (http.ts parseBody), and the service does not parse again.
-//
-// Raw SQL through the SqlRunner seam with a configurable schema (default
-// 'public'), so the *.pg.test.ts lane runs the same code in a throwaway schema.
+// Manager-side service for central (locked) templates: the only code that writes central_templates,
+// their targets and the changelog central_template_versions (rules: docs/central-access/templates.md).
+//  - A template belongs to its creator (created_by_user_id): a bygger manages their own, template.manage_all
+//    every one. Anybody else's template is NotFound (existence is not revealed), also without template.manage.
+//  - The audience is any existing org unit, plus catalogue roles/groups, which can only be ADDED in claims
+//    mode and must then be active entries.
+//  - Every write is ONE transaction (row, targets, version with the mandatory note, audit event via
+//    recordEvent with `tx`). Optimistic concurrency: the row is locked FOR UPDATE, a stale baseVersion is a
+//    409; the UPDATE also filters on current_version as a tripwire (a miss is a bug, 500).
+//  - A refused manager (not_owner, principal_targets_need_claims, version_conflict) leaves an authz.denied
+//    row written AFTER the rollback, ids and codes only; the answer is unchanged.
+// Every function returns the prompt: call them from manager-scoped routes only. Inputs are the PARSED
+// bodies (http.ts parseBody). Raw SQL through the SqlRunner seam with a configurable schema, so the
+// *.pg.test.ts lane runs this code in a throwaway schema.
 import type { z } from 'zod';
 import type { AuditEventOf, EventType } from '@/lib/audit/events';
 import { recordAuthzDenied } from '@/lib/audit/authz-denied';
@@ -49,39 +23,19 @@ import { accessSource, claimsFreshnessSeconds, type AccessSource } from '@/lib/a
 import type { Principal } from '@/lib/authz/types';
 import { isUuid } from '@/lib/ids';
 import { heldRoleSql, qualifyTable } from './audience-sql';
+import type { centralStateChangeSchema, createCentralTemplateSchema, updateCentralTemplateSchema, CentralStatusFilter } from './central-schemas';
+import { CENTRAL_CONTENT_FIELDS, principalKey, principalsEqual, sortPrincipal } from './central-types';
 import type {
-  centralStateChangeSchema,
-  createCentralTemplateSchema,
-  updateCentralTemplateSchema,
-  CentralStatusFilter,
-} from './central-schemas';
-import {
-  CENTRAL_CONTENT_FIELDS,
-  principalKey,
-  principalsEqual,
-  sortPrincipal,
-  type CentralChangeType,
-  type CentralContentField,
-  type CentralCatalogueEntry,
-  type CentralPrincipalTarget,
-  type CentralPrincipalTargetSnapshot,
-  type CentralPrincipalTargetView,
-  type CentralScopeOrgUnit,
-  type CentralStatus,
-  type CentralTarget,
-  type CentralTemplateAdmin,
-  type CentralTemplateContent,
-  type CentralTemplateListItem,
-  type CentralTemplateVersion,
+  CentralChangeType, CentralContentField, CentralCatalogueEntry, CentralPrincipalTarget, CentralPrincipalTargetSnapshot, CentralPrincipalTargetView,
+  CentralScopeOrgUnit, CentralStatus, CentralTarget, CentralTemplateAdmin, CentralTemplateContent, CentralTemplateListItem, CentralTemplateVersion,
 } from './central-types';
 
 export interface CentralEnv {
-  /** Postgres schema holding the central tables; 'public' in production. A trusted constant, never request input. */
+  /** 'public' in production; a trusted constant, never request input. */
   schema: string;
   runner: SqlRunner;
-  /** Test seam: the access mode. Omitted: ACCESS_SOURCE, read at call time. */
+  /** Test seams; omitted: ACCESS_SOURCE and ROLE_CLAIMS_MAX_SECONDS (claims mode only), read at call time. */
   accessSource?: AccessSource;
-  /** Test seam: how old (seconds) a login's role claims may be to count as a holder; null = none count. Omitted: ROLE_CLAIMS_MAX_SECONDS in claims mode, else null. */
   claimsMaxSeconds?: number | null;
 }
 
@@ -89,47 +43,25 @@ const sourceOf = (env: CentralEnv): AccessSource => env.accessSource ?? accessSo
 
 const claimsMaxOf = (env: CentralEnv): number | null => claimsFreshnessSeconds(env.claimsMaxSeconds, sourceOf(env));
 
-/**
- * How many people hold the role/group `pt` (any alias with kind and identifier) from their latest
- * login, on the same terms as the recipient predicate in resolve.ts (heldRoleSql): a COUNT only,
- * never who. `param` is the placeholder carrying the freshness in seconds (null = nobody).
- */
+/** How many people hold the role/group `pt`, on resolve.ts's terms (heldRoleSql): a COUNT, never who. */
 const holdersSql = (env: CentralEnv, pt: string, param: string): string =>
   `(SELECT count(*)::int FROM ${tbl(env, 'user_external_roles')} ur
      WHERE ur.kind = ${pt}.kind AND ur.identifier = ${pt}.identifier
        AND ${heldRoleSql((table) => tbl(env, table), 'ur', param)})`;
 
-function defaultCentralEnv(): CentralEnv {
-  return { schema: 'public', runner: defaultRunner() };
-}
+const defaultCentralEnv = (): CentralEnv => ({ schema: 'public', runner: defaultRunner() });
 
 const tbl = (env: CentralEnv, table: string): string => qualifyTable(env.schema, table);
 
 const NOT_FOUND = 'Skabelonen findes ikke';
 
-// DB column per content field. The only place column names meet field names.
-const COLUMN: Record<CentralContentField, string> = {
-  name: 'name',
-  description: 'description',
-  prompt: 'prompt',
-  includeDeltagere: 'include_deltagere',
-  includeBeslutningspunkter: 'include_beslutningspunkter',
-  includeDagsorden: 'include_dagsorden',
-  includeDato: 'include_dato',
-  allowUserInstruction: 'allow_user_instruction',
-  allowToggleOverrides: 'allow_toggle_overrides',
-};
+/** The DB column of a content field (camelCase to snake_case). */
+const column = (f: CentralContentField): string => f.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 
-// ─── Helpers ───────────────────────────────────────────────────────────────
-
-/**
- * "Not found" for a template that EXISTS but belongs to another person. The answer is the same 404 as
- * for one that does not exist (same class family, message and code); the subclass only lets the service
- * tell the two apart for the audit log.
- */
+/** Another person's template: the same 404 as an unknown one; the subclass only tells the audit log. */
 class NotOwnerError extends NotFoundError {}
 
-/** The refusals the log records, by the code the service answers with; everything else is a validation or state problem. */
+/** The refusals the log records; everything else is a validation or state problem. */
 const AUDITED_REFUSAL_CODES: ReadonlySet<string> = new Set(['principal_targets_need_claims', 'version_conflict']);
 
 function refusalReason(err: unknown): string | null {
@@ -138,10 +70,9 @@ function refusalReason(err: unknown): string | null {
   return null;
 }
 
-/** Who was refused and for which template; never a name, prompt or note. */
+/** Who was refused and for which template (only a well-formed uuid becomes the entity). */
 interface RefusalAudit {
   principal: Principal;
-  /** The template the call was about (only when it is a well-formed uuid). */
   entityId?: string;
 }
 
@@ -164,8 +95,7 @@ async function inTx<T>(env: CentralEnv, fn: (tx: SqlQueryable) => Promise<T>, re
     if (code === '23001' || code === '23503' || code === '23505') {
       throw new ConflictError('Ændringen kolliderede med en samtidig ændring. Prøv igen.', 'concurrent_change');
     }
-    // 22021 / 22P05: U+0000 in a text parameter / jsonb snapshot; 22P02: a lone surrogate that
-    // jsonb cannot hold. The schemas reject both first; this is defence in depth.
+    // NUL (22021/22P05) or a lone surrogate (22P02): the schemas reject both first; defence in depth.
     if (code === '23514' || code === '22021' || code === '22P05' || code === '22P02') throw new ValidationError('Ugyldige værdier', 'invalid');
     throw err;
   }
@@ -203,39 +133,18 @@ interface TemplateRow {
   last_edited_at: Date | string | null;
 }
 
-const contentOf = (r: TemplateRow): CentralTemplateContent => ({
-  name: r.name,
-  description: r.description,
-  prompt: r.prompt,
-  includeDeltagere: r.include_deltagere,
-  includeBeslutningspunkter: r.include_beslutningspunkter,
-  includeDagsorden: r.include_dagsorden,
-  includeDato: r.include_dato,
-  allowUserInstruction: r.allow_user_instruction,
-  allowToggleOverrides: r.allow_toggle_overrides,
+const contentOf = (r: TemplateRow): CentralTemplateContent =>
+  Object.fromEntries(CENTRAL_CONTENT_FIELDS.map((f) => [f, r[column(f) as keyof TemplateRow]])) as unknown as CentralTemplateContent;
+
+/** The list fields; the names are snapshots of the version rows, so they survive a rename or deletion of the user. */
+const summaryOf = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateListItem => ({
+  id: r.id, name: r.name, description: r.description, status: r.status as CentralStatus, currentVersion: r.current_version,
+  targets: sortTargets(targets), principalTargets, updatedAt: iso(r.updated_at), createdByName: r.created_by_name ?? null,
+  lastEditedByName: r.last_edited_by_name ?? null, lastEditedAt: iso(r.last_edited_at ?? r.updated_at),
 });
 
-function adminView(
-  r: TemplateRow,
-  targets: CentralTarget[],
-  principalTargets: CentralPrincipalTargetView[],
-): CentralTemplateAdmin {
-  return {
-    ...contentOf(r),
-    id: r.id,
-    status: r.status as CentralStatus,
-    currentVersion: r.current_version,
-    targets: sortTargets(targets),
-    principalTargets,
-    createdAt: iso(r.created_at),
-    updatedAt: iso(r.updated_at),
-    // The name as it was when version 1 was written, so it survives a rename or deletion of the user.
-    createdByName: r.created_by_name ?? null,
-    lastEditedByName: r.last_edited_by_name ?? null,
-    // The version row of the current version always exists; fall back to updated_at defensively.
-    lastEditedAt: iso(r.last_edited_at ?? r.updated_at),
-  };
-}
+const adminView = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateAdmin =>
+  ({ ...summaryOf(r, targets, principalTargets), ...contentOf(r), createdAt: iso(r.created_at) });
 
 async function selectRow(env: CentralEnv, q: SqlQueryable, id: string, lock: boolean): Promise<TemplateRow | null> {
   const { rows } = await q.query<TemplateRow>(
@@ -274,23 +183,13 @@ interface PrincipalRow {
 const principalView = (r: PrincipalRow): CentralPrincipalTargetView => ({
   kind: r.kind as CentralPrincipalTarget['kind'],
   identifier: r.identifier,
-  // The FK keeps every row in the catalogue, so a missing name only happens for a hand-edited database.
-  name: r.name ?? r.identifier,
+  name: r.name ?? r.identifier, // only a hand-edited database lacks the catalogue row
   status: r.active === null ? 'unknown' : r.active ? 'active' : 'inactive',
   holders: Number(r.holders ?? 0),
 });
 
-/**
- * Role/group targets with the catalogue's CURRENT name and state. `withHolders` adds the holders
- * count (a correlated count per target): on for what a manager reads back (reload, get), off for
- * version snapshots and change detection, which never look at it (holders is then 0).
- */
-async function selectPrincipalTargets(
-  env: CentralEnv,
-  q: SqlQueryable,
-  id: string,
-  withHolders: boolean,
-): Promise<CentralPrincipalTargetView[]> {
+/** Role/group targets with the catalogue's CURRENT name and state; holders only `withHolders` (else 0). */
+async function selectPrincipalTargets(env: CentralEnv, q: SqlQueryable, id: string, withHolders: boolean): Promise<CentralPrincipalTargetView[]> {
   const { rows } = await q.query<PrincipalRow>(
     `SELECT pt.kind, pt.identifier, er.name, er.active${withHolders ? `, ${holdersSql(env, 'pt', '$2')} AS holders` : ''}
        FROM ${tbl(env, 'central_template_principal_targets')} pt
@@ -302,12 +201,7 @@ async function selectPrincipalTargets(
   return rows.map(principalView);
 }
 
-async function replacePrincipalTargets(
-  env: CentralEnv,
-  q: SqlQueryable,
-  id: string,
-  targets: readonly CentralPrincipalTarget[],
-): Promise<void> {
+async function replacePrincipalTargets(env: CentralEnv, q: SqlQueryable, id: string, targets: readonly CentralPrincipalTarget[]): Promise<void> {
   await q.query(`DELETE FROM ${tbl(env, 'central_template_principal_targets')} WHERE template_id = $1::uuid`, [id]);
   if (targets.length === 0) return;
   await q.query(
@@ -317,18 +211,9 @@ async function replacePrincipalTargets(
   );
 }
 
-/**
- * A role/group target that is NEWLY added must be an active entry of the catalogue, and is only
- * possible in claims mode. A target that was already there may have been deactivated since; keeping
- * it is fine (it just stops matching anybody).
- */
-async function assertPrincipalTargetsAllowed(
-  env: CentralEnv,
-  q: SqlQueryable,
-  added: readonly CentralPrincipalTarget[],
-): Promise<void> {
+/** NEWLY added role/group targets: claims mode only, and active catalogue entries (a kept one may be inactive). */
+async function assertPrincipalTargetsAllowed(env: CentralEnv, q: SqlQueryable, added: readonly CentralPrincipalTarget[]): Promise<void> {
   if (added.length === 0) return;
-  // Outside claims mode nobody holds a role or group from a login claim, so a target would be silent.
   if (sourceOf(env) !== 'claims') {
     throw new ConflictError(
       'Roller og grupper kan kun vælges, når rollerne kommer fra brugernes login (ACCESS_SOURCE=claims)',
@@ -346,23 +231,13 @@ async function assertPrincipalTargetsAllowed(
   }
 }
 
-/** Every write needs template.manage; checked here too, so the service fails closed without the route guard. */
+/** Checked here too, so the service fails closed without the route guard. */
 function assertManager(principal: Principal): void {
   if (!hasCapability(principal, 'template.manage')) throw new ForbiddenError('Du har ikke adgang til centrale skabeloner');
 }
 
-/**
- * Loads a template the principal may manage, or throws NotFound: unknown or ill-formed id, no
- * template.manage, or another person's template for a manager without template.manage_all.
- * With `lock` the row is locked FOR UPDATE (writers).
- */
-async function loadManageable(
-  env: CentralEnv,
-  q: SqlQueryable,
-  principal: Principal,
-  id: string,
-  lock: boolean,
-): Promise<TemplateRow> {
+/** A template the principal may manage (FOR UPDATE with `lock`), else NotFound. */
+async function loadManageable(env: CentralEnv, q: SqlQueryable, principal: Principal, id: string, lock: boolean): Promise<TemplateRow> {
   if (!isUuid(id) || !hasCapability(principal, 'template.manage')) throw new NotFoundError(NOT_FOUND);
   const row = await selectRow(env, q, id.toLowerCase(), lock);
   if (!row) throw new NotFoundError(NOT_FOUND);
@@ -372,7 +247,7 @@ async function loadManageable(
   return row;
 }
 
-/** Every target must be an existing org unit (any unit: whoever manages a template chooses its audience). */
+/** Every target must be an existing org unit. */
 async function assertTargetsExist(env: CentralEnv, q: SqlQueryable, targets: readonly CentralTarget[]): Promise<void> {
   if (targets.length === 0) return;
   // FOR SHARE: a concurrent deleteOrgUnit (FOR UPDATE) waits for us instead of racing the targets FK.
@@ -416,24 +291,14 @@ async function appendVersion(env: CentralEnv, q: SqlQueryable, v: VersionInsert)
     `INSERT INTO ${tbl(env, 'central_template_versions')}
        (template_id, version, change_type, change_note, changed_by_user_id, changed_by_name, content, targets, principal_targets)
      VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb)`,
-    [
-      v.templateId,
-      v.version,
-      v.changeType,
-      v.changeNote,
-      v.actor.userId,
-      name,
-      JSON.stringify(v.content),
-      JSON.stringify(sortTargets(v.targets)),
-      JSON.stringify(sortPrincipal(v.principalTargets)),
-    ],
+    [v.templateId, v.version, v.changeType, v.changeNote, v.actor.userId, name,
+      JSON.stringify(v.content), JSON.stringify(sortTargets(v.targets)), JSON.stringify(sortPrincipal(v.principalTargets))],
   );
 }
 
-/** Audit row on the SAME transaction: throws on failure, so the whole change rolls back. */
-async function audit<T extends EventType>(env: CentralEnv, tx: SqlQueryable, event: AuditEventOf<T>): Promise<void> {
-  await recordEvent(event, { tx, table: tbl(env, 'audit_events') });
-}
+/** On the SAME transaction: throws on failure, so the whole change rolls back. */
+const audit = async <T extends EventType>(env: CentralEnv, tx: SqlQueryable, event: AuditEventOf<T>) =>
+  void (await recordEvent(event, { tx, table: tbl(env, 'audit_events') }));
 
 async function reload(env: CentralEnv, q: SqlQueryable, id: string): Promise<CentralTemplateAdmin> {
   const row = await selectRow(env, q, id, false);
@@ -443,24 +308,10 @@ async function reload(env: CentralEnv, q: SqlQueryable, id: string): Promise<Cen
 
 // ─── Create ────────────────────────────────────────────────────────────────
 
-export async function createCentralTemplate(
-  principal: Principal,
-  input: z.output<typeof createCentralTemplateSchema>,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateAdmin> {
-  const targets = sortTargets(input.targets);
-  const principalTargets = sortPrincipal(input.principalTargets);
-  const content: CentralTemplateContent = {
-    name: input.name,
-    description: input.description,
-    prompt: input.prompt,
-    includeDeltagere: input.includeDeltagere,
-    includeBeslutningspunkter: input.includeBeslutningspunkter,
-    includeDagsorden: input.includeDagsorden,
-    includeDato: input.includeDato,
-    allowUserInstruction: input.allowUserInstruction,
-    allowToggleOverrides: input.allowToggleOverrides,
-  };
+export async function createCentralTemplate(principal: Principal, input: z.output<typeof createCentralTemplateSchema>, env: CentralEnv = defaultCentralEnv()): Promise<CentralTemplateAdmin> {
+  const { targets: rawTargets, principalTargets: rawPrincipal, changeNote, ...content } = input;
+  const targets = sortTargets(rawTargets);
+  const principalTargets = sortPrincipal(rawPrincipal);
 
   return inTx(env, async (tx) => {
     assertManager(principal);
@@ -469,42 +320,21 @@ export async function createCentralTemplate(
 
     const inserted = await tx.query<{ id: string }>(
       `INSERT INTO ${tbl(env, 'central_templates')}
-         (created_by_user_id, name, description, prompt,
-          include_deltagere, include_beslutningspunkter, include_dagsorden, include_dato,
-          allow_user_instruction, allow_toggle_overrides, status, current_version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', 1)
+         (created_by_user_id, ${CENTRAL_CONTENT_FIELDS.map(column).join(', ')}, status, current_version)
+       VALUES ($1, ${CENTRAL_CONTENT_FIELDS.map((_, i) => `$${i + 2}`).join(', ')}, 'active', 1)
        RETURNING id`,
-      [
-        principal.userId,
-        content.name,
-        content.description,
-        content.prompt,
-        content.includeDeltagere,
-        content.includeBeslutningspunkter,
-        content.includeDagsorden,
-        content.includeDato,
-        content.allowUserInstruction,
-        content.allowToggleOverrides,
-      ],
+      [principal.userId, ...CENTRAL_CONTENT_FIELDS.map((f) => content[f])],
     );
     const id = inserted.rows[0].id;
 
     await replaceTargets(env, tx, id, targets);
     await replacePrincipalTargets(env, tx, id, principalTargets);
     await appendVersion(env, tx, {
-      templateId: id,
-      version: 1,
-      changeType: 'create',
-      changeNote: input.changeNote,
-      actor: principal,
-      content,
-      targets,
+      templateId: id, version: 1, changeType: 'create', changeNote, actor: principal, content, targets,
       principalTargets: snapshotOf(await selectPrincipalTargets(env, tx, id, false)),
     });
     await audit(env, tx, {
-      type: 'central_template.create',
-      actorUserId: principal.userId,
-      entityId: id,
+      type: 'central_template.create', actorUserId: principal.userId, entityId: id,
       details: { version: 1, targetCount: targets.length, principalTargetCount: principalTargets.length },
     });
     return reload(env, tx, id);
@@ -513,12 +343,7 @@ export async function createCentralTemplate(
 
 // ─── Update (content and/or targets) ───────────────────────────────────────
 
-export async function updateCentralTemplate(
-  principal: Principal,
-  id: string,
-  input: z.output<typeof updateCentralTemplateSchema>,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateAdmin> {
+export async function updateCentralTemplate(principal: Principal, id: string, input: z.output<typeof updateCentralTemplateSchema>, env: CentralEnv = defaultCentralEnv()): Promise<CentralTemplateAdmin> {
   return inTx(env, async (tx) => {
     const row = await loadManageable(env, tx, principal, id, true);
     if (row.current_version !== input.baseVersion) throw new VersionConflictError(row.current_version);
@@ -552,9 +377,8 @@ export async function updateCentralTemplate(
     const params: unknown[] = [row.id, row.current_version];
     const sets = changedFields.map((f) => {
       params.push(next[f]);
-      return `${COLUMN[f]} = $${params.length}`;
+      return `${column(f)} = $${params.length}`;
     });
-    // The row is locked, so the version filter always matches; a miss means the lock was violated.
     const updated = await tx.query<{ current_version: number }>(
       `UPDATE ${tbl(env, 'central_templates')}
           SET ${[...sets, 'current_version = current_version + 1', 'updated_at = now()'].join(', ')}
@@ -570,38 +394,13 @@ export async function updateCentralTemplate(
 
     const retargetOnly = changedFields.length === 0;
     await appendVersion(env, tx, {
-      templateId: row.id,
-      version: newVersion,
-      changeType: retargetOnly ? 'retarget' : 'update',
-      changeNote: input.changeNote,
-      actor: principal,
-      content: next,
-      targets: nextTargets,
-      principalTargets: principalSnapshot,
+      templateId: row.id, version: newVersion, changeType: retargetOnly ? 'retarget' : 'update', changeNote: input.changeNote,
+      actor: principal, content: next, targets: nextTargets, principalTargets: principalSnapshot,
     });
-    await audit(
-      env,
-      tx,
-      retargetOnly
-        ? {
-            type: 'central_template.retarget',
-            actorUserId: principal.userId,
-            entityId: row.id,
-            details: { version: newVersion, targetCount: nextTargets.length, principalTargetCount: nextPrincipal.length },
-          }
-        : {
-            type: 'central_template.update',
-            actorUserId: principal.userId,
-            entityId: row.id,
-            details: {
-              version: newVersion,
-              changedFields: [
-                ...changedFields,
-                ...(targetsChanged ? (['targets'] as const) : []),
-                ...(principalChanged ? (['principalTargets'] as const) : []),
-              ],
-            },
-          },
+    const changed = [...changedFields, ...(targetsChanged ? (['targets'] as const) : []), ...(principalChanged ? (['principalTargets'] as const) : [])];
+    await audit(env, tx, retargetOnly
+        ? { type: 'central_template.retarget', actorUserId: principal.userId, entityId: row.id, details: { version: newVersion, targetCount: nextTargets.length, principalTargetCount: nextPrincipal.length } }
+        : { type: 'central_template.update', actorUserId: principal.userId, entityId: row.id, details: { version: newVersion, changedFields: changed } },
     );
     return reload(env, tx, row.id);
   }, { principal, entityId: id });
@@ -609,13 +408,7 @@ export async function updateCentralTemplate(
 
 // ─── Archive / restore ─────────────────────────────────────────────────────
 
-async function changeStatus(
-  principal: Principal,
-  id: string,
-  input: z.output<typeof centralStateChangeSchema>,
-  to: CentralStatus,
-  env: CentralEnv,
-): Promise<CentralTemplateAdmin> {
+async function changeStatus(principal: Principal, id: string, input: StateInput, to: CentralStatus, env: CentralEnv): Promise<CentralTemplateAdmin> {
   const archiving = to === 'archived';
 
   return inTx(env, async (tx) => {
@@ -640,66 +433,32 @@ async function changeStatus(
     const targets = await selectTargets(env, tx, row.id);
     const principalTargets = await selectPrincipalTargets(env, tx, row.id, false);
     await appendVersion(env, tx, {
-      templateId: row.id,
-      version: newVersion,
-      changeType: archiving ? 'archive' : 'restore',
-      changeNote: input.changeNote,
-      actor: principal,
-      content: contentOf(row),
-      targets,
-      principalTargets: snapshotOf(principalTargets),
+      templateId: row.id, version: newVersion, changeType: archiving ? 'archive' : 'restore', changeNote: input.changeNote,
+      actor: principal, content: contentOf(row), targets, principalTargets: snapshotOf(principalTargets),
     });
     await audit(env, tx, {
-      type: archiving ? 'central_template.archive' : 'central_template.restore',
-      actorUserId: principal.userId,
-      entityId: row.id,
-      details: { version: newVersion },
+      type: archiving ? 'central_template.archive' : 'central_template.restore', actorUserId: principal.userId, entityId: row.id, details: { version: newVersion },
     });
     return reload(env, tx, row.id);
   }, { principal, entityId: id });
 }
 
-export const archiveCentralTemplate = (
-  principal: Principal,
-  id: string,
-  input: z.output<typeof centralStateChangeSchema>,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateAdmin> => changeStatus(principal, id, input, 'archived', env);
-
-export const restoreCentralTemplate = (
-  principal: Principal,
-  id: string,
-  input: z.output<typeof centralStateChangeSchema>,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateAdmin> => changeStatus(principal, id, input, 'active', env);
+type StateInput = z.output<typeof centralStateChangeSchema>;
+export const archiveCentralTemplate = (principal: Principal, id: string, input: StateInput, env = defaultCentralEnv()) =>
+  changeStatus(principal, id, input, 'archived', env);
+export const restoreCentralTemplate = (principal: Principal, id: string, input: StateInput, env = defaultCentralEnv()) =>
+  changeStatus(principal, id, input, 'active', env);
 
 // ─── Reads ─────────────────────────────────────────────────────────────────
 
-/**
- * The templates the caller manages: the ones they created, or every template with
- * template.manage_all. Default filter: active only.
- */
-export async function listManageableTemplates(
-  principal: Principal,
-  opts: { status?: CentralStatusFilter } = {},
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateListItem[]> {
+/** The templates the caller manages (own, or all with template.manage_all); active only by default. */
+export async function listManageableTemplates(principal: Principal, opts: { status?: CentralStatusFilter } = {}, env: CentralEnv = defaultCentralEnv()): Promise<CentralTemplateListItem[]> {
   const q = env.runner;
   if (!hasCapability(principal, 'template.manage')) return [];
   const all = hasCapability(principal, 'template.manage_all');
 
   const status = opts.status ?? 'active';
-  const { rows } = await q.query<{
-    id: string;
-    name: string;
-    description: string;
-    status: string;
-    current_version: number;
-    updated_at: Date | string;
-    created_by_name: string | null;
-    last_edited_by_name: string | null;
-    last_edited_at: Date | string | null;
-  }>(
+  const { rows } = await q.query<TemplateRow>(
     `SELECT ct.id, ct.name, ct.description, ct.status, ct.current_version, ct.updated_at,
             v1.changed_by_name AS created_by_name,
             vc.changed_by_name AS last_edited_by_name, vc.changed_at AS last_edited_at
@@ -715,17 +474,14 @@ export async function listManageableTemplates(
   const ids = rows.map((r) => r.id);
   const orgTargets = new Map<string, CentralTarget[]>();
   const principalTargets = new Map<string, CentralPrincipalTargetView[]>();
+  const add = <T>(m: Map<string, T[]>, key: string, v: T) => m.set(key, [...(m.get(key) ?? []), v]);
   if (ids.length > 0) {
     const org = await q.query<{ template_id: string; org_unit_uuid: string; include_descendants: boolean }>(
       `SELECT template_id, org_unit_uuid, include_descendants FROM ${tbl(env, 'central_template_targets')}
         WHERE template_id = ANY($1::uuid[]) ORDER BY org_unit_uuid`,
       [ids],
     );
-    for (const t of org.rows) {
-      const list = orgTargets.get(t.template_id) ?? [];
-      list.push({ orgUnitUuid: t.org_unit_uuid, includeDescendants: t.include_descendants });
-      orgTargets.set(t.template_id, list);
-    }
+    for (const t of org.rows) add(orgTargets, t.template_id, { orgUnitUuid: t.org_unit_uuid, includeDescendants: t.include_descendants });
     const pr = await q.query<PrincipalRow & { template_id: string }>(
       `SELECT pt.template_id, pt.kind, pt.identifier, er.name, er.active, ${holdersSql(env, 'pt', '$2')} AS holders
          FROM ${tbl(env, 'central_template_principal_targets')} pt
@@ -733,56 +489,22 @@ export async function listManageableTemplates(
         WHERE pt.template_id = ANY($1::uuid[]) ORDER BY pt.kind, pt.identifier`,
       [ids, claimsMaxOf(env)],
     );
-    for (const t of pr.rows) {
-      const list = principalTargets.get(t.template_id) ?? [];
-      list.push(principalView(t));
-      principalTargets.set(t.template_id, list);
-    }
+    for (const t of pr.rows) add(principalTargets, t.template_id, principalView(t));
   }
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    description: r.description,
-    status: r.status as CentralStatus,
-    currentVersion: r.current_version,
-    targets: orgTargets.get(r.id) ?? [],
-    principalTargets: principalTargets.get(r.id) ?? [],
-    updatedAt: iso(r.updated_at),
-    createdByName: r.created_by_name ?? null,
-    lastEditedByName: r.last_edited_by_name ?? null,
-    lastEditedAt: iso(r.last_edited_at ?? r.updated_at),
-  }));
+  return rows.map((r) => summaryOf(r, orgTargets.get(r.id) ?? [], principalTargets.get(r.id) ?? []));
 }
 
-export async function getManageableTemplate(
-  principal: Principal,
-  id: string,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateAdmin> {
+export async function getManageableTemplate(principal: Principal, id: string, env: CentralEnv = defaultCentralEnv()): Promise<CentralTemplateAdmin> {
   const row = await loadManageable(env, env.runner, principal, id, false);
-  return adminView(
-    row,
-    await selectTargets(env, env.runner, row.id),
-    await selectPrincipalTargets(env, env.runner, row.id, true),
-  );
+  return adminView(row, await selectTargets(env, env.runner, row.id), await selectPrincipalTargets(env, env.runner, row.id, true));
 }
 
 /** The changelog, newest first. Same rule as the template itself. */
-export async function listVersions(
-  principal: Principal,
-  id: string,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralTemplateVersion[]> {
+export async function listVersions(principal: Principal, id: string, env: CentralEnv = defaultCentralEnv()): Promise<CentralTemplateVersion[]> {
   const row = await loadManageable(env, env.runner, principal, id, false);
   const { rows } = await env.runner.query<{
-    version: number;
-    change_type: string;
-    change_note: string;
-    changed_by_name: string | null;
-    changed_at: Date | string;
-    content: CentralTemplateContent;
-    targets: CentralTarget[];
-    principal_targets: CentralPrincipalTargetSnapshot[] | null;
+    version: number; change_type: string; change_note: string; changed_by_name: string | null; changed_at: Date | string;
+    content: CentralTemplateContent; targets: CentralTarget[]; principal_targets: CentralPrincipalTargetSnapshot[] | null;
   }>(
     `SELECT version, change_type, change_note, changed_by_name, changed_at, content, targets, principal_targets
        FROM ${tbl(env, 'central_template_versions')}
@@ -791,55 +513,27 @@ export async function listVersions(
     [row.id],
   );
   return rows.map((r) => ({
-    version: r.version,
-    changeType: r.change_type as CentralChangeType,
-    changeNote: r.change_note,
-    changedByName: r.changed_by_name ?? null,
-    changedAt: iso(r.changed_at),
-    content: r.content,
-    targets: r.targets,
-    principalTargets: r.principal_targets ?? [],
+    version: r.version, changeType: r.change_type as CentralChangeType, changeNote: r.change_note, changedByName: r.changed_by_name ?? null,
+    changedAt: iso(r.changed_at), content: r.content, targets: r.targets, principalTargets: r.principal_targets ?? [],
   }));
 }
 
 /** Every org unit, for the audience picker: whoever manages a template may make it available to any unit. */
-export async function listAudienceOrgUnits(
-  principal: Principal,
-  env: CentralEnv = defaultCentralEnv(),
-): Promise<CentralScopeOrgUnit[]> {
+export async function listAudienceOrgUnits(principal: Principal, env: CentralEnv = defaultCentralEnv()): Promise<CentralScopeOrgUnit[]> {
   if (!hasCapability(principal, 'template.manage')) return [];
   const { rows } = await env.runner.query<{ uuid: string; name: string; parent_uuid: string | null }>(
     `SELECT uuid, name, parent_uuid FROM ${tbl(env, 'org_units')} ORDER BY lower(name), uuid`,
     [],
   );
   const known = new Set(rows.map((r) => r.uuid));
-  return rows.map((r) => ({
-    uuid: r.uuid,
-    name: r.name,
-    parentUuid: r.parent_uuid !== null && known.has(r.parent_uuid) ? r.parent_uuid : null,
-  }));
+  return rows.map((r) => ({ uuid: r.uuid, name: r.name, parentUuid: r.parent_uuid !== null && known.has(r.parent_uuid) ? r.parent_uuid : null }));
 }
 
-/**
- * The role/group catalogue as the target picker needs it: every entry (inactive ones too, so a
- * target that was withdrawn from the catalogue can still be named), both sources merged. Names and
- * identifiers only. Callers must hold template.manage; whether the caller may actually USE it for
- * targeting (claims mode only) is the caller's `canTarget`.
- */
-export async function listCatalogue(env: CentralEnv = defaultCentralEnv()): Promise<{
-  entries: CentralCatalogueEntry[];
-  lastRefreshedAt: string | null;
-}> {
+/** The whole role/group catalogue for the picker (inactive entries too), names and identifiers only; callers hold template.manage. */
+export async function listCatalogue(env: CentralEnv = defaultCentralEnv()): Promise<{ entries: CentralCatalogueEntry[]; lastRefreshedAt: string | null }> {
   const { rows } = await env.runner.query<{
-    kind: string;
-    identifier: string;
-    name: string;
-    source: string;
-    active: boolean;
-    synced_at: Date | string;
-    holders: number;
+    kind: string; identifier: string; name: string; source: string; active: boolean; synced_at: Date | string; holders: number;
   }>(
-    // The holders of every entry in ONE grouped pass over the claim rows (not a count per entry).
     `WITH held AS (
        SELECT ur.kind, ur.identifier, count(*)::int AS holders
          FROM ${tbl(env, 'user_external_roles')} ur
@@ -855,12 +549,8 @@ export async function listCatalogue(env: CentralEnv = defaultCentralEnv()): Prom
   const refreshed = rows.filter((r) => r.source === 'rollekatalog').map((r) => iso(r.synced_at));
   return {
     entries: rows.map((r) => ({
-      kind: r.kind as CentralCatalogueEntry['kind'],
-      identifier: r.identifier,
-      name: r.name,
-      source: r.source as CentralCatalogueEntry['source'],
-      active: r.active,
-      holders: Number(r.holders ?? 0),
+      kind: r.kind as CentralCatalogueEntry['kind'], identifier: r.identifier, name: r.name,
+      source: r.source as CentralCatalogueEntry['source'], active: r.active, holders: Number(r.holders ?? 0),
     })),
     lastRefreshedAt: refreshed.length > 0 ? refreshed.reduce((a, b) => (a > b ? a : b)) : null,
   };

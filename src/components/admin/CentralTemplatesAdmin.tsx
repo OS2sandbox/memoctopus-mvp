@@ -3,25 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import { Label } from '@/components/ui/label';
 import { Select } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableEmptyRow, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useMe } from '@/lib/hooks/use-me';
-import type {
-  CentralCatalogueEntry,
-  CentralScopeOrgUnit,
-  CentralTemplateAdmin,
-  CentralTemplateListItem,
-} from '@/lib/skabeloner/central-types';
+import type { CentralCatalogueEntry, CentralScopeOrgUnit, CentralTemplateAdmin, CentralTemplateListItem } from '@/lib/skabeloner/central-types';
 import { apiRequest } from './api';
 import { AdminPage } from './AdminPage';
 import { CentralTemplateEditor } from './CentralTemplateEditor';
@@ -50,13 +38,7 @@ export function CentralTemplatesAdmin() {
   const [catalogue, setCatalogue] = useState<CentralCatalogueEntry[]>([]);
   // From the catalogue endpoint: can roles and groups be targeted (claims mode), and may this caller
   // refresh the catalogue from Rollekatalog.
-  const [catalogueInfo, setCatalogueInfo] = useState({
-    canTarget: false,
-    reason: null as 'needs_claims' | null,
-    source: null as SharingSource | null,
-    canRefresh: false,
-    lastRefreshedAt: null as string | null,
-  });
+  const [catalogueInfo, setCatalogueInfo] = useState({ canTarget: false, reason: null as 'needs_claims' | null, source: null as SharingSource | null, canRefresh: false });
   // false when the catalogue request failed: the editor then shows each target's server-side state.
   const [catalogueLoaded, setCatalogueLoaded] = useState(true);
   // Set by a refresh that aborted on the removal threshold: the manager may confirm and force it.
@@ -71,8 +53,7 @@ export function CentralTemplatesAdmin() {
   const [stateChange, setStateChange] = useState<{ template: CentralTemplateListItem; mode: StateChange } | null>(null);
   const [history, setHistory] = useState<CentralTemplateListItem | null>(null);
 
-  // Only the newest request may write state, so switching the filter quickly cannot
-  // leave the list of the previous filter on screen.
+  // Only the newest request may write state (a quick filter switch cannot leave the old list on screen).
   const requestSeq = useRef(0);
   const catalogueSeq = useRef(0);
 
@@ -92,41 +73,27 @@ export function CentralTemplatesAdmin() {
     else setLoadError((prev) => prev ?? scope.message);
     setLoading(false);
   }, [filter]);
-  useEffect(() => {
-    loadList();
-  }, [loadList]);
+  useEffect(() => void loadList(), [loadList]);
 
   // On mount, after a catalogue refresh and whenever the editor opens (so holder counts are current).
   const loadCatalogue = useCallback(async () => {
     const seq = ++catalogueSeq.current;
     const roles = await apiRequest<{
-      roles: CentralCatalogueEntry[];
-      canTarget: boolean;
-      reason?: 'needs_claims' | null;
-      source?: SharingSource | null;
-      canRefresh: boolean;
-      lastRefreshedAt: string | null;
+      roles: CentralCatalogueEntry[]; canTarget: boolean; reason?: 'needs_claims' | null; source?: SharingSource | null; canRefresh: boolean;
     }>('/api/admin/central-templates/roles');
     if (seq !== catalogueSeq.current) return;
     if (roles.ok) {
       setCatalogue(roles.data.roles);
       setCatalogueLoaded(true);
       setCatalogueError(null);
-      setCatalogueInfo({
-        canTarget: roles.data.canTarget,
-        reason: roles.data.reason ?? null,
-        source: roles.data.source ?? null,
-        canRefresh: roles.data.canRefresh,
-        lastRefreshedAt: roles.data.lastRefreshedAt,
-      });
+      const d = roles.data;
+      setCatalogueInfo({ canTarget: d.canTarget, reason: d.reason ?? null, source: d.source ?? null, canRefresh: d.canRefresh });
     } else {
       setCatalogueLoaded(false);
       setCatalogueError(roles.message);
     }
   }, []);
-  useEffect(() => {
-    loadCatalogue();
-  }, [loadCatalogue]);
+  useEffect(() => void loadCatalogue(), [loadCatalogue]);
 
   const retry = () => {
     loadList();
@@ -265,38 +232,18 @@ export function CentralTemplatesAdmin() {
                   <TableCell>
                     <div className="flex flex-wrap gap-2">
                       {canManage && t.status === 'active' && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          aria-label={`Rediger ${t.name}`}
-                          onClick={() => openEditor(t)}
-                        >
-                          Rediger
-                        </Button>
+                        <Button type="button" size="sm" variant="outline" aria-label={`Rediger ${t.name}`} onClick={() => openEditor(t)}>Rediger</Button>
                       )}
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        aria-label={`Historik for ${t.name}`}
-                        onClick={() => setHistory(t)}
-                      >
-                        Historik
-                      </Button>
-                      {canManage && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={t.status === 'active' ? 'danger-ghost' : 'outline'}
-                          aria-label={`${t.status === 'active' ? 'Arkivér (fjerner for alle)' : 'Gendan'} ${t.name}`}
-                          onClick={() =>
-                            setStateChange({ template: t, mode: t.status === 'active' ? 'archive' : 'restore' })
-                          }
-                        >
-                          {t.status === 'active' ? 'Arkivér (fjerner for alle)' : 'Gendan'}
-                        </Button>
-                      )}
+                      <Button type="button" size="sm" variant="outline" aria-label={`Historik for ${t.name}`} onClick={() => setHistory(t)}>Historik</Button>
+                      {canManage && (() => {
+                        const active = t.status === 'active';
+                        const label = active ? 'Arkivér (fjerner for alle)' : 'Gendan';
+                        return (
+                          <Button type="button" size="sm" variant={active ? 'danger-ghost' : 'outline'} aria-label={`${label} ${t.name}`} onClick={() => setStateChange({ template: t, mode: active ? 'archive' : 'restore' })}>
+                            {label}
+                          </Button>
+                        );
+                      })()}
                     </div>
                   </TableCell>
                 </TableRow>
@@ -364,15 +311,7 @@ export function CentralTemplatesAdmin() {
 }
 
 /** Who the template is made available to, by name: roles, groups and units, a few shown and "+N" for the rest. */
-function Audience({
-  template,
-  unitName,
-  source,
-}: {
-  template: CentralTemplateListItem;
-  unitName: (uuid: string) => string;
-  source: SharingSource | null;
-}) {
+function Audience({ template, unitName, source }: { template: CentralTemplateListItem; unitName: (uuid: string) => string; source: SharingSource | null }) {
   const { shown, more } = truncateAudience(audienceEntries(template, unitName));
   if (shown.length === 0) {
     const hint = emptyAudienceHint(source);
