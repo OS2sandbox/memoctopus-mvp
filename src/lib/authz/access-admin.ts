@@ -1,13 +1,7 @@
-// Service layer of the LOCAL access provider: the only code that mutates the
-// central access tables on behalf of an admin. Every mutation runs in one
-// transaction. Rights and organisation changes are deliberately NOT audited (the
-// audit log records what people did with meetings, templates and the app, not who
-// holds which role); denials are still recorded by the guards.
-//
-// Raw, public.-qualified SQL through the SqlRunner seam (same as bootstrap.ts),
-// not Drizzle builders: the guard logic below depends on FOR UPDATE / FOR SHARE
-// and advisory locks, and the unit tests fake the runner while the *.pg.test.ts
-// lane runs the same code against a real Postgres.
+// Service layer of the LOCAL access provider: the only code that mutates the central
+// access tables for an admin, each mutation in one transaction. Rights and organisation
+// changes are deliberately NOT audited (only denials are, by the guards). Raw SQL through
+// the SqlRunner seam because the guards depend on row and advisory locks.
 import { ADMIN_LOCK_NAME, ADMIN_ROLE, USABLE_LOCAL_ADMIN_SQL, activeSql } from './admin-sql';
 import { ConflictError, NotFoundError, ReadOnlyModeError, ValidationError } from './access-errors';
 import { isRoleKey } from './capabilities';
@@ -21,8 +15,6 @@ const ORG_TREE_LOCK = 'referat:org-tree';
 
 const MAX_MEMBERS = 1000;
 const MAX_NAME_LENGTH = 200;
-
-// ─── Views (the only shapes that leave this module) ────────────────────────
 
 interface AssignmentView {
   id: string;
@@ -58,13 +50,7 @@ interface OrgUnitMemberView {
   email: string | null;
 }
 
-// ─── Helpers ───────────────────────────────────────────────────────────────
-
-/**
- * Defence in depth: the routes check this first, but the service must not rely on its callers.
- * The in-app administration is only available in local mode AND while the kill switch
- * ACCESS_LOCAL_ADMIN is not off; anything else is a 409 that says who owns the roles.
- */
+/** Defence in depth (the routes check first): a 409 that says who owns the roles. */
 function assertLocalMode(): void {
   if (!localAdminEnabled()) throw new ReadOnlyModeError(accessSource());
 }
@@ -94,16 +80,13 @@ function assertLocalRow(source: unknown, message: string): void {
   if (source !== 'local') throw new ConflictError(message, 'not_local');
 }
 
-// ─── Pure validation ───────────────────────────────────────────────────────
-
 interface GrantShape {
   roleKey: string;
   startDate: Date | null;
   stopDate: Date | null;
 }
 
-/** Role/date rules. */
-export function validateGrantShape(input: GrantShape): RoleKey {
+function validateGrantShape(input: GrantShape): RoleKey {
   const { roleKey, startDate, stopDate } = input;
   if (!isRoleKey(roleKey)) throw new ValidationError('Ukendt rolle', 'unknown_role');
 
@@ -115,8 +98,6 @@ export function validateGrantShape(input: GrantShape): RoleKey {
   }
   return roleKey;
 }
-
-// ─── Users and roles ───────────────────────────────────────────────────────
 
 interface ListUsersOptions {
   /** Case-insensitive substring of name or email. */
@@ -200,11 +181,7 @@ async function assignmentView(tx: SqlQueryable, id: string): Promise<AssignmentV
   return toAssignmentView(rows[0]);
 }
 
-/**
- * Directory rows for app users, created (source 'local') where missing. This is
- * the ONLY way local mode ties a role to a person: directly via app_user_id,
- * never by matching on email.
- */
+/** Directory rows for app users, created where missing: local mode links via app_user_id only, never by email. */
 async function ensureDirectoryUsers(
   tx: SqlQueryable,
   appUserIds: string[],
@@ -275,9 +252,7 @@ export async function revokeAssignment(
   const assignmentId = id.toLowerCase();
 
   await inTx(runner, async (tx) => {
-    // The lock comes first, so every later statement (fresh READ COMMITTED
-    // snapshot) sees the other revoke's committed delete. Without it two admins
-    // revoking each other both count "one other admin left" and both succeed.
+    // Lock first, so the count below sees a concurrent revoke's committed delete.
     await advisoryLock(tx, ADMIN_LOCK_NAME);
 
     const found = await tx.query<Record<string, unknown>>(
@@ -294,10 +269,6 @@ export async function revokeAssignment(
     assertLocalRow(row.source, 'Rolletildelingen styres af Rollekatalog og kan ikke fjernes her');
 
     if (row.role_key === ADMIN_ROLE && row.active === true) {
-      // Same definition of "usable administrator" as the bootstrap check
-      // (admin-sql.ts): that is the set that can still reach this UI after the
-      // revoke. A synced admin may vanish with the next sync, and a local one
-      // with a stop_date lapses, so neither makes the last permanent one expendable.
       const others = await tx.query<{ n: number }>(
         `SELECT count(*)::int AS n
            FROM public.role_assignments ra
@@ -320,8 +291,6 @@ export async function revokeAssignment(
   });
 }
 
-// ─── Organisation ──────────────────────────────────────────────────────────
-
 function cleanName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) throw new ValidationError('Navn er påkrævet', 'name_required');
@@ -329,40 +298,25 @@ function cleanName(name: string): string {
   return trimmed;
 }
 
-function orgUnitView(r: Record<string, unknown>, memberCount = 0): OrgUnitView {
+function orgUnitView(r: Record<string, unknown>): OrgUnitView {
   return {
     uuid: String(r.uuid),
     name: String(r.name),
     parentUuid: (r.parent_uuid as string | null) ?? null,
     source: String(r.source),
-    memberCount: typeof r.member_count === 'number' ? r.member_count : memberCount,
+    memberCount: typeof r.member_count === 'number' ? r.member_count : 0,
   };
 }
 
-/**
- * Flat list, tree-friendly (each row names its parent). With `uuids` only those
- * units are returned and a parent outside that set is hidden (parentUuid null),
- * so a scoped reader learns nothing about units above its scope.
- */
-export async function listOrgUnits(
-  opts: { uuids?: readonly string[] } = {},
-  runner: SqlRunner = defaultRunner(),
-): Promise<OrgUnitView[]> {
-  if (opts.uuids && opts.uuids.length === 0) return [];
-  const restrict = opts.uuids ? 'WHERE o.uuid = ANY($1::uuid[])' : '';
+/** Flat list, tree-friendly (each row names its parent). */
+export async function listOrgUnits(runner: SqlRunner = defaultRunner()): Promise<OrgUnitView[]> {
   const { rows } = await runner.query<Record<string, unknown>>(
     `SELECT o.uuid, o.name, o.parent_uuid, o.source,
             (SELECT count(*)::int FROM public.org_unit_members m WHERE m.org_unit_uuid = o.uuid) AS member_count
-       FROM public.org_units o ${restrict}
+       FROM public.org_units o
       ORDER BY lower(o.name), o.uuid`,
-    opts.uuids ? [[...opts.uuids].filter(isUuid)] : [],
   );
-  const visible = new Set(rows.map((r) => String(r.uuid)));
-  return rows.map((r) => {
-    const view = orgUnitView(r);
-    if (opts.uuids && view.parentUuid !== null && !visible.has(view.parentUuid)) view.parentUuid = null;
-    return view;
-  });
+  return rows.map(orgUnitView);
 }
 
 export async function createOrgUnit(
@@ -385,8 +339,7 @@ export async function createOrgUnit(
        RETURNING uuid, name, parent_uuid, source`,
       [name, parent],
     );
-    const view = orgUnitView(rows[0]);
-    return view;
+    return orgUnitView(rows[0]);
   });
 }
 
@@ -422,12 +375,8 @@ export async function updateOrgUnit(
     if (parentChanged && parent !== null && parent !== undefined) {
       const p = await tx.query('SELECT 1 FROM public.org_units WHERE uuid = $1::uuid FOR SHARE', [parent]);
       if (p.rows.length === 0) throw new NotFoundError('Den overordnede enhed findes ikke', 'parent_not_found');
-      // Cycle prevention: walk UP from the new parent; if this unit is on that
-      // path, the move would close a loop. Deliberately NOT the depth-capped
-      // subtree walk used for scope reads: a cap that is fail-closed there
-      // would be fail-open here (a parent deeper than the cap looks "outside").
-      // UNION (not ALL) over (uuid, parent_uuid) pairs ends the walk even on
-      // data that already contains a cycle.
+      // Cycle check: walk UP from the new parent with no depth cap (a cap would fail open
+      // here); UNION ends the walk even on data that already has a cycle.
       const cyclic = await tx.query(
         `WITH RECURSIVE ancestors(uuid, parent_uuid) AS (
            SELECT uuid, parent_uuid FROM public.org_units WHERE uuid = $1::uuid
@@ -473,8 +422,7 @@ export async function deleteOrgUnit(
   const id = uuid.toLowerCase();
 
   await inTx(runner, async (tx) => {
-    // FOR UPDATE first: concurrent creates under this unit take FOR SHARE
-    // and wait, so the two checks below cannot be invalidated before the DELETE.
+    // FOR UPDATE first: concurrent creates under this unit (FOR SHARE) wait for the DELETE.
     const cur = await tx.query<{ source: string }>(
       'SELECT source FROM public.org_units WHERE uuid = $1::uuid FOR UPDATE',
       [id],
@@ -484,8 +432,7 @@ export async function deleteOrgUnit(
 
     const children = await tx.query('SELECT 1 FROM public.org_units WHERE parent_uuid = $1::uuid LIMIT 1', [id]);
     if (children.rows.length > 0) throw new ConflictError('Enheden har underenheder', 'has_children');
-    // The targets FK CASCADES: deleting the unit would silently drop it from every central template that is
-    // aimed at it, with no version row recording the change. Retarget (or archive) the template first.
+    // The targets FK CASCADES: the unit would silently vanish from its templates' audience.
     const targeted = await tx.query(
       'SELECT 1 FROM public.central_template_targets WHERE org_unit_uuid = $1::uuid LIMIT 1',
       [id],

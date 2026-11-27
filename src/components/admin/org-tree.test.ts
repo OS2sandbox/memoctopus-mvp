@@ -2,68 +2,35 @@ import { describe, it, expect } from 'vitest';
 import { flattenOrgTree, indentedLabel, selfAndDescendants } from './org-tree';
 
 const u = (uuid: string, name: string, parentUuid: string | null = null) => ({ uuid, name, parentUuid });
+const shape = (units: ReturnType<typeof u>[]) => flattenOrgTree(units).map((r) => [r.unit.uuid, r.depth]);
 
 describe('flattenOrgTree', () => {
-  it('orders depth-first with siblings by name', () => {
-    const rows = flattenOrgTree([
-      u('c', 'Skole', 'a'),
-      u('b', 'Børn', 'a'),
-      u('a', 'Kommune'),
-      u('d', 'Børnehave', 'b'),
+  it('orders depth-first with siblings by name; a missing parent makes a root', () => {
+    expect(shape([u('c', 'Skole', 'a'), u('b', 'Børn', 'a'), u('a', 'Kommune'), u('d', 'Børnehave', 'b')])).toEqual([
+      ['a', 0], ['b', 1], ['d', 2], ['c', 1],
     ]);
-    expect(rows.map((r) => [r.unit.uuid, r.depth])).toEqual([
-      ['a', 0],
-      ['b', 1],
-      ['d', 2],
-      ['c', 1],
+    expect(shape([u('x', 'Skjult forælder', 'ghost'), u('y', 'Barn', 'x')])).toEqual([['x', 0], ['y', 1]]);
+  });
+
+  it('terminates on a cycle or self-parent and lists every unit once, at a capped depth', () => {
+    expect(shape([u('a', 'A', 'b'), u('b', 'B', 'a'), u('r', 'Rod'), u('s', 'S', 's')]).map(([id]) => id).sort()).toEqual([
+      'a', 'b', 'r', 's',
     ]);
-  });
-
-  it('treats a unit with a missing parent as a root', () => {
-    const rows = flattenOrgTree([u('x', 'Skjult forælder', 'ghost'), u('y', 'Barn', 'x')]);
-    expect(rows.map((r) => [r.unit.uuid, r.depth])).toEqual([
-      ['x', 0],
-      ['y', 1],
-    ]);
-  });
-
-  it('terminates on a cycle and still lists every unit once', () => {
-    const rows = flattenOrgTree([u('a', 'A', 'b'), u('b', 'B', 'a'), u('r', 'Rod')]);
-    expect(rows.map((r) => r.unit.uuid).sort()).toEqual(['a', 'b', 'r']);
-  });
-
-  it('terminates on a self-parent', () => {
-    const rows = flattenOrgTree([u('a', 'A', 'a')]);
-    expect(rows).toEqual([{ unit: u('a', 'A', 'a'), depth: 0 }]);
-  });
-
-  it('handles an empty list', () => {
-    expect(flattenOrgTree([])).toEqual([]);
-  });
-
-  it('caps the depth of a very deep chain', () => {
-    const units = Array.from({ length: 200 }, (_, i) => u(`n${i}`, `N${i}`, i === 0 ? null : `n${i - 1}`));
-    const rows = flattenOrgTree(units);
+    const chain = Array.from({ length: 200 }, (_, i) => u(`n${i}`, `N${i}`, i === 0 ? null : `n${i - 1}`));
+    const rows = flattenOrgTree(chain);
     expect(rows).toHaveLength(200);
-    expect(Math.max(...rows.map((r) => r.depth))).toBeLessThanOrEqual(64);
+    expect(Math.max(...rows.map((r) => r.depth))).toBe(64);
   });
 });
 
-describe('selfAndDescendants', () => {
-  it('returns the unit and all descendants', () => {
-    const units = [u('a', 'A'), u('b', 'B', 'a'), u('c', 'C', 'b'), u('d', 'D')];
-    expect([...selfAndDescendants(units, 'a')].sort()).toEqual(['a', 'b', 'c']);
+describe('selfAndDescendants / indentedLabel', () => {
+  it('returns the unit and all descendants, terminating on a cycle', () => {
+    expect([...selfAndDescendants([u('a', 'A'), u('b', 'B', 'a'), u('c', 'C', 'b'), u('d', 'D')], 'a')].sort()).toEqual(['a', 'b', 'c']);
+    expect([...selfAndDescendants([u('a', 'A', 'b'), u('b', 'B', 'a')], 'a')].sort()).toEqual(['a', 'b']);
   });
 
-  it('terminates on a cycle', () => {
-    const units = [u('a', 'A', 'b'), u('b', 'B', 'a')];
-    expect([...selfAndDescendants(units, 'a')].sort()).toEqual(['a', 'b']);
-  });
-});
-
-describe('indentedLabel', () => {
-  it('leaves roots as they are and indents children', () => {
+  it('indents children only', () => {
     expect(indentedLabel('Rod', 0)).toBe('Rod');
-    expect(indentedLabel('Barn', 2)).toBe('\u2003\u2003└ Barn');
+    expect(indentedLabel('Barn', 2)).toBe('  └ Barn');
   });
 });

@@ -1,9 +1,6 @@
-// Typed errors of the local access provider. Kept apart from access-admin.ts so
-// route tests can mock the service and still use the real classes.
+// Typed errors of the access services, apart from access-admin.ts so route tests can mock the service.
 
 import type { AccessSource } from './config';
-
-const READ_ONLY_MESSAGE = 'Skrivebeskyttet: roller og organisation styres af Rollekatalog';
 
 /** Why the write was refused, by what owns the roles (or, in local mode, the operator's kill switch). */
 function readOnlyMessage(source?: AccessSource): string {
@@ -13,7 +10,7 @@ function readOnlyMessage(source?: AccessSource): string {
     case 'local':
       return 'Skrivebeskyttet: lokal rolleadministration er slået fra';
     default:
-      return READ_ONLY_MESSAGE;
+      return 'Skrivebeskyttet: roller og organisation styres af Rollekatalog';
   }
 }
 

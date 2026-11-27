@@ -2,16 +2,8 @@
 // server, and bad data (a cycle, a parent that is missing or hidden by scope)
 // must never hang or drop a unit, so every walk is visited-set guarded.
 
-export interface TreeUnit {
-  uuid: string;
-  name: string;
-  parentUuid: string | null;
-}
-
-interface TreeRow<T extends TreeUnit> {
-  unit: T;
-  depth: number;
-}
+export type TreeUnit = { uuid: string; name: string; parentUuid: string | null };
+type TreeRow<T extends TreeUnit> = { unit: T; depth: number };
 
 const MAX_DEPTH = 64;
 const byName = (a: TreeUnit, b: TreeUnit) => a.name.localeCompare(b.name, 'da') || a.uuid.localeCompare(b.uuid);

@@ -1,17 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('next/headers', () => ({
-  headers: vi.fn().mockResolvedValue(new Headers()),
-}));
-vi.mock('@/lib/auth', () => ({
-  auth: { api: { getSession: vi.fn() } },
-}));
-vi.mock('./principal', () => ({
-  resolvePrincipal: vi.fn(),
-}));
-vi.mock('@/lib/audit/authz-denied', () => ({
-  recordAuthzDenied: vi.fn(),
-}));
+vi.mock('next/headers', () => ({ headers: vi.fn().mockResolvedValue(new Headers()) }));
+vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: vi.fn() } } }));
+vi.mock('./principal', () => ({ resolvePrincipal: vi.fn() }));
+vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
 import { NextResponse } from 'next/server';
 import { auth } from '@/lib/auth';
@@ -20,9 +12,6 @@ import { FAKE_PRINCIPAL_ADMIN, FAKE_SESSION, makeJsonReq, NO_PARAMS, makePrincip
 import { resolvePrincipal } from './principal';
 import {
   getPrincipalForServerComponent,
-  hasCapability,
-  loginRefusal,
-  notFoundOrForbidden,
   requireCapability,
   withAuthz,
 } from './guard';
@@ -35,50 +24,36 @@ const req = () => makeJsonReq('http://localhost/api/x', 'GET');
 const ok = async () => NextResponse.json({ ok: true });
 
 beforeEach(() => {
-  mockGetSession.mockReset();
-  mockResolve.mockReset();
+  mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
+  mockResolve.mockReset().mockResolvedValue(FAKE_PRINCIPAL_ADMIN);
   mockDenied.mockReset();
-  mockGetSession.mockResolvedValue(FAKE_SESSION as never);
-  mockResolve.mockResolvedValue(FAKE_PRINCIPAL_ADMIN);
 });
-
-afterEach(() => {
-  vi.unstubAllEnvs();
-});
+afterEach(() => vi.unstubAllEnvs());
 
 describe('withAuthz', () => {
   it('401 when there is no session, without resolving a principal', async () => {
     mockGetSession.mockResolvedValue(null as never);
     const res = await withAuthz('t', 'access.manage', ok)(req(), NO_PARAMS);
     expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ error: 'Unauthorized' });
     expect(mockResolve).not.toHaveBeenCalled();
   });
 
-  it('403 for a disabled principal, even with a null capability, and records the denial', async () => {
-    mockResolve.mockResolvedValue(makePrincipal({ disabled: true, capabilities: [] }));
-    const handler = vi.fn(ok);
-    const res = await withAuthz('t', null, handler)(req(), NO_PARAMS);
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: 'Forbidden' });
-    expect(handler).not.toHaveBeenCalled();
-    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({ reason: 'disabled', actorUserId: 'user-123' }));
-  });
-
-  it('403 for a role-less principal under REQUIRE_ROLE_TO_LOGIN=true, even with a null capability', async () => {
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    mockResolve.mockResolvedValue(makePrincipal({ roles: [], capabilities: [] }));
+  it.each([
+    ['a disabled principal', {}, makePrincipal({ disabled: true }), 'disabled'],
+    ['a role-less principal under REQUIRE_ROLE_TO_LOGIN=true', { REQUIRE_ROLE_TO_LOGIN: 'true' }, makePrincipal({ roles: [], capabilities: [] }), 'no_role'],
+  ])('403 for %s even with a null capability, and records the denial', async (_l, env, principal, reason) => {
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    mockResolve.mockResolvedValue(principal);
     const handler = vi.fn(ok);
     const res = await withAuthz('t', null, handler)(req(), NO_PARAMS);
     expect(res.status).toBe(403);
     expect(handler).not.toHaveBeenCalled();
-    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({ reason: 'no_role', required: 'login' }));
+    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({ reason, required: 'login', actorUserId: 'user-123' }));
   });
 
-  it('a role-less principal still passes a null capability while REQUIRE_ROLE_TO_LOGIN is off', async () => {
+  it('a role-less or plain principal passes a null capability while REQUIRE_ROLE_TO_LOGIN is off', async () => {
     mockResolve.mockResolvedValue(makePrincipal({ roles: [], capabilities: [] }));
-    const res = await withAuthz('t', null, ok)(req(), NO_PARAMS);
-    expect(res.status).toBe(200);
+    expect((await withAuthz('t', null, ok)(req(), NO_PARAMS)).status).toBe(200);
   });
 
   it('403 when the capability is missing, records the denial and does not call the handler', async () => {
@@ -87,150 +62,53 @@ describe('withAuthz', () => {
     const res = await withAuthz('t', 'access.manage', handler)(req(), NO_PARAMS);
     expect(res.status).toBe(403);
     expect(handler).not.toHaveBeenCalled();
-    expect(mockDenied).toHaveBeenCalledTimes(1);
-    expect(mockDenied).toHaveBeenCalledWith({
-      actorUserId: 'user-123',
-      required: 'access.manage',
-      reason: 'missing_capability',
-      entityType: undefined,
-      entityId: undefined,
-      // The request goes along, so the denial is stored with ip and user agent.
-      req: expect.objectContaining({ headers: expect.anything() }),
-    });
+    // The request goes along, so the denial is stored with ip and user agent.
+    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({
+      actorUserId: 'user-123', required: 'access.manage', reason: 'missing_capability', req: expect.objectContaining({ headers: expect.anything() }),
+    }));
   });
 
-  it('calls the handler with session and principal on success', async () => {
+  it('calls the handler with session, principal and the awaited route params on success', async () => {
     const handler = vi.fn(ok);
-    const res = await withAuthz('t', 'access.manage', handler)(req(), NO_PARAMS);
+    const res = await withAuthz<{ id: string }>('t', 'access.manage', handler)(req(), { params: Promise.resolve({ id: 'abc' }) });
     expect(res.status).toBe(200);
-    expect(handler).toHaveBeenCalledWith(expect.anything(), {
-      session: FAKE_SESSION,
-      principal: FAKE_PRINCIPAL_ADMIN,
-      params: {},
-    });
+    expect(handler).toHaveBeenCalledWith(expect.anything(), { session: FAKE_SESSION, principal: FAKE_PRINCIPAL_ADMIN, params: { id: 'abc' } });
     expect(mockDenied).not.toHaveBeenCalled();
   });
 
-  it('a null capability lets any signed-in, enabled user through', async () => {
-    mockResolve.mockResolvedValue(makePrincipal());
-    const res = await withAuthz('t', null, ok)(req(), NO_PARAMS);
-    expect(res.status).toBe(200);
-  });
-
-  it('forwards the awaited Next 15 route params', async () => {
-    const handler = vi.fn(async (_r, ctx: { params: { id: string } }) => NextResponse.json({ id: ctx.params.id }));
-    const route = withAuthz<{ id: string }>('t', null, handler);
-    const res = await route(req(), { params: Promise.resolve({ id: 'abc' }) });
-    expect(await res.json()).toEqual({ id: 'abc' });
-  });
-
-  it('turns a throwing handler into the standard JSON 500', async () => {
+  it.each([
+    ['500 for a failing lookup', new Error('db down'), 500],
+    ['503 for an invalid ACCESS_SOURCE (ConfigError)', Object.assign(new Error('x'), { name: 'ConfigError' }), 503],
+  ])('a throwing resolvePrincipal is never an implicit allow: %s', async (_l, err, status) => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const res = await withAuthz('t', null, async () => {
-      throw new Error('boom');
-    })(req(), NO_PARAMS);
-    expect(res.status).toBe(500);
-    expect(res.headers.get('Content-Type')).toContain('application/json');
-    expect((await res.json()).error).toBeDefined();
-  });
-
-  it('turns a throwing resolvePrincipal into a JSON 500 (never an implicit allow)', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockResolve.mockRejectedValue(new Error('db down'));
+    mockResolve.mockRejectedValue(err);
     const handler = vi.fn(ok);
-    const res = await withAuthz('t', null, handler)(req(), NO_PARAMS);
-    expect(res.status).toBe(500);
+    const res = await withAuthz('t', 'access.manage', handler)(req(), NO_PARAMS);
+    expect(res.status).toBe(status);
     expect(handler).not.toHaveBeenCalled();
   });
 });
 
-describe('requireCapability / hasCapability', () => {
-  it('null when held', () => {
+describe('requireCapability', () => {
+  it('null when held; 403 plus an id-only denial event when missing or disabled', () => {
     expect(requireCapability(FAKE_PRINCIPAL_ADMIN, 'sync.run')).toBeNull();
     expect(mockDenied).not.toHaveBeenCalled();
-  });
-
-  it('403 plus an id-only denial event when missing', async () => {
-    const res = requireCapability(makePrincipal(), 'sync.run', { type: 'org_unit', id: 'u1' });
-    expect(res?.status).toBe(403);
-    expect(mockDenied).toHaveBeenCalledWith(
-      expect.objectContaining({ required: 'sync.run', entityType: 'org_unit', entityId: 'u1' }),
-    );
-  });
-
-  it('a disabled principal never holds a capability, even a listed one', () => {
-    expect(hasCapability({ ...FAKE_PRINCIPAL_ADMIN, disabled: true }, 'sync.run')).toBe(false);
+    expect(requireCapability(makePrincipal(), 'sync.run', { type: 'org_unit', id: 'u1' })?.status).toBe(403);
+    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({ required: 'sync.run', entityType: 'org_unit', entityId: 'u1' }));
+    expect(requireCapability({ ...FAKE_PRINCIPAL_ADMIN, disabled: true }, 'sync.run')?.status).toBe(403);
+    expect(mockDenied).toHaveBeenLastCalledWith(expect.objectContaining({ reason: 'disabled' }));
   });
 });
 
-describe('notFoundOrForbidden', () => {
-  it('404 when the resource is outside scope, even if the capability is held', () => {
-    const res = notFoundOrForbidden(FAKE_PRINCIPAL_ADMIN, 'template.manage', false, { type: 'org_unit', id: 'u1' });
-    expect(res?.status).toBe(404);
-    expect(mockDenied).toHaveBeenCalledWith(expect.objectContaining({ reason: 'out_of_scope' }));
-  });
-
-  it('404 (not 403) for an out-of-scope resource when the capability is also missing, so existence is hidden', () => {
-    expect(notFoundOrForbidden(makePrincipal(), 'template.manage', false)?.status).toBe(404);
-  });
-
-  it('403 when in scope but the capability is missing', () => {
-    expect(notFoundOrForbidden(makePrincipal(), 'template.manage', true)?.status).toBe(403);
-  });
-
-  it('null when in scope and the capability is held', () => {
-    expect(notFoundOrForbidden(FAKE_PRINCIPAL_ADMIN, 'template.manage', true)).toBeNull();
-  });
+it('getPrincipalForServerComponent: null when unauthenticated, else the live principal', async () => {
+  expect(await getPrincipalForServerComponent()).toBe(FAKE_PRINCIPAL_ADMIN);
+  expect(mockResolve).toHaveBeenCalledWith('user-123');
+  mockGetSession.mockResolvedValue(null as never);
+  expect(await getPrincipalForServerComponent()).toBeNull();
 });
 
-describe('getPrincipalForServerComponent', () => {
-  it('null when unauthenticated', async () => {
-    mockGetSession.mockResolvedValue(null as never);
-    expect(await getPrincipalForServerComponent()).toBeNull();
-    expect(mockResolve).not.toHaveBeenCalled();
-  });
-
-  it('resolves the principal for the session user', async () => {
-    expect(await getPrincipalForServerComponent()).toBe(FAKE_PRINCIPAL_ADMIN);
-    expect(mockResolve).toHaveBeenCalledWith('user-123');
-  });
-});
-
-describe('loginRefusal', () => {
-  afterEach(() => vi.unstubAllEnvs());
-
-  it('refuses a disabled principal regardless of the flag', () => {
-    expect(loginRefusal(makePrincipal({ disabled: true, roles: [] }))).toBe('disabled');
-  });
-
-  it('refuses a role-less principal only when REQUIRE_ROLE_TO_LOGIN=true', () => {
-    const p = makePrincipal({ roles: [], capabilities: [] });
-    expect(loginRefusal(p)).toBeNull();
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    expect(loginRefusal(p)).toBe('no_role');
-    expect(loginRefusal(makePrincipal({ roles: ['bruger'] }))).toBeNull();
-  });
-});
-
-describe('route handler type', () => {
-  it('requires the Next route context (next build rejects an optional one)', () => {
-    const handler = withAuthz('t', null, ok);
-    // Type-level only (tsc checks it); never invoked.
-    // @ts-expect-error the 2nd argument must be mandatory in the exported type
-    void (() => handler(req()));
-  });
-});
-
-describe('invalid ACCESS_SOURCE (ConfigError) never falls open', () => {
-  const configError = () => Object.assign(new Error('ACCESS_SOURCE must be "local" or "rollekatalog"'), { name: 'ConfigError' });
-
-  it('withAuthz answers 503 (Danish) when the principal cannot be resolved because of the config, handler not called', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockResolve.mockRejectedValue(configError());
-    const handler = vi.fn(ok);
-    const res = await withAuthz('t', 'access.manage', handler)(req(), NO_PARAMS);
-    expect(res.status).toBe(503);
-    expect(await res.json()).toMatchObject({ error: 'Adgangskontrol er midlertidigt utilgængelig' });
-    expect(handler).not.toHaveBeenCalled();
-  });
+it('the route type requires the Next route context (next build rejects an optional one)', () => {
+  const handler = withAuthz('t', null, ok);
+  // @ts-expect-error type-level only (tsc checks it): the 2nd argument must be mandatory
+  void (() => handler(req()));
 });

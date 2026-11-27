@@ -1,76 +1,60 @@
 // Needs a real Postgres 15+; skipped unless TEST_DATABASE_URL is set (see src/test/pg.ts).
-// The login hook removes the provider tokens from public.accounts once it has read them.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Client } from 'pg';
 import { addUser, hasPg, schemaRunner, withFreshSchema } from '@/test/pg';
+import type { SqlRunner } from './pg-runner';
 
 vi.mock('@/lib/db', () => ({ pool: {} }));
 
 import { scrubMicrosoftIdToken } from './account-tokens';
 import { scrubAccountTokens } from './login-hook';
 
-const account = (id: string, userId: string, provider: string): [string, unknown[]] =>
-  [
-    `INSERT INTO accounts (id, account_id, provider_id, user_id, access_token, refresh_token, id_token,
-       access_token_expires_at, refresh_token_expires_at, scope, password)
-     VALUES ($1, $1, $3, $2, 'at', 'rt', 'idt', now(), now(), 'openid email', $4)`,
-    [id, userId, provider, provider === 'credential' ? 'hashed-password' : null],
-  ];
+/** Accounts a1 (oidc), a2 (microsoft), a3 (credential) of u1 and a4 (microsoft) of u2, all holding tokens. */
+const fresh = (fn: (c: Client, runner: SqlRunner) => Promise<void>) => () =>
+  withFreshSchema(async (c, schema) => {
+    const { runner, close } = schemaRunner(c, schema);
+    await addUser(c, 'u1');
+    await addUser(c, 'u2');
+    for (const [id, user, provider] of [['a1', 'u1', 'oidc'], ['a2', 'u1', 'microsoft'], ['a3', 'u1', 'credential'], ['a4', 'u2', 'microsoft']]) {
+      await c.query(
+        `INSERT INTO accounts (id, account_id, provider_id, user_id, access_token, refresh_token, id_token,
+           access_token_expires_at, refresh_token_expires_at, scope, password)
+         VALUES ($1, $1, $3, $2, 'at', 'rt', 'idt', now(), now(), 'openid email', $4)`,
+        [id, user, provider, provider === 'credential' ? 'hashed-password' : null],
+      );
+    }
+    await fn(c, runner);
+    await close();
+  });
+const tokens = async (c: Client) =>
+  Object.fromEntries(
+    (await c.query('SELECT id, access_token, refresh_token, id_token, refresh_token_expires_at IS NULL AS expiry_null FROM accounts')).rows.map(
+      (r) => [r.id, [r.access_token, r.refresh_token, r.id_token, r.expiry_null]],
+    ),
+  );
+const kept = ['at', 'rt', 'idt', false];
+const scrubbed = [null, null, null, true];
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe.skipIf(!hasPg)('scrubAccountTokens (real Postgres)', () => {
-  it('nulls the tokens and their expiries of the user\'s SSO accounts, and nothing else', () =>
-    withFreshSchema(async (c, schema) => {
-      const { runner, close } = schemaRunner(c, schema);
-      await addUser(c, 'u1');
-      await addUser(c, 'u2');
-      for (const [id, user, provider] of [['a1', 'u1', 'oidc'], ['a2', 'u1', 'microsoft'], ['a3', 'u1', 'credential'], ['a4', 'u2', 'oidc']] as const) {
-        await c.query(...account(id, user, provider));
-      }
+  it('nulls the tokens and expiries of the user\'s SSO accounts only (not the password account, not another person)',
+    fresh(async (c, runner) => {
       await scrubAccountTokens('u1', runner);
-      const rows = (await c.query('SELECT id, access_token, refresh_token, id_token, access_token_expires_at, refresh_token_expires_at, scope, password FROM accounts ORDER BY id')).rows;
-      const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
-      for (const id of ['a1', 'a2']) {
-        expect(byId[id]).toMatchObject({ access_token: null, refresh_token: null, id_token: null, access_token_expires_at: null, refresh_token_expires_at: null, scope: 'openid email' });
-      }
-      expect(byId.a3).toMatchObject({ password: 'hashed-password', access_token: 'at' }); // the password account is not an IdP account
-      expect(byId.a4).toMatchObject({ id_token: 'idt' }); // another person's account
-      await close();
+      expect(await tokens(c)).toEqual({ a1: scrubbed, a2: scrubbed, a3: kept, a4: kept });
     }));
 
-  it('with TEAMS_GRAPH_ENABLED, keeps only the Microsoft access/refresh token (and expiries), never another provider\'s', () =>
-    withFreshSchema(async (c, schema) => {
+  it('with TEAMS_GRAPH_ENABLED keeps only the Microsoft access/refresh token, never its id token',
+    fresh(async (c, runner) => {
       vi.stubEnv('TEAMS_GRAPH_ENABLED', 'true');
-      try {
-        const { runner, close } = schemaRunner(c, schema);
-        await addUser(c, 'u1');
-        for (const [id, provider] of [['a1', 'oidc'], ['a2', 'microsoft']] as const) await c.query(...account(id, 'u1', provider));
-        await scrubAccountTokens('u1', runner);
-        const rows = (await c.query('SELECT id, access_token, refresh_token, id_token, access_token_expires_at FROM accounts ORDER BY id')).rows;
-        const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
-        expect(byId.a1).toMatchObject({ access_token: null, refresh_token: null, id_token: null, access_token_expires_at: null });
-        expect(byId.a2).toMatchObject({ access_token: 'at', refresh_token: 'rt', id_token: null });
-        expect(byId.a2.access_token_expires_at).not.toBeNull();
-        await close();
-      } finally {
-        vi.unstubAllEnvs();
-      }
+      await scrubAccountTokens('u1', runner);
+      expect(await tokens(c)).toEqual({ a1: scrubbed, a2: ['at', 'rt', null, false], a3: kept, a4: kept });
     }));
 
-  it('scrubMicrosoftIdToken nulls only the Microsoft id token (a refresh stored a fresh one), leaving its access/refresh tokens', () =>
-    withFreshSchema(async (c, schema) => {
-      const { runner, close } = schemaRunner(c, schema);
-      await addUser(c, 'u1');
-      await addUser(c, 'u2');
-      for (const [id, user, provider] of [['a1', 'u1', 'microsoft'], ['a2', 'u1', 'oidc'], ['a3', 'u2', 'microsoft']] as const) {
-        await c.query(...account(id, user, provider));
-      }
-      await scrubMicrosoftIdToken('u1', runner);
-      const rows = (await c.query('SELECT id, access_token, refresh_token, id_token FROM accounts ORDER BY id')).rows;
-      const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
-      expect(byId.a1).toMatchObject({ access_token: 'at', refresh_token: 'rt', id_token: null });
-      expect(byId.a2).toMatchObject({ id_token: 'idt' }); // not this helper's business
-      expect(byId.a3).toMatchObject({ id_token: 'idt' }); // another person
-      await close();
-    }));
+  it('scrubMicrosoftIdToken nulls only the person\'s Microsoft id token', fresh(async (c, runner) => {
+    await scrubMicrosoftIdToken('u1', runner);
+    expect(await tokens(c)).toEqual({ a1: kept, a2: ['at', 'rt', null, false], a3: kept, a4: kept });
+  }));
 
   it('swallows a database error (never blocks a login)', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});

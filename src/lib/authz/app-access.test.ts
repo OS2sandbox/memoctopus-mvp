@@ -1,11 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-vi.mock('next/headers', () => ({
-  headers: vi.fn().mockResolvedValue(new Headers()),
-}));
-vi.mock('@/lib/auth', () => ({
-  auth: { api: { getSession: vi.fn() } },
-}));
+vi.mock('next/headers', () => ({ headers: vi.fn().mockResolvedValue(new Headers()) }));
+vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: vi.fn() } } }));
 vi.mock('./principal', () => ({ resolvePrincipal: vi.fn() }));
 vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 
@@ -19,6 +15,10 @@ import { requireAppAccess } from './app-access';
 const mockGetSession = vi.mocked(auth.api.getSession);
 const mockResolve = vi.mocked(resolvePrincipal);
 const mockDenied = vi.mocked(recordAuthzDenied);
+const status = async () => {
+  const res = await requireAppAccess();
+  return res instanceof NextResponse ? res.status : 200;
+};
 
 beforeEach(() => {
   mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
@@ -33,94 +33,50 @@ afterEach(() => {
 describe('requireAppAccess', () => {
   it('answers 401 without a session and never resolves the principal', async () => {
     mockGetSession.mockResolvedValue(null as never);
-    const res = await requireAppAccess();
-    expect(res).toBeInstanceOf(NextResponse);
-    expect((res as NextResponse).status).toBe(401);
-    expect(await (res as NextResponse).json()).toEqual({ error: 'Unauthorized' });
+    expect(await status()).toBe(401);
     expect(mockResolve).not.toHaveBeenCalled();
   });
 
-  it('returns the session and live principal for a normal user', async () => {
-    const principal = makePrincipal();
+  it('returns the session and live principal; the implicit baseline user passes while the flag is off', async () => {
+    const principal = makePrincipal({ roles: [], source: 'baseline' });
     mockResolve.mockResolvedValue(principal);
-    const res = await requireAppAccess();
-    expect(res).not.toBeInstanceOf(NextResponse);
-    expect(res).toEqual({ session: FAKE_SESSION, principal });
+    expect(await requireAppAccess()).toEqual({ session: FAKE_SESSION, principal });
     expect(mockResolve).toHaveBeenCalledWith('user-123');
     expect(mockDenied).not.toHaveBeenCalled();
   });
 
-  it('refuses a disabled user with 403 and records the denial', async () => {
-    mockResolve.mockResolvedValue(makePrincipal({ disabled: true, roles: [], capabilities: [] }));
-    const res = (await requireAppAccess()) as NextResponse;
-    expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: 'Forbidden' });
-    expect(mockDenied).toHaveBeenCalledWith({ actorUserId: 'user-123', required: 'login', reason: 'disabled' });
+  it.each([
+    ['a disabled user', {}, makePrincipal({ disabled: true, roles: [], capabilities: [] }), 'disabled'],
+    ['a role-less user under REQUIRE_ROLE_TO_LOGIN=true', { REQUIRE_ROLE_TO_LOGIN: 'true' }, makePrincipal({ roles: [] }), 'no_role'],
+    ['a role-less user in claims mode by default', { ACCESS_SOURCE: 'claims' }, makePrincipal({ roles: [] }), 'no_role'],
+  ])('refuses %s with 403 and records the denial', async (_l, env, principal, reason) => {
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    mockResolve.mockResolvedValue(principal);
+    expect(await status()).toBe(403);
+    expect(mockDenied).toHaveBeenCalledWith({ actorUserId: 'user-123', required: 'login', reason });
   });
 
-  it('refuses a user without a role when REQUIRE_ROLE_TO_LOGIN=true', async () => {
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    mockResolve.mockResolvedValue(makePrincipal({ roles: [], capabilities: [] }));
-    const res = (await requireAppAccess()) as NextResponse;
-    expect(res.status).toBe(403);
-    expect(mockDenied).toHaveBeenCalledWith({ actorUserId: 'user-123', required: 'login', reason: 'no_role' });
-  });
-
-  it('lets a user with a role through when REQUIRE_ROLE_TO_LOGIN=true', async () => {
-    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'true');
-    mockResolve.mockResolvedValue(makePrincipal({ roles: ['admin'] }));
-    expect(await requireAppAccess()).not.toBeInstanceOf(NextResponse);
-  });
-
-  it('claims mode: a user the IdP mapped to no role gets 403 by default, and a mapped one gets in', async () => {
+  it('lets a mapped claims user in, and an explicit REQUIRE_ROLE_TO_LOGIN=false opens claims mode again', async () => {
     vi.stubEnv('ACCESS_SOURCE', 'claims');
-    mockResolve.mockResolvedValue(makePrincipal({ roles: [], capabilities: [], source: 'baseline' }));
-    const res = (await requireAppAccess()) as NextResponse;
-    expect(res.status).toBe(403);
-    expect(mockDenied).toHaveBeenCalledWith({ actorUserId: 'user-123', required: 'login', reason: 'no_role' });
-
     mockResolve.mockResolvedValue(makePrincipal({ roles: ['bruger'], source: 'claims' }));
-    expect(await requireAppAccess()).not.toBeInstanceOf(NextResponse);
-
-    // Only an explicit opt-out opens it again.
+    expect(await status()).toBe(200);
     vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', 'false');
     mockResolve.mockResolvedValue(makePrincipal({ roles: [], source: 'baseline' }));
-    expect(await requireAppAccess()).not.toBeInstanceOf(NextResponse);
+    expect(await status()).toBe(200);
   });
 
-  it('lets the implicit baseline user through when the flag is off', async () => {
-    mockResolve.mockResolvedValue(makePrincipal({ roles: [], source: 'baseline' }));
-    expect(await requireAppAccess()).not.toBeInstanceOf(NextResponse);
-    expect(mockDenied).not.toHaveBeenCalled();
-  });
-
-  it('fails closed with 503 when the principal lookup throws, logging content-free', async () => {
+  it.each([
+    ['a failing lookup', Object.assign(new Error('SECRET transcript text from user@example.com'), { code: 'ECONNRESET' }), 'name=Error'],
+    ['a ConfigError', Object.assign(new Error('ACCESS_SOURCE must be "local"'), { name: 'ConfigError' }), 'name=ConfigError'],
+  ])('fails closed with 503 on %s, logging content-free', async (_l, err, expected) => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const err = Object.assign(new Error('SECRET transcript text from user@example.com'), { code: 'ECONNRESET' });
     mockResolve.mockRejectedValue(err);
-    const res = await requireAppAccess();
-    expect(res).toBeInstanceOf(NextResponse);
-    expect((res as NextResponse).status).toBe(503);
-    expect(await (res as NextResponse).json()).toEqual({ error: 'Adgangskontrol er midlertidigt utilgængelig' });
-    expect(mockDenied).not.toHaveBeenCalled();
-    const logged = spy.mock.calls.flat().join(' ');
-    expect(logged).toContain('name=Error');
-    expect(logged).toContain('code=ECONNRESET');
-    expect(logged).not.toContain('SECRET');
-    expect(logged).not.toContain('user@example.com');
-    expect(logged).not.toContain('user-123');
-  });
-
-  it('fails closed with 503 on a ConfigError and logs only "ConfigError"', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockResolve.mockRejectedValue(
-      Object.assign(new Error('ACCESS_SOURCE must be "local" or "rollekatalog"'), { name: 'ConfigError' }),
-    );
     const res = (await requireAppAccess()) as NextResponse;
     expect(res.status).toBe(503);
     expect(await res.json()).toEqual({ error: 'Adgangskontrol er midlertidigt utilgængelig' });
+    expect(mockDenied).not.toHaveBeenCalled();
     const logged = spy.mock.calls.flat().join(' ');
-    expect(logged).toContain('name=ConfigError');
-    expect(logged).not.toContain('ACCESS_SOURCE');
+    expect(logged).toContain(expected);
+    for (const secret of ['SECRET', 'user@example.com', 'user-123', 'ACCESS_SOURCE']) expect(logged).not.toContain(secret);
   });
 });

@@ -1,6 +1,4 @@
-// Captures a whitelisted snapshot of an SSO login's identity claims into
-// public.external_identities. Later steps (directory match, bootstrap admin)
-// read that snapshot, never the raw token.
+// Captures a whitelisted snapshot of an SSO login's identity claims into public.external_identities.
 import { defaultRunner, type SqlRunner } from './pg-runner';
 
 /** The ONLY claims ever persisted. Never groups/roles, never the token itself. */
@@ -28,11 +26,8 @@ export interface ExternalIdentity {
 }
 
 /**
- * Decodes the payload of a JWT WITHOUT verifying its signature. That is
- * acceptable here only because the token is the one better-auth received
- * directly from the IdP's token endpoint over TLS and stored itself (the same
- * trust better-auth's own default claim reading relies on); it is never taken
- * from the browser. Returns null on anything malformed.
+ * Decodes a JWT payload WITHOUT verifying its signature: acceptable only for a token better-auth received
+ * directly from the IdP's token endpoint over TLS, never one from the browser. Null on anything malformed.
  */
 export function decodeJwtPayload(token: string): Record<string, unknown> | null {
   const parts = token.split('.');
@@ -48,11 +43,7 @@ export function decodeJwtPayload(token: string): Record<string, unknown> | null 
   }
 }
 
-/**
- * Keeps whitelisted claims of the expected type only. `email_verified` must be a
- * real boolean: string forms like "true" are dropped so that a verification
- * check can only ever pass on an explicit `true` (fail closed).
- */
+/** Whitelisted claims of the expected type only; `email_verified` must be a real boolean (fail closed). */
 export function pickClaims(payload: Record<string, unknown>): IdentityClaims {
   const out: IdentityClaims = {};
   for (const key of CLAIM_WHITELIST) {
@@ -71,13 +62,7 @@ interface AccountRow {
   id_token: string | null;
 }
 
-/**
- * Upserts one external_identities row from an already-decoded claim set. The shared
- * tail of both capture paths: the id_token of an OIDC account (below) and the mapped
- * attributes of a SAML assertion (captureIdentityFromAttributes), neither of which
- * persists anything beyond the whitelist. Null when the claims carry no subject or the
- * subject is already bound to another user.
- */
+/** Upserts one external_identities row; null without a subject or when it is bound to another user. */
 async function upsertIdentity(
   runner: SqlRunner,
   userId: string,
@@ -90,8 +75,7 @@ async function upsertIdentity(
     return null;
   }
 
-  // The WHERE keeps (provider, subject) bound to the first user that claimed
-  // it: a second app user presenting the same subject must not steal the row.
+  // The WHERE keeps (provider, subject) bound to the first user that claimed it.
   const res = await runner.query(
     `INSERT INTO public.external_identities AS ei (user_id, provider_id, subject, claims)
      VALUES ($1, $2, $3, $4::jsonb)
@@ -108,18 +92,12 @@ async function upsertIdentity(
   return { userId, providerId, subject: claims.sub, claims };
 }
 
-/**
- * Upserts one external_identities row per SSO account of the user. Never throws
- * for bad tokens (logged by label only); DB errors propagate to the caller,
- * which owns the swallow-and-log policy.
- */
+/** One snapshot per SSO account of the user. Bad tokens are skipped (logged by label); DB errors propagate. */
 export async function captureExternalIdentity(
   userId: string,
   runner: SqlRunner = defaultRunner(),
 ): Promise<ExternalIdentity[]> {
-  // 'credential' is better-auth's email/password account: its "identity" is
-  // whatever the visitor typed at sign-up and must never be treated as SSO.
-  // SAML accounts have no id_token and are captured from the assertion instead.
+  // 'credential' (email/password) is self-asserted, never SSO. SAML has no id_token (captured from the assertion).
   const accounts = await runner.query<AccountRow>(
     `SELECT provider_id, id_token FROM public.accounts
       WHERE user_id = $1 AND provider_id <> 'credential' AND id_token IS NOT NULL`,
@@ -139,13 +117,7 @@ export async function captureExternalIdentity(
   return captured;
 }
 
-/**
- * The SAML counterpart of captureExternalIdentity: there is no id_token, so the identity
- * snapshot is built from the attributes that better-auth's SAML mapping delivered
- * (userInfo: id, email, name, plus the optional `upn` / `preferred_username` extras).
- * Same whitelist, same ownership rule. `email_verified` is only ever true when the
- * mapping said so as a real boolean (better-auth leaves it false unless trusted).
- */
+/** The SAML counterpart: the snapshot is built from the mapped assertion attributes. Same whitelist and rule. */
 export async function captureIdentityFromAttributes(
   userId: string,
   providerId: string,

@@ -10,7 +10,7 @@ const bodySchema = z.object({ name: orgUnitNameSchema, parentUuid: uuidSchema.nu
 // Only administrators (access.manage) read the tree here; a template manager gets the
 // units it may target from /api/admin/central-templates/scope.
 export const GET = withAuthz('admin/access/org-units GET', 'access.manage', async () => {
-  const orgUnits = await listOrgUnits({});
+  const orgUnits = await listOrgUnits();
   return NextResponse.json({ orgUnits });
 });
 

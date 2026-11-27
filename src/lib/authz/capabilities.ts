@@ -7,24 +7,12 @@ import {
   type RoleKey,
 } from './types';
 
-interface RoleDefinition {
-  capabilities: Capability[];
-}
-
-// The one place the role matrix lives. Exhaustive Record: adding a RoleKey
-// without an entry here is a compile error.
-export const ROLE_DEFINITIONS: Record<RoleKey, RoleDefinition> = {
-  'bruger': {
-    capabilities: ['template.use'],
-  },
-  // Creates central templates, shares them with any unit (or role/group) and manages the
-  // ones they created themselves (src/lib/skabeloner/central.ts). Not tied to org units.
-  'bygger': {
-    capabilities: ['template.use', 'template.manage'],
-  },
-  'admin': {
-    capabilities: [...CAPABILITIES],
-  },
+// The one place the role matrix lives (exhaustive: a RoleKey without an entry is a compile error).
+// A bygger manages the central templates they created themselves (src/lib/skabeloner/central.ts).
+export const ROLE_DEFINITIONS: Record<RoleKey, { capabilities: Capability[] }> = {
+  bruger: { capabilities: ['template.use'] },
+  bygger: { capabilities: ['template.use', 'template.manage'] },
+  admin: { capabilities: [...CAPABILITIES] },
 };
 
 export function isRoleKey(value: string): value is RoleKey {
@@ -38,7 +26,6 @@ interface BuildPrincipalInput {
   assignments: RoleAssignmentRow[];
   now: Date;
   requireRoleToLogin: boolean;
-  /** Where the assignments came from; defaults to 'baseline' when there are none. */
   source?: 'local' | 'rollekatalog' | 'claims';
 }
 
@@ -49,22 +36,12 @@ function isActive(a: RoleAssignmentRow, now: Date): boolean {
   return true;
 }
 
-/**
- * Pure resolver: assignment rows in, Principal out. No DB, no clock, no env,
- * so the whole authorisation matrix is unit-testable.
- */
+/** Pure resolver: assignment rows in, Principal out (no DB, clock or env). */
 export function buildPrincipalFromAssignments(input: BuildPrincipalInput): Principal {
   const { userId, directoryUserUuid, disabled, assignments, now, requireRoleToLogin } = input;
 
   if (disabled) {
-    return {
-      userId,
-      directoryUserUuid,
-      roles: [],
-      capabilities: [],
-      disabled: true,
-      source: input.source ?? 'baseline',
-    };
+    return { userId, directoryUserUuid, roles: [], capabilities: [], disabled: true, source: input.source ?? 'baseline' };
   }
 
   const active = assignments.filter(

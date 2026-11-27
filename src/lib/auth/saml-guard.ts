@@ -1,26 +1,11 @@
-// Checks on a SAML response that the better-auth sso plugin (1.6.11) does not make, found
-// while testing it against a real signed response (saml.flow.test.ts):
-//   - the Audience is never compared with this app's entity id, nor the Recipient / Destination
-//     with its ACS URL, so a response the IdP signed for ANOTHER service provider is accepted
-//     here (a malicious or compromised second app of the same IdP could log people in as
-//     themselves, here);
-//   - InResponseTo is never bound to an AuthnRequest this app issued: the plugin reads
-//     `extract.inResponseTo`, which samlify does not produce (it nests it as
-//     `extract.response.inResponseTo`), so its own check never runs.
-//   - a response that lacks the attribute named by claims.userId is refused (the plugin would key the account by the NameID);
-//   - a response that carries a DOCTYPE or ENTITY declaration is refused before any XML parser sees it;
-//   - the Recipient is REQUIRED (not just compared when present), and so is the Destination of a
-//     response that is signed as a whole;
-//   - unless allowIdpInitiated, the request this answers must be named by the SIGNED InResponseTo of
-//     the assertion (the Response-level one is not covered by an assertion-only signature).
-// The ACS URL and the entity id are derived from BETTER_AUTH_URL (authBaseUrl()), never from the
-// request's Host header or the framework's idea of the base URL.
-// This runs as a `before` hook on the ACS routes. It verifies the response itself (the same
-// signature check the plugin then does again) and refuses before any user or session exists.
-// It only ever REFUSES; passing it grants nothing, the plugin still decides.
-//
-// Server-only. Pinned to @better-auth/sso 1.6.11 + samlify 2.13: the stored-request key below
-// is the plugin's own (src/routes/saml-pipeline.ts). A plugin upgrade must re-run saml.flow.test.ts.
+// Checks on a SAML response that the better-auth sso plugin (1.6.11) does not make, run as a `before` hook on
+// the ACS routes so a refusal happens before any user or session exists (it only ever REFUSES; the plugin still
+// decides): the signed Audience must be our SP entity id and the Recipient (required) / Destination our ACS URL,
+// both derived from BETTER_AUTH_URL, never the request; InResponseTo must answer an AuthnRequest this app issued
+// (the plugin reads `extract.inResponseTo`, which samlify never produces), from the SIGNED assertion unless
+// allowIdpInitiated; the claims.userId attribute must be present; no DOCTYPE / ENTITY; an allow-listed signature
+// algorithm. Pinned to @better-auth/sso 1.6.11 + samlify 2.13 (the stored-request key below is the plugin's):
+// a plugin upgrade must re-run saml.flow.test.ts.
 import '@better-auth/sso';
 import { createAuthMiddleware } from 'better-auth/api';
 import * as samlifyNs from 'samlify';
@@ -44,10 +29,8 @@ interface VerificationStore {
 
 type GuardResult = { ok: true } | { ok: false; code: 'unparsable' | 'audience' | 'recipient' | 'destination' | 'unknown_request' | 'unsolicited' | 'algorithm' | 'identity' };
 
-// The plugin validates the signature algorithm only from the redirect binding's SigAlg parameter, which a POST
-// response (the only binding used here) never has, so its `algorithms.onDeprecated` option never fires for a
-// response. The algorithms are read from the signed XML here instead: an allow-list, with SHA-1 added back only
-// for a provider that opted in (allowDeprecatedAlgorithms).
+// The plugin checks the algorithm only from the redirect binding's SigAlg, which a POST response never has, so it
+// is read from the signed XML here: an allow-list, plus SHA-1 for a provider with allowDeprecatedAlgorithms.
 const NS_MORE = 'http://www.w3.org/2001/04/xmldsig-more#';
 const NS_ENC = 'http://www.w3.org/2001/04/xmlenc#';
 const SECURE_SIGNATURE_ALGORITHMS = new Set(
@@ -65,7 +48,7 @@ const DTD_RE = /<!\s*(DOCTYPE|ENTITY)/i;
 
 const asList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : typeof v === 'string' ? [v] : []);
 
-/** The IdP / SP as samlify sees them, built the way the plugin builds them from the same config. */
+/** The IdP / SP as samlify sees them, built the way the plugin builds them. */
 function entities(p: SamlFileProvider, acsUrl: string, spEntityId: string, base: string) {
   const cfg = defaultSsoFor(p, base)?.samlConfig;
   const idpData = cfg?.idpMetadata;
@@ -102,16 +85,13 @@ function signatureAlgorithmsOf(samlContent: string): { signature: string[]; dige
 
 async function checkSamlResponseBinding(opts: {
   provider: SamlFileProvider;
-  /** base64 SAMLResponse from the POST body */
   samlResponse: string;
-  /** `<BETTER_AUTH_URL>/api/auth`, the base the plugin builds its URLs from (and the ACS URL is derived from; never from the request). */
+  /** `<BETTER_AUTH_URL>/api/auth`. */
   base: string;
-  /** Accept a response that answers no request of ours (IdP-initiated login). Default false. */
   allowIdpInitiated?: boolean;
   store: VerificationStore;
 }): Promise<GuardResult> {
   const { provider, store } = opts;
-  // This app's ACS URL for the provider, as the IdP was told: derived from the configured base, never from the request.
   const acsUrl = `${opts.base}/sso/saml2/sp/acs/${provider.id}`;
   const spEntityId = spEntityIdFor(provider, opts.base);
   if (!spEntityId || opts.samlResponse.length > MAX_RESPONSE_LENGTH) return { ok: false, code: 'unparsable' };
@@ -131,15 +111,13 @@ async function checkSamlResponseBinding(opts: {
     extract = parsed.extract as Record<string, unknown>;
     samlContent = parsed.samlContent as string;
   } catch {
-    // Signature, issuer, time or structure: the plugin refuses it with its own detail.
     return { ok: false, code: 'unparsable' };
   }
 
-  // The signed Audience must name us.
   if (!asList(extract.audience).includes(spEntityId)) return { ok: false, code: 'audience' };
 
-  // The plugin keys the account by `attributes[claims.userId] || NameID`: an assertion that omits the configured
-  // attribute would create a second identity for the person (account_not_linked later). Refuse it, as OIDC does.
+  // The plugin keys the account by `attributes[claims.userId] || NameID`: without the attribute it would create a
+  // second identity for the person. Refuse it, as OIDC does.
   const userIdAttr = provider.claims?.userId;
   if (userIdAttr) {
     const value = (extract.attributes as Record<string, unknown> | undefined)?.[userIdAttr];
@@ -160,15 +138,13 @@ async function checkSamlResponseBinding(opts: {
     return { ok: false, code: 'algorithm' };
   }
 
-  // The bearer confirmation INSIDE the signed assertion: where it is to be delivered and which request
-  // it answers. (The plugin refuses a response with more than one assertion, so there is one to read.)
+  // The bearer confirmation INSIDE the signed assertion (the plugin refuses more than one assertion).
   const extracted = saml.Extractor.extract(samlContent, [
     {
       key: 'confirmation',
       localPath: ['Response', 'Assertion', 'Subject', 'SubjectConfirmation', 'SubjectConfirmationData'],
       attributes: ['Recipient', 'InResponseTo'],
     },
-    // Present only when the Response element itself carries a signature.
     { key: 'responseSignature', localPath: ['Response', 'Signature', 'SignedInfo', 'Reference'], attributes: ['URI'] },
   ]);
   const confirmation = extracted.confirmation as unknown;
@@ -188,21 +164,18 @@ async function checkSamlResponseBinding(opts: {
     return { ok: false, code: 'destination' };
   }
 
-  // The request this answers: the signed value when there is one, else the Response's (which an
-  // attacker could strip or forge when only the assertion is signed, hence the cross-check).
+  // The Response-level value is not covered by an assertion-only signature, hence the cross-check.
   const text = (v: unknown) => (typeof v === 'string' && v !== '' ? v : null);
   const fromAssertion = text(signed.inResponseTo);
   const fromResponse = text(response.inResponseTo);
   if (fromAssertion && fromResponse && fromAssertion !== fromResponse) return { ok: false, code: 'unknown_request' };
   const allowIdpInitiated = opts.allowIdpInitiated === true;
-  // Without IdP-initiated logins, only the signed assertion-level value counts as proof of a request of ours.
   const inResponseTo = allowIdpInitiated ? (fromAssertion ?? fromResponse) : fromAssertion;
   if (inResponseTo === null) {
     return allowIdpInitiated ? { ok: true } : { ok: false, code: 'unsolicited' };
   }
 
-  // Answers a request: it must be one this app issued for THIS provider and still be open; it is
-  // consumed either way, so a response (or its copy) cannot answer the same request twice.
+  // It must answer an open request this app issued for THIS provider; consumed either way, so it answers once.
   const key = `${AUTHN_REQUEST_KEY_PREFIX}${inResponseTo}`;
   const stored = await store.find(key);
   await store.remove(key);
@@ -234,11 +207,7 @@ interface HookContext {
   };
 }
 
-/**
- * The `before` hook body for the ACS routes. Null when this request is not a SAML response POST
- * (nothing to check), otherwise the verdict. A provider the config does not know is left to the
- * unknown-provider guard in saml.ts.
- */
+/** The verdict on a SAML response POST to an ACS route of a configured provider; null for any other request. */
 async function guardAcsRequest(
   ctx: HookContext,
   providers: readonly SamlFileProvider[],
@@ -251,7 +220,7 @@ async function guardAcsRequest(
   const provider = providers.find((p) => p.id === providerId);
   if (!provider) return null;
 
-  // Derived from BETTER_AUTH_URL, not from ctx.context.baseURL (which may follow the request's Host).
+  // From BETTER_AUTH_URL, not ctx.context.baseURL (which may follow the request's Host).
   const base = baseOverride ?? authBaseUrl();
   if (!base) return { ok: false, code: 'unparsable' };
 
@@ -268,19 +237,13 @@ async function guardAcsRequest(
   });
 }
 
-/**
- * The better-auth `before` hook for installations with SAML providers: unknown provider ids are a
- * plain 404, and a SAML response must pass checkSamlResponseBinding before the plugin sees it.
- */
+/** The better-auth `before` hook with SAML providers: unknown provider ids are a 404, responses are checked first. */
 export function samlBeforeHook(
   providers: readonly SamlFileProvider[],
   options: {
-    /**
-     * Called (and awaited) before a refused response is answered. A request refused in a `before` hook
-     * never reaches the `after` hooks, so the failed-login audit has to be fed from here.
-     */
+    /** Awaited before a refusal is answered: a request refused here never reaches the `after` (audit) hooks. */
     onRefused?: (ctx: unknown) => Promise<void>;
-    /** `<BETTER_AUTH_URL>/api/auth`; default authBaseUrl(). A test seam: production never passes it. */
+    /** Test seam: `<BETTER_AUTH_URL>/api/auth`, default authBaseUrl(). */
     base?: string;
   } = {},
 ) {

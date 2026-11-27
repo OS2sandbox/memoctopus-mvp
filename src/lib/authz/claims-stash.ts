@@ -1,9 +1,5 @@
-// Hand-over of the role/group claims of an OIDC login from the profile mapper (which
-// sees the merged id_token + userinfo claims, but does not know the app user yet) to the
-// login hook (which knows the user, but only has the id_token stored on the account).
-// Both run inside ONE request in ONE process, so a short-lived in-memory map is enough;
-// nothing is persisted here, entries expire after a minute, and the map is size-capped.
-// What is held is only the claims the provider's role/group config reads (claimSubset).
+// Hand-over of an OIDC login's role/group claims (claimSubset) from the profile mapper to the login hook, inside
+// one request: in memory only, entries expire after a minute, and the map is size-capped.
 
 const TTL_MS = 60_000;
 const MAX_ENTRIES = 1000;
@@ -24,7 +20,7 @@ function sweep(now: number): void {
 
 export function stashLoginClaims(providerId: string, accountId: string, claims: Record<string, unknown>): void {
   const now = Date.now();
-  sweep(now); // an entry nobody takes (a login that failed after the mapper ran) must not outlive its minute
+  sweep(now);
   stash.set(keyOf(providerId, accountId), { claims, expiresAt: now + TTL_MS });
 }
 

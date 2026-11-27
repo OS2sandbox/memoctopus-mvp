@@ -22,16 +22,11 @@ const READ_ONLY_TEXT: Record<MeResponse['source'], string> = {
   local: 'Den lokale organisationsadministration er slået fra.',
 };
 
-/**
- * The "Organisation" section of the users page: the unit tree with member counts and, in local
- * mode, create/edit/delete/members. The page (access.manage) owns the data and passes it in, so
- * one read serves both this section and the role-grant dialog.
- */
+/** The "Organisation" section of the users page: the unit tree and, in local mode, create/edit/delete/members. */
 export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsState }) {
   const { toast } = useToast();
   const { units, loading, error: loadError, reload: load } = org;
   const [form, setForm] = useState<FormState>({ open: false });
-  // The unit whose members are being edited (local mode, local units only).
   const [members, setMembers] = useState<OrgUnit | null>(null);
   // Units with an open member panel; `opened` keeps a panel mounted (hidden) after the first expand so it loads once.
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -43,10 +38,8 @@ export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsSt
 
   const rows = useMemo(() => flattenOrgTree(units), [units]);
 
-  // Advisory only: the page gate guarantees access.manage and the server re-checks every write;
-  // these flags just keep the UI from offering actions it would answer with 403/409.
+  // Advisory only: the server re-checks every write.
   const canWrite = !me.readOnly;
-  // Unit | Members, plus an actions column only where there are actions (local mode).
   const columns = canWrite ? 3 : 2;
 
   function toggleUnit(uuid: string) {
@@ -136,18 +129,7 @@ export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsSt
                             onClick={() => toggleUnit(unit.uuid)}
                             className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--muted)] hover:text-[var(--ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                           >
-                            <svg
-                              aria-hidden
-                              width="12"
-                              height="12"
-                              viewBox="0 0 12 12"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.5"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              style={{ transform: isOpen ? 'rotate(90deg)' : undefined, transition: 'transform 120ms' }}
-                            >
+                            <svg aria-hidden width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ transform: isOpen ? 'rotate(90deg)' : undefined, transition: 'transform 120ms' }}>
                               <path d="M4 2l4 4-4 4" />
                             </svg>
                           </button>
@@ -159,22 +141,10 @@ export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsSt
                         <TableCell>
                           {editable ? (
                             <div className="flex flex-wrap gap-2">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                aria-label={`Rediger medlemmer i ${unit.name}`}
-                                onClick={() => setMembers(unit)}
-                              >
+                              <Button type="button" size="sm" variant="outline" aria-label={`Rediger medlemmer i ${unit.name}`} onClick={() => setMembers(unit)}>
                                 Medlemmer
                               </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                aria-label={`Rediger ${unit.name}`}
-                                onClick={() => setForm({ open: true, unit })}
-                              >
+                              <Button type="button" size="sm" variant="outline" aria-label={`Rediger ${unit.name}`} onClick={() => setForm({ open: true, unit })}>
                                 Rediger
                               </Button>
                               <Button
@@ -200,12 +170,7 @@ export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsSt
                       <TableRow hidden={!isOpen} className="bg-[var(--surface-2)] hover:bg-[var(--surface-2)]">
                         <TableCell colSpan={columns} className="pb-3 pt-1">
                           <div style={{ paddingLeft: depth * 20 + 28 }}>
-                            <OrgUnitMembersList
-                              key={membersRev}
-                              id={panelId}
-                              unitUuid={unit.uuid}
-                              unitName={unit.name}
-                            />
+                            <OrgUnitMembersList key={membersRev} id={panelId} unitUuid={unit.uuid} unitName={unit.name} />
                           </div>
                         </TableCell>
                       </TableRow>
@@ -235,23 +200,48 @@ export function OrganisationAdmin({ me, org }: { me: MeResponse; org: OrgUnitsSt
         onSaved={membersSaved}
       />
 
-      <Dialog open={remove !== null} onOpenChange={(o) => !o && !removing && setRemove(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Slet enhed</DialogTitle>
-            <DialogDescription>{remove ? `Vil du slette enheden »${remove.name}«?` : ''}</DialogDescription>
-          </DialogHeader>
-          <ErrorBanner message={removeError} className="mt-3" />
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setRemove(null)} disabled={removing}>
-              Annuller
-            </Button>
-            <Button type="button" variant="destructive" onClick={confirmRemove} disabled={removing}>
-              {removing ? 'Sletter …' : 'Bekræft sletning'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={remove !== null}
+        title="Slet enhed"
+        question={remove ? `Vil du slette enheden »${remove.name}«?` : ''}
+        error={removeError}
+        busy={removing}
+        confirmLabel={removing ? 'Sletter …' : 'Bekræft sletning'}
+        onCancel={() => setRemove(null)}
+        onConfirm={confirmRemove}
+      />
     </section>
+  );
+}
+
+/** Yes/no dialog of the admin pages; stays open (with the server's message) when the action fails. */
+export function ConfirmDialog(p: {
+  open: boolean;
+  title: string;
+  question: string;
+  error: string | null;
+  busy: boolean;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog open={p.open} onOpenChange={(o) => !o && !p.busy && p.onCancel()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{p.title}</DialogTitle>
+          <DialogDescription>{p.question}</DialogDescription>
+        </DialogHeader>
+        <ErrorBanner message={p.error} className="mt-3" />
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={p.onCancel} disabled={p.busy}>
+            Annuller
+          </Button>
+          <Button type="button" variant="destructive" onClick={p.onConfirm} disabled={p.busy}>
+            {p.confirmLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -1,9 +1,8 @@
-// Client-side view of GET /api/me. Pure (no env, no DB) so it can be bundled
-// into client components. Everything derived here is advisory: the server
-// re-checks every capability on every request.
+// Client-side view of GET /api/me (pure, bundled into client components). Advisory only:
+// the server re-checks every capability on every request.
 import { visibleSections, type AdminSection } from './admin-sections';
 import type { AccessSource } from './config';
-import type { Capability, Principal, RoleKey } from './types';
+import type { Capability, RoleKey } from './types';
 
 export interface MeResponse {
   user: { id: string; name: string; email: string };
@@ -33,17 +32,13 @@ export function isMeResponse(value: unknown): value is MeResponse {
 }
 
 /** /api/me answers 403 for disabled users, so a successful response is never disabled. */
-export function meToPrincipal(me: MeResponse): Principal {
-  return {
+export function visibleSectionsForMe(me: MeResponse): AdminSection[] {
+  return visibleSections({
     userId: me.user.id,
     directoryUserUuid: null,
     roles: me.roles,
     capabilities: me.capabilities,
     disabled: false,
     source: me.source,
-  };
-}
-
-export function visibleSectionsForMe(me: MeResponse): AdminSection[] {
-  return visibleSections(meToPrincipal(me));
+  });
 }

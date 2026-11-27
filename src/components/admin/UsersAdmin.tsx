@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableCell, TableEmptyRow, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -14,34 +13,18 @@ import { useMe } from '@/lib/hooks/use-me';
 import type { AccessSource } from '@/lib/authz/config';
 import { apiRequest } from './api';
 import { AdminPage } from './AdminPage';
-import { OrganisationAdmin } from './OrganisationAdmin';
+import { ConfirmDialog, OrganisationAdmin } from './OrganisationAdmin';
 import { RoleGrantDialog } from './RoleGrantDialog';
 import { RoleSourceCard } from './RoleSourceCard';
 import { LastSyncLine, SyncStatus, canSeeSyncRun, useSyncRun } from './SyncStatus';
 import { useOrgUnits } from './useOrgUnits';
 
 // Mirrors AssignmentView / AppUserView from the access service (JSON, so dates are strings).
-interface Assignment {
-  id: string;
-  roleKey: string;
-  startDate: string | null;
-  stopDate: string | null;
-  source: string;
-  active: boolean;
-}
-
-interface AppUser {
-  id: string;
-  name: string;
-  email: string;
-  directoryUserUuid: string | null;
-  disabled: boolean;
-  roles: Assignment[];
-}
+type Assignment = { id: string; roleKey: string; startDate: string | null; stopDate: string | null; source: string; active: boolean };
+type AppUser = { id: string; name: string; email: string; directoryUserUuid: string | null; disabled: boolean; roles: Assignment[] };
 
 const roleName = (key: string) => (isRoleKey(key) ? roleLabels[key] : key);
-const sourceName = (s: string) =>
-  s === 'local' || s === 'rollekatalog' || s === 'claims' ? sourceLabels[s as AccessSource] : s;
+const sourceName = (s: string) => (Object.hasOwn(sourceLabels, s) ? sourceLabels[s as AccessSource] : s);
 const day = (iso: string) => iso.slice(0, 10);
 
 function inactiveReason(a: Assignment, now = Date.now()): string {
@@ -53,15 +36,14 @@ function inactiveReason(a: Assignment, now = Date.now()): string {
 export function UsersAdmin() {
   const { data: me, loading: meLoading, error: meError } = useMe();
   const { toast } = useToast();
-  // One read of the latest sync run serves the explanation card, the "last synchronised" line and the sync panel.
+  // One read of the latest sync run serves the card, the "last synchronised" line and the sync panel.
   const sync = useSyncRun(!!me && canSeeSyncRun(me));
   const [users, setUsers] = useState<AppUser[]>([]);
-  // The org units of the Organisation section below.
   const org = useOrgUnits();
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [truncated, setTruncated] = useState(false);
-  // Only the newest request may write state, so a slow old response cannot overwrite a newer search.
+  // Only the newest request may write state (a slow old response must not overwrite a newer search).
   const requestSeq = useRef(0);
   const [q, setQ] = useState('');
   const [appliedQ, setAppliedQ] = useState('');
@@ -90,8 +72,7 @@ export function UsersAdmin() {
     load(appliedQ);
   }, [load, appliedQ]);
 
-  // Advisory only: the page gate guarantees access.manage, so this only hides controls in
-  // Rollekatalog mode. The server re-checks capability, mode and row ownership on every write.
+  // Advisory only: the server re-checks capability and mode on every write.
   const canWrite = !!me && !me.readOnly;
 
   async function confirmRevoke() {
@@ -100,10 +81,7 @@ export function UsersAdmin() {
     setRevokeError(null);
     const res = await apiRequest(`/api/admin/access/assignments/${revoke.assignment.id}`, { method: 'DELETE' });
     setRevoking(false);
-    if (!res.ok) {
-      setRevokeError(res.message);
-      return;
-    }
+    if (!res.ok) return setRevokeError(res.message);
     toast({ message: `Rollen »${roleName(revoke.assignment.roleKey)}« er fjernet fra ${revoke.user.name}`, variant: 'success' });
     setRevoke(null);
     load(appliedQ);
@@ -125,9 +103,7 @@ export function UsersAdmin() {
         }}
       >
         <Input aria-label="Søg i brugere" placeholder="Søg på navn eller e-mail" maxLength={100} value={q} onChange={(e) => setQ(e.target.value)} />
-        <Button type="submit" variant="outline">
-          Søg
-        </Button>
+        <Button type="submit" variant="outline">Søg</Button>
       </form>
 
       {loading || meLoading ? (
@@ -228,32 +204,21 @@ export function UsersAdmin() {
         <RoleGrantDialog
           open={grantFor !== null}
           onOpenChange={(o) => !o && setGrantFor(null)}
-          user={grantFor ? { id: grantFor.id, name: grantFor.name } : null}
+          user={grantFor}
           onGranted={() => load(appliedQ)}
         />
       )}
 
-      <Dialog open={revoke !== null} onOpenChange={(o) => !o && !revoking && setRevoke(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Fjern rolle</DialogTitle>
-            <DialogDescription>
-              {revoke
-                ? `Vil du fjerne rollen »${roleName(revoke.assignment.roleKey)}« fra ${revoke.user.name}?`
-                : ''}
-            </DialogDescription>
-          </DialogHeader>
-          <ErrorBanner message={revokeError} className="mt-3" />
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setRevoke(null)} disabled={revoking}>
-              Annuller
-            </Button>
-            <Button type="button" variant="destructive" onClick={confirmRevoke} disabled={revoking}>
-              {revoking ? 'Fjerner …' : 'Bekræft fjernelse'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <ConfirmDialog
+        open={revoke !== null}
+        title="Fjern rolle"
+        question={revoke ? `Vil du fjerne rollen »${roleName(revoke.assignment.roleKey)}« fra ${revoke.user.name}?` : ''}
+        error={revokeError}
+        busy={revoking}
+        confirmLabel={revoking ? 'Fjerner …' : 'Bekræft fjernelse'}
+        onCancel={() => setRevoke(null)}
+        onConfirm={confirmRevoke}
+      />
     </AdminPage>
   );
 }

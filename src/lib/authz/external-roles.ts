@@ -1,31 +1,18 @@
-// The role/group CATALOGUE (public.external_roles): the only role and group values the
-// app stores for a person (public.user_external_roles) and the only ones a shared prompt
-// can be targeted at. It is filled from a source: today the optional `catalogue` section
-// of AUTH_CONFIG_FILE (source 'config', so an installation without Rollekatalog works),
-// later the Rollekatalog's role list (source 'rollekatalog', written by its own sync).
-//
-// A config entry wins over a Rollekatalog row with the same key (it takes the row over), and an
-// entry that leaves the file is DEACTIVATED, not deleted, so a prompt that still targets it
-// keeps the reference (the person simply stops matching it at their next login).
+// The role/group CATALOGUE (public.external_roles) from the `catalogue` section of AUTH_CONFIG_FILE (source
+// 'config'). A config entry takes over a Rollekatalog row with the same key; one that leaves the file is
+// DEACTIVATED, never deleted, so a prompt that targets it keeps the reference.
 import { authConfigCatalogue, authConfigCatalogueState, type CatalogueEntry, type CatalogueState } from '@/lib/auth/providers';
 import { defaultRunner, errorLabel, type SqlRunner } from './pg-runner';
 
 interface CatalogueSyncResult {
-  /** Entries written (inserted or refreshed). */
   upserted: number;
-  /** Config entries that are no longer in the file and were marked inactive. */
   deactivated: number;
-  /** Why nothing was changed: the section was unusable, or empty while the file did not say 'absent'. */
   skipped?: 'invalid' | 'empty';
 }
 
 /**
- * Loads the config catalogue into public.external_roles.
- *
- * What may be DEACTIVATED is guarded, because deactivating drops people's stored values at their next login and
- * unlinks nothing a prompt targets, but a wrong guess is costly: an unreadable or invalid file (a missing mount, a
- * typo, a half-written edit) must never wipe the catalogue, and an EMPTY list only deactivates when the file
- * says so by having no catalogue section at all ('absent'). With state 'invalid' nothing is written.
+ * Loads the config catalogue into public.external_roles. An invalid/unreadable section writes nothing, and an
+ * EMPTY list deactivates only when the file has no catalogue section at all ('absent').
  */
 export async function syncConfigCatalogue(
   entries: readonly CatalogueEntry[] = authConfigCatalogue(),
@@ -45,10 +32,8 @@ export async function syncConfigCatalogue(
   const names = entries.map((e) => e.name);
 
   return runner.transaction(async (tx) => {
-    // One writer at a time: two instances starting together must not interleave their sets.
     await tx.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['referat:external-roles-config']);
 
-    // Config wins: a Rollekatalog row with the same key is taken over, so the entry stays active while the file lists it.
     const upserted = await tx.query(
       `INSERT INTO public.external_roles AS e (kind, identifier, name, source, active, synced_at)
        SELECT c.kind, c.identifier, c.name, 'config', true, now()
@@ -90,13 +75,9 @@ function scheduleRetry(): void {
   retryTimer.unref?.();
 }
 
-/**
- * Once per process, never throws: a failure is a content-free warning and is RETRIED with a growing delay
- * (a database that is not up yet at boot must not leave the catalogue unsynced until the next restart).
- */
+/** Once per process, never throws: a failure is a content-free warning, RETRIED with a growing delay. */
 export async function syncConfigCatalogueOnce(): Promise<CatalogueSyncResult | 'failed' | 'skipped'> {
-  // `next build` runs register() too, possibly with a database but without the runtime's AUTH_CONFIG_FILE: an
-  // 'absent' catalogue would then deactivate every stored config entry. Same guard as checkConfigOnce.
+  // `next build` runs register() without the runtime's AUTH_CONFIG_FILE: 'absent' would deactivate everything.
   if (process.env.NEXT_PHASE === 'phase-production-build') return 'skipped';
   if (synced) return 'skipped';
   synced = true;

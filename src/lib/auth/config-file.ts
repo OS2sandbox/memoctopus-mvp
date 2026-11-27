@@ -1,55 +1,24 @@
-// The optional JSON file that configures identity providers and role claims per
-// installation (AUTH_CONFIG_FILE), so a municipality can wire its own IdP without a
-// code change or a rebuild. Reading and validating it is all this module does; which
-// providers are actually enabled is decided in ./providers.ts.
+// Reads and validates AUTH_CONFIG_FILE, the per-installation JSON with the identity providers (`providers`), the
+// claim -> role mapping (`roles`) and the role/group `catalogue` (format: docs/central-access/idp.md); which
+// providers are enabled is decided in ./providers.ts. `${ENV_VAR}` in a string is expanded from process.env, and
+// the file is read ONCE per process. Server-only, no @/lib/db.
 //
-//   {
-//     "providers": [ { "type": "oidc" | "entra" | "saml", "id": "...", ... } ],
-//     "roles":     { "appRoleMap": { "<claim value>": "admin" }, "groupRoleMap": { ... } },
-//     "catalogue": [ { "kind": "role" | "group", "identifier": "...", "name": "..." } ]
-//   }
-//
-// `${ENV_VAR}` in any string is replaced from process.env (so secrets stay out of the
-// file). The file is read ONCE per process (a restart picks up an edit), so the server
-// and the sign-in page can never disagree about it. Server-only, no @/lib/db.
-//
-// Failure policy, by section:
-//  - a provider that is invalid (or references an unset ${VAR}, or an unreadable
-//    metadata file) is skipped with a content-free warning: the other logins still work,
-//    like a bad OIDC_PROVIDER_ID always did;
-//  - `roles` that is invalid FAILS CLOSED: nobody gets a role from claims (a typo in a
-//    security mapping must never widen or silently narrow access in an unknown way);
-//  - `catalogue` that is invalid is dropped: no catalogue means no role/group values are
-//    stored for anybody (privacy-minimising). Its state ('absent' | 'invalid' | 'ok') is
-//    reported, so that authz/external-roles.ts never deactivates the stored catalogue because
-//    of an unreadable file.
-//
-// Security rules enforced here (a provider that breaks one is skipped with a warning):
-//  - every IdP URL is https (http only for a loopback host outside production);
-//  - in production an oidc/saml provider needs BETTER_AUTH_URL to be a valid https URL;
-//  - Entra needs ONE tenant (a GUID): "common" / "organizations" / "consumers" accept any
-//    tenant of the world, and group GUIDs / app role names are only unique inside one;
-//  - ACCESS_SOURCE=claims: an OIDC provider may not use a multi-tenant authority and must
-//    give a discoveryUrl or issuer (the id token's `iss` is checked against it);
-//  - `claims.userId` may not be a mutable, re-assignable attribute (e-mail, upn, name ...).
-// Warnings name the section, the provider id or index and the field path, never a value
-// (the keys of a role map are claim values and are redacted too).
+// Failure policy: an invalid provider is skipped with a content-free warning (the others still work); an
+// invalid `roles` section FAILS CLOSED (nobody gets a role from claims); an invalid `catalogue` is dropped and
+// reported as 'invalid', so authz/external-roles.ts never deactivates the stored catalogue over a bad file.
+// Warnings name the section, provider index and field path, never a value (role map keys are claim values).
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { ROLE_KEYS, type RoleKey } from '@/lib/authz/types';
 import { UUID_RE } from '@/lib/ids';
 import { isHttpsOrLoopbackHttp } from '@/lib/net/url-policy';
 
-// providerId ends up in the callback path and in accounts.provider_id, so it must be a
-// safe URL segment. 'microsoft' is the id of the built-in Entra provider and may not be
-// reused by another identity source (two sources writing one provider_id would cross-match).
+// providerId ends up in the callback path and in accounts.provider_id, so it must be a safe URL segment.
 export const PROVIDER_ID_RE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const ENTRA_PROVIDER_ID = 'microsoft';
 /**
- * Ids no provider may take: 'microsoft' is the built-in Entra provider; 'credential' is
- * better-auth's e-mail/password account provider; 'password' and 'unknown' are the audit
- * log's method / provider placeholders. Two identity sources writing one accounts.provider_id
- * would cross-match, and a look-alike would be indistinguishable in the log.
+ * Ids no provider may take (the built-in Entra provider, better-auth's password account, the audit log's
+ * placeholders): two sources writing one accounts.provider_id would cross-match, a look-alike would fool the log.
  */
 export const RESERVED_PROVIDER_IDS: readonly string[] = [ENTRA_PROVIDER_ID, 'credential', 'password', 'unknown'];
 
@@ -64,7 +33,7 @@ function isAllowedIdpUrl(raw: string): boolean {
   return isHttpsOrLoopbackHttp(u, process.env.NODE_ENV !== 'production');
 }
 
-/** ACCESS_SOURCE=claims, read straight from the environment (config.ts imports this module, not the other way round). */
+/** ACCESS_SOURCE=claims, read straight from the environment (authz/config.ts imports this module, not vice versa). */
 export function claimsModeConfigured(): boolean {
   return (process.env.ACCESS_SOURCE ?? '').trim().toLowerCase() === 'claims';
 }
@@ -98,10 +67,7 @@ function baseUrlProblem(): string | null {
 /** Claim names that identify a person only by something an administrator can change or re-assign. */
 const MUTABLE_USERID_CLAIMS = new Set(['email', 'mail', 'upn', 'preferred_username', 'name', 'email_verified']);
 
-/**
- * SAML attribute names are often URIs (`http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name`):
- * the last path segment is what tells a mutable name or address from a stable id. Matched case-insensitively.
- */
+/** SAML attribute names are often URIs: their last segment tells a mutable name or address from a stable id. */
 const MUTABLE_SAML_USERID_NAMES = new Set([
   'email', 'emailaddress', 'mail', 'upn', 'userprincipalname', 'preferred_username', 'preferredusername',
   'name', 'displayname', 'givenname', 'surname', 'samaccountname', 'mailnickname',
@@ -115,14 +81,10 @@ function isMutableUserIdAttribute(attribute: string): boolean {
 
 const nonEmpty = (max: number) => z.string().trim().min(1).max(max);
 const urlString = z.string().trim().url().max(2048);
-/** The `prompt` parameter an OIDC / Entra provider may send to the IdP. */
 const IDP_PROMPTS = ['login', 'select_account', 'consent'] as const;
 export type IdpPrompt = (typeof IDP_PROMPTS)[number];
 
-/** An IdP endpoint: https only (http for a loopback host outside production). */
 const idpUrl = urlString.refine(isAllowedIdpUrl, { message: 'insecure_url' });
-
-// ─── Claims ──────────────────────────────────────────────────────────────────
 
 export interface ClaimListSpec {
   /** Claim (OIDC) or attribute (SAML) name; a dotted path is tried when the exact key is absent. */
@@ -145,7 +107,6 @@ const claimList = z
   ])
   .optional();
 
-/** Which claim names carry the identity fields. Defaults are the OIDC standard names. */
 const claimMapping = z
   .object({
     email: nonEmpty(512).optional(),
@@ -155,7 +116,7 @@ const claimMapping = z
     emailVerified: nonEmpty(512).optional(),
     firstName: nonEmpty(512).optional(),
     lastName: nonEmpty(512).optional(),
-    /** SAML only: attributes copied into the whitelisted identity snapshot (OIDC tokens already carry them). */
+    /** SAML only (OIDC tokens already carry them). */
     upn: nonEmpty(512).optional(),
     preferredUsername: nonEmpty(512).optional(),
   })
@@ -163,8 +124,6 @@ const claimMapping = z
   .optional();
 
 export type ClaimMapping = NonNullable<z.infer<typeof claimMapping>>;
-
-// ─── Providers ───────────────────────────────────────────────────────────────
 
 const providerId = z
   .string()
@@ -191,12 +150,8 @@ const oidcSchema = z
     userInfoUrl: idpUrl.optional(),
     scopes: scopes.default(['openid', 'profile', 'email']),
     pkce: z.boolean().default(true),
-    /**
-     * Sent as the `prompt` parameter. "login" forces a fresh sign-in at the IdP every time, which is what a shared
-     * workstation needs (signing out of the app does not sign the person out of the IdP, see idp.md section 5).
-     */
+    /** `prompt` / `max_age` sent to the IdP: session hygiene on shared workstations (idp.md section 5). */
     prompt: z.enum(IDP_PROMPTS).optional(),
-    /** Sent as `max_age` (seconds): the IdP must re-authenticate a person whose own session is older. 0 = always. */
     maxAge: z.number().int().min(0).max(86_400).optional(),
     claims: claimMapping,
     rolesClaim: claimList,
@@ -216,17 +171,13 @@ const entraSchema = z
     enabled: z.boolean().default(true),
     clientId: nonEmpty(512),
     clientSecret: nonEmpty(4096),
-    /**
-     * The ONE tenant (a GUID) whose people may sign in. Required: "common" / "organizations" /
-     * "consumers" let any tenant of the world in, and the group GUIDs and app role names that
-     * carry the roles are only unique inside a tenant.
-     */
+    /** ONE tenant GUID: the multi-tenant authorities let any tenant in, and group GUIDs / app role names are only unique inside one. */
     tenantId: z
       .string()
       .trim()
       .refine(isGuid, { message: 'tenant_guid_required' })
       .transform((v) => v.toLowerCase()),
-    /** Extra scopes. openid, profile and email are always requested; offline_access only with TEAMS_GRAPH_ENABLED (otherwise no refresh token is requested or kept). */
+    /** Extra scopes beside openid, profile and email (offline_access only with TEAMS_GRAPH_ENABLED). */
     scopes: scopes.optional(),
     prompt: z.enum(IDP_PROMPTS).optional(),
     rolesClaim: claimList,
@@ -240,33 +191,19 @@ const samlSchema = z
     id: providerId,
     label,
     enabled: z.boolean().default(true),
-    /** IdP metadata XML read from this file (preferred: carries endpoints, entity id and certificate). */
+    /** IdP metadata (preferred), or else its single-sign-on URL, entity id and PEM signing certificate(s). */
     idpMetadataFile: nonEmpty(1024).optional(),
     idpMetadataXml: z.string().trim().min(1).max(500_000).optional(),
-    /** Without metadata: the IdP's single-sign-on URL, entity id and PEM signing certificate. */
     entryPoint: idpUrl.optional(),
     idpEntityId: nonEmpty(1024).optional(),
-    /** PEM signing certificate; a list during a certificate rollover (any of them verifies). */
     cert: z.union([z.string().trim().min(1).max(20_000), z.array(z.string().trim().min(1).max(20_000)).min(1).max(5)]).optional(),
-    /**
-     * Our entity id (SP); default: the metadata URL of this installation for this provider. The response's
-     * Audience must equal it (saml-guard), so this is the setting to change when the IdP requires another value.
-     * There is deliberately no separate `audience` option: the plugin never reads one.
-     */
+    /** Our SP entity id (default: our metadata URL). The Audience must equal it; there is no `audience` option. */
     spEntityId: nonEmpty(1024).optional(),
     authnRequestsSigned: z.boolean().default(false),
-    /**
-     * Accept a response that answers no AuthnRequest of ours (login started at the IdP's portal). Default FALSE:
-     * an IdP-initiated response cannot be tied to a browser that started a login here, so it is login-CSRF
-     * material. With false, every response must carry a SIGNED InResponseTo that answers a request this app issued.
-     */
+    /** Accept a response that answers no AuthnRequest of ours (IdP-initiated: login-CSRF material, so off by default). */
     allowIdpInitiated: z.boolean().default(false),
-    /**
-     * Accept responses signed with SHA-1 (and RSA1_5 / 3DES). Default false: they are rejected. The escape is
-     * installation-wide (the plugin has one switch): if any SAML provider sets it, all of them warn instead of reject.
-     */
+    /** Accept SHA-1 signatures. Installation-wide (the plugin has one switch): one provider opts all of them in. */
     allowDeprecatedAlgorithms: z.boolean().default(false),
-    /** PEM private key used to sign AuthnRequests (only with authnRequestsSigned). */
     signingPrivateKey: z.string().trim().min(1).max(20_000).optional(),
     signatureAlgorithm: nonEmpty(200).optional(),
     digestAlgorithm: nonEmpty(200).optional(),
@@ -290,11 +227,8 @@ type EntraFileProvider = z.infer<typeof entraSchema>;
 export type SamlFileProvider = z.infer<typeof samlSchema> & { idpMetadata?: string };
 type FileProvider = OidcFileProvider | EntraFileProvider | SamlFileProvider;
 
-// Picked by hand rather than z.discriminatedUnion: two of the three carry refinements, and a
-// per-type schema also gives a precise warning ("unknown type") instead of a union error.
+// Picked by hand rather than z.discriminatedUnion: two carry refinements, and "unknown type" is a clearer warning.
 const PROVIDER_SCHEMAS = { oidc: oidcSchema, entra: entraSchema, saml: samlSchema } as const;
-
-// ─── Roles and catalogue ─────────────────────────────────────────────────────
 
 const roleKey = z.enum(ROLE_KEYS);
 const roleMapEntry = z.union([
@@ -303,14 +237,8 @@ const roleMapEntry = z.union([
 ]);
 const roleMap = z.record(nonEmpty(512), roleMapEntry).refine((m) => Object.keys(m).length <= 500, 'too many entries');
 
-const providerRoleMaps = z
-  .object({
-    /** Values of the provider's `rolesClaim` -> app role. */
-    appRoleMap: roleMap.default({}),
-    /** Values of the provider's `groupsClaim` -> app role. */
-    groupRoleMap: roleMap.default({}),
-  })
-  .strict();
+/** Values of the provider's `rolesClaim` / `groupsClaim` -> app role. */
+const providerRoleMaps = z.object({ appRoleMap: roleMap.default({}), groupRoleMap: roleMap.default({}) }).strict();
 
 const rolesSchema = z
   .object({
@@ -329,11 +257,7 @@ const catalogueEntry = z
     kind: z.enum(['role', 'group']),
     identifier: nonEmpty(200),
     name: nonEmpty(200),
-    /**
-     * Provider ids whose claim values this entry belongs to. Absent = every provider. With it, a login through
-     * another provider that happens to carry the same value stores nothing, so provider B's values never match
-     * a prompt target meant for provider A.
-     */
+    /** Provider ids this entry's values belong to (absent = all), so provider B's values never match A's targets. */
     providers: z.array(z.string().trim().toLowerCase().regex(PROVIDER_ID_RE)).min(1).max(20).optional(),
   })
   .strict();
@@ -355,11 +279,7 @@ export type RolesConfig =
   | { state: 'invalid' }
   | ({
       state: 'ok';
-      /**
-       * The global maps. They apply to a provider without its own `byProvider` entry ONLY when the file has exactly one
-       * provider (`providerCount`): with several providers, one provider's role names must not grant roles through
-       * another.
-       */
+      /** The global maps apply to a provider without a `byProvider` entry only when the file lists ONE provider. */
       byProvider: ReadonlyMap<string, ProviderRoleMaps>;
       providerCount: number;
     } & ProviderRoleMaps);
@@ -368,7 +288,6 @@ export interface CatalogueEntry {
   kind: 'role' | 'group';
   identifier: string;
   name: string;
-  /** Provider ids this entry is for; absent = all. */
   providers?: string[];
 }
 
@@ -384,22 +303,8 @@ interface LoadedAuthConfig {
   catalogueState: CatalogueState;
 }
 
-const NOT_CONFIGURED: LoadedAuthConfig = {
-  configured: false,
-  providers: [],
-  roles: { state: 'unset' },
-  catalogue: [],
-  catalogueState: 'absent',
-};
-const UNUSABLE: LoadedAuthConfig = {
-  configured: true,
-  providers: [],
-  roles: { state: 'invalid' },
-  catalogue: [],
-  catalogueState: 'invalid',
-};
-
-// ─── ${ENV} expansion ────────────────────────────────────────────────────────
+const NOT_CONFIGURED: LoadedAuthConfig = { configured: false, providers: [], roles: { state: 'unset' }, catalogue: [], catalogueState: 'absent' };
+const UNUSABLE: LoadedAuthConfig = { configured: true, providers: [], roles: { state: 'invalid' }, catalogue: [], catalogueState: 'invalid' };
 
 const ENV_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
@@ -422,10 +327,7 @@ function expandEnv(value: unknown, missing: Set<string>): unknown {
   return value;
 }
 
-/**
- * Zod issues as `path:code` pairs: never the offending value (it may be a secret). The key
- * of a role map IS a claim value (a role or group name), so it is redacted to `*` too.
- */
+/** Zod issues as `path:code` pairs, never a value; a role map key is a claim value, so it is redacted to `*`. */
 function issueSummary(err: z.ZodError): string {
   return err.issues
     .slice(0, 5)
@@ -443,8 +345,6 @@ function issueSummary(err: z.ZodError): string {
 function warn(message: string): void {
   console.warn(`[auth] ${message}`);
 }
-
-// ─── Loading ─────────────────────────────────────────────────────────────────
 
 function readJsonFile(path: string): unknown | undefined {
   try {
@@ -488,7 +388,6 @@ function parseProvider(raw: unknown, index: number, seen: Set<string>): FileProv
   }
 
   if (provider.type === 'oidc') {
-    // The userId claim is the account key: it must never be something that can be edited or re-assigned.
     if (provider.claims?.userId && MUTABLE_USERID_CLAIMS.has(provider.claims.userId.trim().toLowerCase())) {
       warn(`Ignoring ${where}: claims.userId must be a stable identifier (sub, oid, ...), not an address or a name.`);
       return null;
@@ -507,7 +406,6 @@ function parseProvider(raw: unknown, index: number, seen: Set<string>): FileProv
   }
 
   if (provider.type === 'saml') {
-    // The metadata file is read here, once, so a missing file disables just this provider.
     if (provider.idpMetadataFile) {
       try {
         provider.idpMetadata = readFileSync(provider.idpMetadataFile, 'utf8');
@@ -518,7 +416,6 @@ function parseProvider(raw: unknown, index: number, seen: Set<string>): FileProv
     } else if (provider.idpMetadataXml) {
       provider.idpMetadata = provider.idpMetadataXml;
     }
-    // The endpoints inside the metadata are IdP URLs too.
     if (provider.idpMetadata) {
       const locations = [...provider.idpMetadata.matchAll(/\bLocation\s*=\s*["']([^"']*)["']/g)].map((m) => m[1].replaceAll('&amp;', '&'));
       if (locations.some((l) => !isAllowedIdpUrl(l))) {
@@ -543,8 +440,7 @@ function parseProvider(raw: unknown, index: number, seen: Set<string>): FileProv
 }
 
 function parseRoles(raw: unknown, providerIds: readonly string[], entryCount: number): RolesConfig {
-  // The global maps mean "the file's one provider": judged by the entries LISTED, not by the ones that survived
-  // validation, or a skipped / disabled provider A would hand its maps to a guest IdP B.
+  // Judged by the entries LISTED, or a skipped / disabled provider A would hand its global maps to a guest IdP B.
   const providerCount = Math.max(entryCount, providerIds.length);
   if (raw === undefined) return { state: 'unset' };
   const missing = new Set<string>();
@@ -563,7 +459,6 @@ function parseRoles(raw: unknown, providerIds: readonly string[], entryCount: nu
   const byProvider = new Map<string, ProviderRoleMaps>();
   for (const [id, maps] of Object.entries(parsed.data.byProvider)) {
     if (!providerIds.includes(id)) {
-      // Not fatal (the provider may just be disabled), and it grants nothing: only the named provider reads this entry.
       warn('roles.byProvider names a provider id that is not configured; that entry is unused.');
     }
     byProvider.set(id, { appRoleMap: toMap(maps.appRoleMap), groupRoleMap: toMap(maps.groupRoleMap) });
@@ -583,7 +478,6 @@ function parseCatalogue(raw: unknown): { entries: CatalogueEntry[]; state: Catal
     warn(`catalogue section is invalid${parsed.success ? '' : ` (${issueSummary(parsed.error)})`}; it is ignored.`);
     return { entries: [], state: 'invalid' };
   }
-  // Duplicate (kind, identifier): the first entry wins.
   const seen = new Set<string>();
   const entries = parsed.data.filter((e) => {
     const key = `${e.kind}\u0000${e.identifier}`;
@@ -653,7 +547,7 @@ export function loadAuthConfig(): LoadedAuthConfig {
   return value;
 }
 
-/** Test seam: forget the per-process cache. */
+/** Test seam. */
 export function resetAuthConfigCache(): void {
   cache = null;
 }

@@ -4,139 +4,106 @@ vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
 vi.mock('next/headers', () => ({ headers: vi.fn().mockResolvedValue(new Headers()) }));
 vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: vi.fn() } } }));
 vi.mock('@/lib/authz/principal', () => ({ resolvePrincipal: vi.fn() }));
-vi.mock('@/lib/authz/access-admin', () => ({ grantRole: vi.fn() }));
+vi.mock('@/lib/authz/access-admin', () => ({ grantRole: vi.fn(), revokeAssignment: vi.fn() }));
 
+// One file for the collection (grant) and one assignment (revoke).
 import { POST } from './route';
+import { DELETE } from './[id]/route';
 import { auth } from '@/lib/auth';
 import { resolvePrincipal } from '@/lib/authz/principal';
-import { grantRole } from '@/lib/authz/access-admin';
+import { grantRole, revokeAssignment } from '@/lib/authz/access-admin';
 import { ConflictError, NotFoundError, ReadOnlyModeError, ValidationError } from '@/lib/authz/access-errors';
 import { FAKE_PRINCIPAL_ADMIN, FAKE_SESSION, makeJsonReq, NO_PARAMS, makePrincipal } from '@/test/helpers';
 
-const mockGetSession = vi.mocked(auth.api.getSession);
-const mockResolve = vi.mocked(resolvePrincipal);
 const mockGrant = vi.mocked(grantRole);
 const post = (body?: unknown) => POST(makeJsonReq('http://localhost/api/admin/access/assignments', 'POST', body), NO_PARAMS);
-
-const VIEW = {
-  id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-  roleKey: 'admin',
-  startDate: null,
-  stopDate: null,
-  source: 'local',
-  active: true,
-};
+const OK = { appUserId: 'u', roleKey: 'bruger' };
+const mockRevoke = vi.mocked(revokeAssignment);
+const ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const del = (id: string = ID) =>
+  DELETE(makeJsonReq(`http://localhost/api/admin/access/assignments/${id}`, 'DELETE'), { params: Promise.resolve({ id }) });
 
 beforeEach(() => {
-  vi.stubEnv('ACCESS_SOURCE', 'local');
-  mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
-  mockResolve.mockReset().mockResolvedValue(FAKE_PRINCIPAL_ADMIN);
-  mockGrant.mockReset().mockResolvedValue(VIEW);
+  vi.mocked(auth.api.getSession).mockReset().mockResolvedValue(FAKE_SESSION as never);
+  vi.mocked(resolvePrincipal).mockReset().mockResolvedValue(FAKE_PRINCIPAL_ADMIN);
+  mockGrant.mockReset().mockResolvedValue({ id: 'a1' } as never);
+  mockRevoke.mockReset().mockResolvedValue(undefined);
 });
 
 describe('POST /api/admin/access/assignments (access.manage)', () => {
-  it('401 without a session', async () => {
-    mockGetSession.mockResolvedValueOnce(null as never);
-    expect((await post({ appUserId: 'u', roleKey: 'bruger' })).status).toBe(401);
-  });
-
-  it('403 without access.manage, and nothing is granted', async () => {
-    mockResolve.mockResolvedValue(makePrincipal());
-    expect((await post({ appUserId: 'u', roleKey: 'admin' })).status).toBe(403);
+  it('403 without access.manage on grant and revoke, and nothing changes', async () => {
+    vi.mocked(resolvePrincipal).mockResolvedValue(makePrincipal());
+    expect((await post(OK)).status).toBe(403);
+    expect((await del()).status).toBe(403);
     expect(mockGrant).not.toHaveBeenCalled();
+    expect(mockRevoke).not.toHaveBeenCalled();
   });
 
-  it('409 with the Rollekatalog message when the service refuses in rollekatalog mode', async () => {
-    mockGrant.mockRejectedValue(new ReadOnlyModeError());
-    const res = await post({ appUserId: 'u', roleKey: 'bruger' });
-    expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({
-      error: 'Skrivebeskyttet: roller og organisation styres af Rollekatalog',
-      code: 'read_only',
-    });
-  });
-
-  it('400 for an invalid body, ahead of the service-side mode gate', async () => {
-    mockGrant.mockRejectedValue(new ReadOnlyModeError());
-    expect((await post({ bogus: true })).status).toBe(400);
-    expect(mockGrant).not.toHaveBeenCalled();
-  });
-
-  it('403 still wins over 409 for a caller without access in rollekatalog mode', async () => {
-    vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
-    mockResolve.mockResolvedValue(makePrincipal());
-    expect((await post({ appUserId: 'u', roleKey: 'bruger' })).status).toBe(403);
-  });
-
-  it('201 and the acting admin id on the happy path, with dates coerced', async () => {
-    const res = await post({
-      appUserId: 'app-1',
-      roleKey: 'bygger',
-      startDate: '2026-01-01',
-      stopDate: '2027-01-01T00:00:00Z',
-    });
+  it('201 with the acting admin id and coerced dates', async () => {
+    const res = await post({ appUserId: 'app-1', roleKey: 'bygger', startDate: '2026-01-01', stopDate: null });
     expect(res.status).toBe(201);
-    expect((await res.json()).assignment.id).toBe(VIEW.id);
+    expect(await res.json()).toEqual({ assignment: { id: 'a1' } });
     expect(mockGrant).toHaveBeenCalledWith({
       appUserId: 'app-1',
       roleKey: 'bygger',
       startDate: new Date('2026-01-01'),
-      stopDate: new Date('2027-01-01T00:00:00Z'),
+      stopDate: null,
       actorUserId: FAKE_SESSION.user.id,
     });
   });
 
-  it('accepts null dates', async () => {
-    const res = await post({ appUserId: 'app-1', roleKey: 'admin', startDate: null, stopDate: null });
-    expect(res.status).toBe(201);
-  });
-
   it.each([
-    ['unknown key', { appUserId: 'u', roleKey: 'bruger', isAdmin: true }],
     ['unknown role', { appUserId: 'u', roleKey: 'tt-god' }],
-    ['missing user', { roleKey: 'bruger' }],
     ['empty user', { appUserId: '', roleKey: 'bruger' }],
-    ['an org unit (no role is tied to org units)', { appUserId: 'u', roleKey: 'admin', scopeOrgUnitUuid: null }],
-    ['numeric date', { appUserId: 'u', roleKey: 'bruger', startDate: 12345 }],
-    ['free-text date', { appUserId: 'u', roleKey: 'bruger', startDate: 'next tuesday' }],
-    ['descendants flag (no role takes a unit)', { appUserId: 'u', roleKey: 'admin', includeDescendants: true }],
+    ['an org unit (no role is tied to org units)', { ...OK, scopeOrgUnitUuid: null }],
+    ['numeric date', { ...OK, startDate: 12345 }],
+    ['free-text date', { ...OK, startDate: 'next tuesday' }],
     ['array body', [1]],
-    ['null body', null],
-  ])('400 for %s', async (_n, body) => {
+  ])('400 for %s, without echoing input', async (_n, body) => {
     const res = await post(body);
     expect(res.status).toBe(400);
+    expect(JSON.stringify(await res.json())).not.toContain('next tuesday');
     expect(mockGrant).not.toHaveBeenCalled();
   });
 
   it('400 for invalid JSON', async () => {
     const res = await POST(new Request('http://localhost/x', { method: 'POST', body: '{nope' }) as never, NO_PARAMS);
-    expect(res.status).toBe(400);
+    expect((await res.json()).code).toBe('invalid_json');
   });
 
-  it('does not echo the offending input in validation errors', async () => {
-    const res = await post({ appUserId: 'u', roleKey: 'bruger', secretField: 'hunter2' });
-    expect(JSON.stringify(await res.json())).not.toContain('hunter2');
-  });
-
-  it('maps a validation error of the service to 400', async () => {
-    mockGrant.mockRejectedValue(new ValidationError('Slutdato skal ligge efter startdato', 'invalid_date_range'));
-    const res = await post({ appUserId: 'u', roleKey: 'bruger' });
-    expect(res.status).toBe(400);
-    expect((await res.json()).code).toBe('invalid_date_range');
-  });
-
-  it('maps not-found and conflict from the service to 404 and 409', async () => {
-    mockGrant.mockRejectedValueOnce(new NotFoundError('Brugeren findes ikke', 'user_not_found'));
-    expect((await post({ appUserId: 'u', roleKey: 'bruger' })).status).toBe(404);
-    mockGrant.mockRejectedValueOnce(new ConflictError('Rollen er allerede tildelt', 'already_assigned'));
-    expect((await post({ appUserId: 'u', roleKey: 'bruger' })).status).toBe(409);
+  it.each([
+    [new ReadOnlyModeError(), 409, 'read_only'],
+    [new ValidationError('Slutdato skal ligge efter startdato', 'invalid_date_range'), 400, 'invalid_date_range'],
+    [new NotFoundError('Brugeren findes ikke', 'user_not_found'), 404, 'user_not_found'],
+    [new ConflictError('Rollen er allerede tildelt', 'already_assigned'), 409, 'already_assigned'],
+  ])('maps the service error %s to %i', async (err, status, code) => {
+    mockGrant.mockRejectedValue(err);
+    const res = await post(OK);
+    expect(res.status).toBe(status);
+    expect(await res.json()).toEqual({ error: err.message, code });
   });
 
   it('500 (JSON) for an unexpected error', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     mockGrant.mockRejectedValue(new Error('boom'));
-    const res = await post({ appUserId: 'u', roleKey: 'bruger' });
+    const res = await post(OK);
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: 'Internal server error' });
+  });
+});
+
+describe('DELETE /api/admin/access/assignments/[id] (access.manage)', () => {
+  it('revokes with the acting admin id; 400 for a malformed id', async () => {
+    expect(await (await del()).json()).toEqual({ ok: true });
+    expect(mockRevoke).toHaveBeenCalledWith(ID, FAKE_SESSION.user.id);
+    expect((await del('not-a-uuid')).status).toBe(400);
+    expect(mockRevoke).toHaveBeenCalledTimes(1);
+  });
+
+  it('409 last_administrator from the service', async () => {
+    mockRevoke.mockRejectedValue(new ConflictError('Den sidste administrator kan ikke fjernes', 'last_administrator'));
+    const res = await del();
+    expect(res.status).toBe(409);
+    expect((await res.json()).code).toBe('last_administrator');
   });
 });

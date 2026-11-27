@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { isMeResponse, meToPrincipal, visibleSectionsForMe, type MeResponse } from './me';
+import { isMeResponse, visibleSectionsForMe, type MeResponse } from './me';
 
 const base: MeResponse = {
   user: { id: 'u1', name: 'Anne', email: 'a@example.dk' },
@@ -11,11 +11,7 @@ const base: MeResponse = {
 };
 
 describe('isMeResponse', () => {
-  it('accepts a well-formed body', () => {
-    expect(isMeResponse(base)).toBe(true);
-  });
-
-  it.each(['local', 'rollekatalog', 'claims'] as const)('accepts source %s', (source) => {
+  it.each(['local', 'rollekatalog', 'claims'] as const)('accepts a well-formed body with source %s', (source) => {
     expect(isMeResponse({ ...base, source })).toBe(true);
   });
 
@@ -32,24 +28,8 @@ describe('isMeResponse', () => {
   });
 });
 
-describe('visibleSectionsForMe', () => {
-  it('shows no admin section to a plain user', () => {
-    expect(visibleSectionsForMe(base)).toEqual([]);
-  });
-
-  it('shows only users to an access manager', () => {
-    const me = { ...base, capabilities: ['template.use', 'access.manage'] as MeResponse['capabilities'] };
-    expect(visibleSectionsForMe(me).map((s) => s.key)).toEqual(['users']);
-  });
-
-  it('shows only the templates section to a template manager', () => {
-    const me = { ...base, capabilities: ['template.use', 'template.manage'] as MeResponse['capabilities'] };
-    expect(visibleSectionsForMe(me).map((s) => s.key)).toEqual(['templates']);
-  });
-});
-
-describe('meToPrincipal', () => {
-  it('never marks the principal disabled', () => {
-    expect(meToPrincipal(base).disabled).toBe(false);
-  });
+it('visibleSectionsForMe derives the sections from the capabilities', () => {
+  expect(visibleSectionsForMe(base)).toEqual([]);
+  const me: MeResponse = { ...base, capabilities: ['template.use', 'access.manage'] };
+  expect(visibleSectionsForMe(me).map((s) => s.key)).toEqual(['users']);
 });

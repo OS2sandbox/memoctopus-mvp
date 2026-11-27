@@ -11,27 +11,19 @@ import { signOut } from '@/lib/auth-client';
 const reload = vi.fn();
 const assign = vi.fn();
 
-beforeEach(() => {
-  vi.mocked(signOut).mockClear();
-  reload.mockClear();
-  assign.mockClear();
-  vi.stubGlobal('location', { reload, assign });
-});
+beforeEach(() => vi.stubGlobal('location', { reload, assign }));
 afterEach(() => vi.unstubAllGlobals());
 
-describe('AccessUnavailable', () => {
-  it('explains that the access check is temporarily unavailable', () => {
+describe('AccessUnavailable (fail closed when the access check itself failed)', () => {
+  it('explains, offers retry (reload) and sign-out (back to /)', async () => {
     render(<AccessUnavailable />);
-    expect(screen.getByRole('heading')).toBeInTheDocument();
-    expect(screen.getByText(/Prøv igen om lidt/)).toBeInTheDocument();
-  });
-
-  it('does not repeat the heading as the body, and points to the administrator', () => {
-    render(<AccessUnavailable />);
-    const heading = screen.getByRole('heading').textContent;
-    const body = screen.getByText(/Prøv igen om lidt/).textContent;
-    expect(body).not.toContain(heading);
-    expect(body).toMatch(/kontakt din administrator/);
+    expect(screen.getByRole('heading')).toHaveTextContent('Adgangskontrol er midlertidigt utilgængelig');
+    expect(screen.getByText(/Prøv igen om lidt/)).toHaveTextContent(/kontakt din administrator/);
+    await userEvent.click(screen.getByRole('button', { name: 'Prøv igen' }));
+    expect(reload).toHaveBeenCalledTimes(1);
+    await userEvent.click(screen.getByRole('button', { name: 'Log ud' }));
+    expect(signOut).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith('/'));
   });
 
   it('is its own <main> standalone, and a plain block inside the app shell (embedded)', () => {
@@ -39,18 +31,5 @@ describe('AccessUnavailable', () => {
     expect(container.querySelector('main')).not.toBeNull();
     rerender(<AccessUnavailable embedded />);
     expect(container.querySelector('main')).toBeNull();
-  });
-
-  it('reloads the page on "Prøv igen"', async () => {
-    render(<AccessUnavailable />);
-    await userEvent.click(screen.getByRole('button', { name: 'Prøv igen' }));
-    expect(reload).toHaveBeenCalledTimes(1);
-  });
-
-  it('signs out and returns to / on "Log ud"', async () => {
-    render(<AccessUnavailable />);
-    await userEvent.click(screen.getByRole('button', { name: 'Log ud' }));
-    expect(signOut).toHaveBeenCalledTimes(1);
-    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith('/'));
   });
 });

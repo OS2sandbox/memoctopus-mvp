@@ -8,29 +8,19 @@ import { Input } from '@/components/ui/input';
 import { useToast } from '@/components/ui/toast';
 import { apiRequest } from './api';
 
-interface Member {
-  directoryUserUuid: string;
-  appUserId: string | null;
-  name: string;
-}
-
-interface AppUserOption {
-  id: string;
-  name: string;
-  email: string;
-}
+type Member = { directoryUserUuid: string; appUserId: string | null; name: string };
+type AppUserOption = { id: string; name: string; email: string };
+type Unit = { uuid: string; name: string };
 
 const USER_PAGE = 500;
 
-interface Props {
+/** Edits who belongs to a LOCAL unit. Viewing members is OrgUnitMembersList (read-only, any unit). */
+export function OrgUnitMembersDialog({ open, onOpenChange, unit, onSaved }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  unit: { uuid: string; name: string } | null;
+  unit: Unit | null;
   onSaved: () => void;
-}
-
-/** Edits who belongs to a LOCAL unit. Viewing members is OrgUnitMembersList (read-only, any unit). */
-export function OrgUnitMembersDialog({ open, onOpenChange, unit, onSaved }: Props) {
+}) {
   return (
     <Dialog open={open && unit !== null} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] overflow-y-auto">
@@ -40,15 +30,7 @@ export function OrgUnitMembersDialog({ open, onOpenChange, unit, onSaved }: Prop
   );
 }
 
-function Body({
-  unit,
-  onClose,
-  onSaved,
-}: {
-  unit: { uuid: string; name: string };
-  onClose: () => void;
-  onSaved: () => void;
-}) {
+function Body({ unit, onClose, onSaved }: { unit: Unit; onClose: () => void; onSaved: () => void }) {
   const { toast } = useToast();
   const [members, setMembers] = useState<Member[] | null>(null);
   const [users, setUsers] = useState<AppUserOption[]>([]);
@@ -143,12 +125,7 @@ function Body({
               users.map((u) => (
                 <li key={u.id}>
                   <label className="flex items-center gap-2 text-sm text-[var(--ink)]">
-                    <input
-                      type="checkbox"
-                      checked={selected.has(u.id)}
-                      onChange={() => toggle(u.id)}
-                      className="h-4 w-4 accent-[var(--accent)]"
-                    />
+                    <input type="checkbox" checked={selected.has(u.id)} onChange={() => toggle(u.id)} className="h-4 w-4 accent-[var(--accent)]" />
                     <span>{u.name}</span>
                     <span className="font-mono text-[12px] text-[var(--muted)]">{u.email}</span>
                   </label>

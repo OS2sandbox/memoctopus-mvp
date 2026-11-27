@@ -1,10 +1,5 @@
-// Optional override of the headers better-auth reads the client IP from. Unset
-// keeps better-auth's default (x-forwarded-for). Set it to match the reverse
-// proxy, which must overwrite any client-supplied value, e.g.
-// AUTH_IP_HEADERS=x-real-ip,x-forwarded-for
-//
-// betterAuth() is constructed once at module load, so the value is read there
-// (a restart applies a change, no rebuild) like the provider config.
+// AUTH_IP_HEADERS (e.g. x-real-ip,x-forwarded-for): the headers better-auth reads the client IP from, to match
+// the reverse proxy, which must overwrite any client-supplied value. Unset keeps better-auth's x-forwarded-for.
 export function authIpHeaders(): string[] | undefined {
   const headers = (process.env.AUTH_IP_HEADERS ?? '')
     .split(',')

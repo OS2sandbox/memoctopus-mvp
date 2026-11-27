@@ -3,13 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiRequest } from './api';
 
-export interface OrgUnit {
-  uuid: string;
-  name: string;
-  parentUuid: string | null;
-  source: string;
-  memberCount: number;
-}
+export type OrgUnit = { uuid: string; name: string; parentUuid: string | null; source: string; memberCount: number };
 
 export interface OrgUnitsState {
   units: OrgUnit[];
@@ -27,7 +21,7 @@ export function useOrgUnits(): OrgUnitsState {
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Only the newest request may write state, so a slow old response cannot overwrite a newer reload.
+  // Only the newest request may write state.
   const requestSeq = useRef(0);
 
   const reload = useCallback(async () => {

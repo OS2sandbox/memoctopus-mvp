@@ -1,6 +1,4 @@
-// Shared contract for central access control. Three user types, matching the OS2ai
-// roles: bruger (uses templates), bygger (the superuser who builds and distributes
-// central templates) and admin (administration, users/roles and the log).
+// Shared contract for central access control: the three OS2ai roles (bruger, bygger, admin).
 
 export const ROLE_KEYS = ['bruger', 'bygger', 'admin'] as const;
 export type RoleKey = (typeof ROLE_KEYS)[number];

@@ -1,10 +1,6 @@
-// Small fetch wrapper for the admin API. Typed access errors from the server
-// carry a Danish `error` plus a `code`; anything else (401/403/500 bodies are
-// English or generic) is replaced by a fixed Danish message so the UI never
-// shows raw server text it did not expect.
-
-// `code` and `currentVersion` let a caller tell typed failures apart (a 409 version conflict, the
-// sync removal threshold) without matching on the Danish message.
+// Fetch wrapper for the admin API. Typed access errors carry a Danish `error` plus a `code`; anything
+// else (English or generic 401/403/500 bodies) becomes a fixed Danish message. `code` and
+// `currentVersion` let a caller tell typed failures apart without matching on the message.
 type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; status: number; message: string; code?: string; currentVersion?: number };
@@ -39,12 +35,7 @@ export async function apiRequest<T = unknown>(url: string, init?: RequestInit & 
   } catch {
     return { ok: false, status: 0, message: NETWORK_ERROR };
   }
-  let body: unknown = null;
-  try {
-    body = await res.json();
-  } catch {
-    // Empty or non-JSON body: handled by the status below.
-  }
+  const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const b = (typeof body === 'object' && body !== null ? body : {}) as { code?: unknown; currentVersion?: unknown };
     return {

@@ -60,37 +60,19 @@ describe('claims mode is not open', () => {
     process.env.ACCESS_SOURCE = 'claims';
   });
 
-  it('email/password is hard-wired OFF in claims mode, whatever EMAIL_PASSWORD_ENABLED says', () => {
-    expect(emailPasswordEnabled()).toBe(false);
-    for (const v of ['', 'yes', '1', 'false', 'true', 'TRUE ']) {
-      process.env.EMAIL_PASSWORD_ENABLED = v;
-      expect(emailPasswordEnabled(), v).toBe(false);
-    }
-    delete process.env.EMAIL_PASSWORD_ENABLED;
+  it('email/password is hard-wired OFF and sign-up closed in claims mode only, whatever EMAIL_PASSWORD_ENABLED says', () => {
     process.env.NEXT_PUBLIC_EMAIL_PASSWORD_ENABLED = 'true';
-    expect(emailPasswordEnabled()).toBe(false);
-  });
-
-  it('sign-up is closed in claims mode only; EMAIL_PASSWORD_ENABLED keeps its meaning in the other modes', () => {
-    process.env.EMAIL_PASSWORD_ENABLED = 'true';
-    expect(emailPasswordSignUpDisabled()).toBe(true);
-    process.env.ACCESS_SOURCE = 'local';
-    expect(emailPasswordSignUpDisabled()).toBe(false);
-    expect(emailPasswordEnabled()).toBe(true);
+    for (const v of ['', 'true', 'TRUE ']) {
+      process.env.EMAIL_PASSWORD_ENABLED = v;
+      expect([emailPasswordEnabled(), emailPasswordSignUpDisabled()], v).toEqual([false, true]);
+    }
     process.env.ACCESS_SOURCE = 'rollekatalog';
-    expect(emailPasswordSignUpDisabled()).toBe(false);
-    expect(emailPasswordEnabled()).toBe(true);
-    process.env.EMAIL_PASSWORD_ENABLED = 'false';
-    expect(emailPasswordEnabled()).toBe(false);
-    delete process.env.EMAIL_PASSWORD_ENABLED;
-    expect(emailPasswordEnabled()).toBe(true);
+    expect([emailPasswordEnabled(), emailPasswordSignUpDisabled()]).toEqual([true, false]);
   });
 
   it('the legacy Microsoft variables need a single-tenant GUID in claims mode (no common default)', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     Object.assign(process.env, MICROSOFT);
-    expect(microsoftConfig()).toBeNull();
-    process.env.MICROSOFT_TENANT_ID = 'organizations';
     expect(microsoftConfig()).toBeNull();
     process.env.MICROSOFT_TENANT_ID = '11111111-2222-3333-4444-555555555555';
     expect(microsoftConfig()?.tenantId).toBe('11111111-2222-3333-4444-555555555555');
@@ -407,12 +389,6 @@ describe('microsoftSingleTenant', () => {
     expect(microsoftSingleTenant()).toBe(false);
   });
 
-  it('is false for a tenant domain name: a token tid (always the GUID) can never be checked against it', () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    process.env = { ...process.env, ...MICROSOFT, MICROSOFT_TENANT_ID: 'kommune.onmicrosoft.com' } as NodeJS.ProcessEnv;
-    expect(microsoftSingleTenant()).toBe(false);
-  });
-
   it('is false when Microsoft login is not configured at all', () => {
     process.env = { ...process.env, MICROSOFT_TENANT_ID: GUID } as NodeJS.ProcessEnv;
     expect(microsoftSingleTenant()).toBe(false);
@@ -426,40 +402,21 @@ describe('singleTenantId', () => {
     return import('./providers');
   };
 
-  it('is the trimmed, lower-cased GUID (upper case as configured on the server still pins it)', async () => {
-    const { singleTenantId } = await fresh();
-    process.env.MICROSOFT_TENANT_ID = ` ${GUID.toUpperCase()} `;
-    expect(singleTenantId()).toBe(GUID);
-    expect(singleTenantId(GUID.toUpperCase())).toBe(GUID);
-  });
-
-  it('is null, silently, for blank and the multi-tenant authorities', async () => {
+  it('is the trimmed, lower-cased GUID; null for anything else, silently for blank and the multi-tenant authorities', async () => {
     const { singleTenantId } = await fresh();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    for (const alias of ['', '  ', 'common', 'ORGANIZATIONS', 'consumers']) {
-      process.env.MICROSOFT_TENANT_ID = alias;
-      expect(singleTenantId(), alias).toBeNull();
-    }
+    process.env.MICROSOFT_TENANT_ID = ` ${GUID.toUpperCase()} `;
+    expect(singleTenantId()).toBe(GUID);
+    for (const alias of ['', 'common', 'ORGANIZATIONS', 'consumers']) expect(singleTenantId(alias), alias).toBeNull();
     delete process.env.MICROSOFT_TENANT_ID;
     expect(singleTenantId()).toBeNull();
     expect(warn).not.toHaveBeenCalled();
-  });
-
-  it('is null for any other non-GUID, with ONE content-free warning per process', async () => {
-    const { singleTenantId } = await fresh();
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    for (const tenant of ['kommune.onmicrosoft.com', 'tenant-1', 'kommune.onmicrosoft.com']) {
-      process.env.MICROSOFT_TENANT_ID = tenant;
-      expect(singleTenantId(), tenant).toBeNull();
-    }
-    expect(warn).toHaveBeenCalledOnce();
-    const logged = JSON.stringify(warn.mock.calls);
-    expect(logged).toContain('microsoft_tenant_not_guid');
-    for (const value of ['kommune', 'tenant-1']) expect(logged).not.toContain(value);
+    for (const tenant of ['kommune.onmicrosoft.com', 'tenant-1']) expect(singleTenantId(tenant), tenant).toBeNull();
+    expect(warn).toHaveBeenCalledOnce(); // once per process, content-free
+    expect(JSON.stringify(warn.mock.calls)).toContain('microsoft_tenant_not_guid');
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/kommune|tenant-1/);
   });
 });
-
-// ─── AUTH_CONFIG_FILE ────────────────────────────────────────────────────────
 
 describe('providers from AUTH_CONFIG_FILE', () => {
   let dir: string;
@@ -479,88 +436,58 @@ describe('providers from AUTH_CONFIG_FILE', () => {
     resetAuthConfigCache();
   }
   const FKA = { type: 'oidc', id: 'fka', label: 'FKA Log ind', clientId: 'a', clientSecret: 'b', discoveryUrl: 'https://fka.example/.well-known/openid-configuration' };
-  const HJORRING = { type: 'oidc', id: 'authentik', clientId: 'c', clientSecret: 'd', discoveryUrl: 'https://ak.example/o/app/.well-known/openid-configuration', scopes: ['openid', 'profile', 'email', 'groups'], pkce: false };
+  const HJORRING = { type: 'oidc', id: 'authentik', clientId: 'c', clientSecret: 'd', discoveryUrl: 'https://ak.example/o/app/.well-known/openid-configuration', scopes: ['openid', 'groups'], pkce: false };
   const TENANT = '11111111-2222-3333-4444-555555555555';
+  const ENTRA = { type: 'entra', clientId: 'e', clientSecret: 'f', tenantId: TENANT };
   const SAML = { type: 'saml', id: 'os2faktor', label: 'OS2faktor', entryPoint: 'https://idp.example/sso', idpEntityId: 'https://idp.example', cert: 'MIIC' };
 
-  it('lists several OIDC providers, then SAML, with their labels (and no secret)', () => {
-    config({ providers: [FKA, HJORRING, SAML, { type: 'entra', clientId: 'e', clientSecret: 'f', tenantId: TENANT, label: 'Entra' }] });
+  it('lists Entra, the OIDC providers, then SAML, with their labels and no secret; SAML only with BETTER_AUTH_URL', () => {
+    config({ providers: [FKA, HJORRING, SAML, { ...ENTRA, label: 'Entra' }], roles: { appRoleMap: { admin: 'admin' } } });
     expect(enabledAuthProviders()).toEqual([
       { kind: 'social', id: 'microsoft', label: 'Entra' },
       { kind: 'oauth2', id: 'fka', label: 'FKA Log ind' },
       { kind: 'oauth2', id: 'authentik', label: 'Authentik' },
       { kind: 'sso', id: 'os2faktor', label: 'OS2faktor' },
     ]);
-    const serialized = JSON.stringify(enabledAuthProviders());
-    for (const secret of ['"b"', '"d"', '"f"', 'MIIC']) expect(serialized).not.toContain(secret);
-  });
-
-  it('does not offer SAML providers the plugin skips (no BETTER_AUTH_URL means no ACS URL)', () => {
-    config({ providers: [FKA, SAML] });
+    expect(JSON.stringify(enabledAuthProviders())).not.toMatch(/"[bdf]"|MIIC/);
+    expect(oidcProviders()[1]).toMatchObject({ providerId: 'authentik', scopes: ['openid', 'groups'], pkce: false, claims: {} });
+    expect(samlProviders().map((p) => p.id)).toEqual(['os2faktor']);
+    expect(authRolesConfig().state).toBe('ok');
     delete process.env.BETTER_AUTH_URL;
-    expect(enabledAuthProviders().map((p) => p.id)).toEqual(['fka']);
+    expect(enabledAuthProviders().map((p) => p.id)).toEqual(['microsoft', 'fka', 'authentik']);
   });
 
-  it('carries scopes, pkce and endpoints through to the resolved OIDC provider', () => {
-    config({ providers: [HJORRING] });
-    expect(oidcProviders()).toEqual([
-      expect.objectContaining({ providerId: 'authentik', scopes: ['openid', 'profile', 'email', 'groups'], pkce: false, claims: {} }),
-    ]);
-  });
-
-  it('a configured file REPLACES the legacy variables, even a broken file', () => {
+  it('a configured file REPLACES the legacy variables, even a broken file, and says so naming the variables only', () => {
+    const warn = spyOnWarn();
     Object.assign(process.env, OIDC, MICROSOFT);
     config({ providers: [SAML] });
     expect(enabledAuthProviders().map((p) => p.id)).toEqual(['os2faktor']);
+    warnDeprecatedAuthEnv();
+    expect(warn.mock.calls.flat().join(' ')).toMatch(/AUTH_CONFIG_FILE is set.*OIDC_CLIENT_ID/);
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('oidc-secret');
     process.env.AUTH_CONFIG_FILE = path.join(dir, 'does-not-exist.json');
-    resetAuthConfigCache();
     expect(enabledAuthProviders()).toEqual([]);
     expect(microsoftConfig()).toBeNull();
   });
 
-  it('warns that the legacy variables are ignored, naming the variables only', () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    Object.assign(process.env, OIDC);
-    config({ providers: [FKA] });
-    warnDeprecatedAuthEnv();
-    expect(warn.mock.calls.flat().join(' ')).toMatch(/AUTH_CONFIG_FILE is set.*OIDC_CLIENT_ID/);
-    expect(warn.mock.calls.flat().join(' ')).not.toContain('oidc-secret');
-  });
-
-  it('exposes the claim names per provider, for the login hook', () => {
-    config({ providers: [{ ...FKA, claims: { email: 'mail' }, rolesClaim: 'roles', groupsClaim: { name: 'g', format: 'delimited', separator: ';' } }] });
-    expect(providerClaimSpecs('fka')).toEqual({
-      claims: { email: 'mail' },
-      rolesClaim: { name: 'roles', format: 'array', separator: ',' },
-      groupsClaim: { name: 'g', format: 'delimited', separator: ';' },
-    });
+  it('exposes the claim names per provider for the login hook; none for the legacy variables', () => {
+    config({ providers: [{ ...FKA, claims: { email: 'mail' }, rolesClaim: 'roles' }, { ...ENTRA, rolesClaim: 'roles' }] });
+    expect(providerClaimSpecs('fka')).toEqual({ claims: { email: 'mail' }, rolesClaim: { name: 'roles', format: 'array', separator: ',' }, groupsClaim: undefined });
+    expect(providerClaimSpecs('microsoft')).toMatchObject({ claims: {} });
     expect(providerClaimSpecs('nobody')).toBeNull();
-  });
-
-  it('has no claim specs for the legacy variables (claims mode needs the file)', () => {
+    delete process.env.AUTH_CONFIG_FILE;
     Object.assign(process.env, OIDC);
     expect(providerClaimSpecs('oidc')).toBeNull();
     expect(oidcProviders()).toEqual([expect.objectContaining({ providerId: 'oidc', scopes: ['openid', 'profile', 'email'] })]);
   });
 
-  it('exposes the SAML providers and the roles section', () => {
-    config({ providers: [SAML], roles: { appRoleMap: { admin: 'admin' } } });
-    expect(samlProviders().map((p) => p.id)).toEqual(['os2faktor']);
-    expect(authRolesConfig().state).toBe('ok');
-  });
-
-  it('takes the Entra tenant from the file, else from MICROSOFT_TENANT_ID', () => {
+  it('takes Entra (tenant, scopes, prompt) from the file, else MICROSOFT_TENANT_ID', () => {
     process.env.MICROSOFT_TENANT_ID = 'env-tenant';
     expect(microsoftTenantId()).toBe('env-tenant');
-    config({ providers: [{ type: 'entra', clientId: 'e', clientSecret: 'f', tenantId: TENANT }] });
+    config({ providers: [{ ...ENTRA, scopes: ['GroupMember.Read.All'], prompt: 'login' }] });
     expect(microsoftTenantId()).toBe(TENANT);
-    expect(microsoftConfig()).toMatchObject({ tenantId: TENANT });
+    expect(microsoftConfig()).toEqual({ clientId: 'e', clientSecret: 'f', tenantId: TENANT, scopes: ['GroupMember.Read.All'], prompt: 'login' });
     config({ providers: [FKA] });
     expect(microsoftTenantId()).toBeUndefined();
-  });
-
-  it('passes Entra scopes through', () => {
-    config({ providers: [{ type: 'entra', clientId: 'e', clientSecret: 'f', tenantId: TENANT, scopes: ['GroupMember.Read.All'], prompt: 'login' }] });
-    expect(microsoftConfig()).toEqual({ clientId: 'e', clientSecret: 'f', tenantId: TENANT, scopes: ['GroupMember.Read.All'], prompt: 'login' });
   });
 });

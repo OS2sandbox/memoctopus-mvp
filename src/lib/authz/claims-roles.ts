@@ -1,14 +1,6 @@
-// ACCESS_SOURCE=claims: turns the role/group claims of one SSO login into the user's
-// role rows. Rights are managed OUTSIDE this app (in the IdP, or upstream of it in
-// something like OS2rollekatalog) and sent along at login; this module only reads them.
-//
-// At every login, in ONE transaction, the user's source='claims' role_assignments are
-// REPLACED by what the claims say now (so a removed role drops), and so are their
-// user_external_roles. A claim that cannot be parsed keeps nothing (the rows are
-// deleted): fail closed. Unknown values are ignored; only values listed in the
-// `roles` mapping (the provider's own `byProvider` maps, or the global ones when the file
-// has a single provider) can grant a role, and only values in the catalogue (external_roles)
-// that belong to the login's provider are ever stored. Claim values are never logged and never put in the audit log.
+// ACCESS_SOURCE=claims: at every SSO login, in ONE transaction, the user's source='claims' role_assignments and
+// user_external_roles are REPLACED by what the claims say now. Fail closed: a malformed claim keeps nothing,
+// unknown values grant nothing, only catalogue values are stored. Claim values are never logged or audited.
 import { authConfigCatalogue, authRolesConfig, providerClaimSpecs, type ClaimListSpec, type RolesConfig } from '@/lib/auth/providers';
 import { accessSource } from './config';
 import { defaultRunner, errorLabel, type SqlQueryable, type SqlRunner } from './pg-runner';
@@ -30,11 +22,7 @@ function own(obj: unknown, key: string): { found: boolean; value?: unknown } {
   return { found: false };
 }
 
-/**
- * The value of a claim: the exact key first (SAML attribute names are often URLs full of
- * dots), then, if the name contains dots, a path through nested objects (Keycloak's
- * `realm_access.roles`). undefined when absent.
- */
+/** The exact key first (SAML attribute names are URLs full of dots), then a dotted path (`realm_access.roles`). */
 export function readClaim(claims: Record<string, unknown>, name: string): unknown {
   const exact = own(claims, name);
   if (exact.found) return exact.value;
@@ -48,11 +36,7 @@ export function readClaim(claims: Record<string, unknown>, name: string): unknow
   return cur;
 }
 
-/**
- * Reads one role/group claim as a list of values. A claim that is absent is "no values"
- * (the person has none); one that has the wrong shape is invalid, and the caller keeps
- * nothing for it. Values are trimmed, deduplicated, and must be short non-empty strings.
- */
+/** One role/group claim as trimmed, deduplicated values: absent = none, a wrong shape = invalid. */
 export function extractClaimValues(claims: Record<string, unknown>, spec: ClaimListSpec | undefined): ClaimValues {
   if (!spec) return { status: 'unconfigured' };
   const raw = readClaim(claims, spec.name);
@@ -82,10 +66,7 @@ export function extractClaimValues(claims: Record<string, unknown>, spec: ClaimL
   return { status: 'ok', values: [...values] };
 }
 
-/**
- * Keeps only the claims that the provider's role/group specs read (the top-level key, for a
- * dotted path), so a short-lived in-memory hand-over never holds the rest of a profile.
- */
+/** Only the claims the role/group specs read (the top-level key of a dotted path), for the in-memory hand-over. */
 export function claimSubset(
   claims: Record<string, unknown>,
   specs: { rolesClaim?: ClaimListSpec; groupsClaim?: ClaimListSpec },
@@ -106,11 +87,7 @@ export function claimSubset(
 
 type RoleMap = ReadonlyMap<string, { role: RoleKey }>;
 
-/**
- * The role maps that apply to one provider: its own `byProvider` entry, else the global maps, but
- * only when the file has exactly one provider. With several providers a provider without a map of
- * its own grants nothing (one IdP's role names must not mean something at another).
- */
+/** The provider's own `byProvider` maps, else the global ones only when the file has exactly one provider. */
 export function roleMapsFor(
   config: RolesConfig,
   providerId: string,
@@ -122,7 +99,7 @@ export function roleMapsFor(
 }
 
 /** Roles that the mapping grants for these claim values. Unknown values grant nothing. */
-export function mapClaimRoles(values: readonly string[], map: RoleMap): RoleKey[] {
+function mapClaimRoles(values: readonly string[], map: RoleMap): RoleKey[] {
   const roles = new Set<RoleKey>();
   for (const v of values) {
     const hit = map.get(v);
@@ -132,16 +109,12 @@ export function mapClaimRoles(values: readonly string[], map: RoleMap): RoleKey[
 }
 
 interface ClaimsDecision {
-  /** Roles to hold after this login (global grants). */
   roles: RoleKey[];
   /** Role/group values the IdP claimed, to be filtered through the catalogue. */
   external: Array<{ kind: 'role' | 'group'; identifier: string }>;
 }
 
-/**
- * Pure: what one login's claims mean. Fails closed at every turn: no claims, an unusable
- * `roles` section, an unknown provider or a malformed claim all give "nothing".
- */
+/** Pure: what one login's claims mean. No claims, no spec or a malformed claim give nothing. */
 export function decideFromClaims(
   claims: Record<string, unknown> | null,
   providerId: string,
@@ -181,16 +154,11 @@ export function decideFromClaims(
 
 interface ApplyResult {
   outcome: 'applied' | 'skipped_not_claims_mode' | 'skipped_disabled';
-  /** Counts only. */
   rolesWritten: number;
   externalStored: number;
 }
 
-/**
- * Finds the user's directory row, creating one (source 'claims') on the first claims
- * login. Null when the person is disabled. Locks the row for the rest of the transaction
- * so two concurrent logins of one person serialise.
- */
+/** The user's directory row (created on the first claims login), locked; null when the person is disabled. */
 async function lockDirectoryUser(tx: SqlQueryable, userId: string): Promise<string | null> {
   const find = () =>
     tx.query<{ uuid: string; disabled: boolean }>(
@@ -219,8 +187,7 @@ async function replaceExternalRoles(
 ): Promise<number> {
   await tx.query('DELETE FROM public.user_external_roles WHERE user_id = $1', [userId]);
   if (external.length === 0) return 0;
-  // Only values that are in the (active) catalogue are stored; the composite FK enforces the
-  // same thing for any other writer.
+  // Only values in the active catalogue are stored (the composite FK enforces it for any other writer).
   const stored = await tx.query(
     `INSERT INTO public.user_external_roles (user_id, kind, identifier, seen_at)
      SELECT $1, e.kind, e.identifier, now()
@@ -234,12 +201,7 @@ async function replaceExternalRoles(
   return stored.rows.length;
 }
 
-/**
- * Replaces the user's claims-sourced role rows and external role/group rows with what this
- * login's claims decide. `claims` null means "the IdP told us nothing usable": everything
- * is cleared. No-op outside ACCESS_SOURCE=claims. Throws on a database error; the login
- * hook owns the swallow-and-log policy (and clears on failure).
- */
+/** Replaces the claims rows with what this login's claims decide (null claims clear). Throws on a DB error. */
 export async function applyClaimsLogin(
   input: { userId: string; providerId: string; claims: Record<string, unknown> | null },
   runner: SqlRunner = defaultRunner(),
@@ -250,7 +212,6 @@ export async function applyClaimsLogin(
   return runner.transaction(async (tx) => {
     const directoryUuid = await lockDirectoryUser(tx, input.userId);
     if (directoryUuid === null) {
-      // A disabled person is refused everywhere; make sure no claim role is left behind either.
       await clearTx(tx, input.userId);
       return { outcome: 'skipped_disabled' as const, rolesWritten: 0, externalStored: 0 };
     }
@@ -279,11 +240,7 @@ async function clearTx(tx: SqlQueryable, userId: string): Promise<void> {
   await tx.query('DELETE FROM public.user_external_roles WHERE user_id = $1', [userId]);
 }
 
-/**
- * Removes everything claims gave this user. Used when a session starts without IdP claims
- * (a password sign-in must never inherit the roles of an earlier SSO login) and after a
- * failed apply (fail closed). Safe in every mode.
- */
+/** Removes everything claims gave this user (a password sign-in, a failed apply). Safe in every mode. */
 export async function clearClaimsRoles(userId: string, runner: SqlRunner = defaultRunner()): Promise<void> {
   await runner.transaction((tx) => clearTx(tx, userId));
 }

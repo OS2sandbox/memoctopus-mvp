@@ -1,7 +1,5 @@
-// Minimal SQL seam for the login-time identity code (identity / directory-match /
-// bootstrap). It exists so that (a) unit tests can fake the database with a
-// plain object and (b) the gated Postgres lane can point the very same code at a
-// throwaway schema. All SQL passed through here is schema-qualified (public.*).
+// Minimal SQL seam for the central tables: unit tests fake it, the Postgres lane points it at a throwaway schema.
+// All SQL passed through here is schema-qualified (public.*).
 import type { PoolClient } from 'pg';
 import { pool } from '@/lib/db';
 

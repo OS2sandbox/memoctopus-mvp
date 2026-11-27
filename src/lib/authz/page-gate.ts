@@ -1,17 +1,12 @@
-// Server-side gates for the admin pages. The admin layout does not re-render
-// on client-side navigation between its pages, so each page repeats the check
-// for its own section instead of trusting the layout (or the hidden nav link).
+// Server-side gates for the admin pages. The layout does not re-render on client-side
+// navigation, so each page repeats the check for its own section.
 import { notFound, redirect } from 'next/navigation';
 import { canAccessSection, visibleSections, type AdminSectionKey, type AdminSection } from './admin-sections';
 import { safeLogError } from '@/lib/audit/safe-log';
 import { getPrincipalForServerComponent } from './guard';
 import type { Principal } from './types';
 
-/**
- * The access check itself failed (e.g. the database is unreachable), as opposed to
- * "not allowed". Fail closed: the admin layout turns it into the same retry screen the
- * (app) layout shows, and (app)/admin/error.tsx does the same for a page that throws it.
- */
+/** The access check itself failed (e.g. the database is down), not "not allowed": fail closed to the retry screen. */
 export class AccessCheckUnavailableError extends Error {
   constructor() {
     super('access check unavailable');
@@ -28,10 +23,7 @@ async function lookupPrincipal(label: string): Promise<Principal | null> {
   }
 }
 
-/**
- * Where a request without a valid session goes. The marker lets the middleware serve the
- * landing page (and drop the dead cookie) instead of bouncing back to /dashboard.
- */
+/** Where a request without a valid session goes; the marker makes the middleware drop the dead cookie. */
 export const SESSION_EXPIRED_URL = '/?expired=1';
 
 /** Not signed in -> '/'. No capability for any admin section -> 404 (hides that the area exists). */

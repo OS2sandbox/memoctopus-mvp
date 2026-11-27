@@ -13,21 +13,10 @@ interface AppAccess {
 }
 
 /**
- * Shared access gate for the older /api routes that have no capability of their
- * own (minutes, transcribe, export, meetings/*, bot/*, skabeloner/*). It applies
- * the same refusal as the (app) layout: a disabled directory user, or (with
- * REQUIRE_ROLE_TO_LOGIN=true) a user without a role, is refused on every call,
- * not only when a page renders.
- *
- *   const access = await requireAppAccess();
- *   if (access instanceof NextResponse) return access;
- *   const { session } = access;
- *
- * Order: no session -> 401; principal lookup fails -> 503 (fail closed, never
- * "allowed"); refused principal -> 403 (+ denial event); otherwise the session
- * and live principal. Call it before reading the body, so a refused caller
- * learns nothing about the request. Roles are resolved live on every call (no
- * cache): this is 2 queries per request, utterance included.
+ * Access gate for the /api routes without a capability of their own, with the same
+ * refusal as the (app) layout: no session -> 401; lookup fails -> 503 (fail closed);
+ * refused principal -> 403 (+ denial event); else the session and live principal.
+ * Call it before reading the body.
  */
 export async function requireAppAccess(): Promise<AppAccess | NextResponse> {
   const session = await auth.api.getSession({ headers: await headers() });
@@ -41,12 +30,7 @@ export async function requireAppAccess(): Promise<AppAccess | NextResponse> {
   return { session, principal: access };
 }
 
-/**
- * The same check for a caller identified otherwise than by the session cookie (the
- * Outlook add-in's Entra token, src/lib/outlook/addin-gate.ts): the live principal,
- * or why not. `unavailable` = the lookup failed (fail closed); `forbidden` = refused,
- * with the denial event already written.
- */
+/** The same check for a caller identified otherwise (the Outlook add-in's Entra token); `forbidden` already wrote the denial. */
 export async function appAccessForUser(userId: string): Promise<Principal | 'unavailable' | 'forbidden'> {
   let principal: Principal;
   try {

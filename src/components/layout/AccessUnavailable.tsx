@@ -3,10 +3,8 @@
 import { Button } from '@/components/ui/button';
 import { signOutAfterFlush } from '@/lib/sign-out';
 
-// Shown instead of the app shell when the access check itself failed (e.g. the
-// database is unreachable). Fail closed: no TopBar, no children, just a retry.
+// Shown instead of the app shell when the access check itself failed. Fail closed: no TopBar, just a retry.
 export function AccessUnavailable({ embedded = false }: { embedded?: boolean } = {}) {
-  // Inside the app shell there is already a <main>; a second one would be invalid.
   const Root = embedded ? 'div' : 'main';
   const retry = () => window.location.reload();
   const leave = () => {

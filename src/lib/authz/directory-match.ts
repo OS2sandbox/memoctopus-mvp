@@ -1,9 +1,5 @@
-// Links a logged-in SSO user to a Rollekatalog-synced directory_users row.
-// ROLLEKATALOG MODE ONLY. In local mode links are made explicitly by an admin
-// (directory_users.app_user_id) and must never be inferred from claims: an
-// attacker could password-sign-up with a pre-assigned address. In claims mode there
-// is nothing to match: the login's own claims are the roles (authz/claims-roles.ts),
-// written straight onto the person's own directory row.
+// Links a logged-in SSO user to a Rollekatalog-synced directory_users row. ROLLEKATALOG MODE ONLY: in local mode
+// links are made explicitly by an admin (directory_users.app_user_id) and never inferred from claims.
 import { singleTenantId } from '@/lib/auth/providers';
 import { UUID_RE } from '@/lib/ids';
 import { directoryConfigIssue, transformUserId } from '@/lib/rollekatalog/config';
@@ -38,21 +34,20 @@ function lookupFor(identity: ExternalIdentity, mode: DirectoryMatchMode): Lookup
   const claims = identity.claims as Record<string, unknown>;
   const clean = (v: unknown) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
-  // Only rows that Rollekatalog itself synced are link targets here. Disabled rows keep
-  // their ext_user_id, so a reused userId would otherwise make the new person ambiguous.
+  // Only enabled rows Rollekatalog synced are targets (a disabled row may hold a reused userId).
   const base = `SELECT uuid, app_user_id FROM public.directory_users WHERE source = 'rollekatalog' AND disabled = false AND `;
 
   if (mode === 'userid-claim') {
-    // e.g. a UPN claim "abc123@kommune.dk" against Rollekatalog's plain userId "abc123".
     // The transform yields null (no match) for a foreign domain, a guest or a missing domain setting.
     const raw = clean(claims[directoryUserIdClaim()]);
-    if (raw && directoryConfigIssue()) warnUserIdDomainMissingOnce();
+    if (raw && directoryConfigIssue()) {
+      warnOnce('userid_domain_missing', 'not possible', 'DIRECTORY_USERID_TRANSFORM=strip-upn-domain needs DIRECTORY_USERID_DOMAIN');
+    }
     const value = raw ? clean(transformUserId(raw)) : null;
     return value ? { sql: `${base}lower(ext_user_id) = lower($1) LIMIT 2 FOR UPDATE`, param: value } : null;
   }
   if (mode === 'extuuid-claim') {
     const value = clean(claims[directoryUserIdClaim()]);
-    // A non-uuid would make the ::uuid comparison throw; it cannot match anyway.
     return value && UUID_RE.test(value) ? { sql: `${base}ext_uuid = $1::uuid LIMIT 2 FOR UPDATE`, param: value } : null;
   }
   // 'email': an unverified address is attacker-chosen at many IdPs.
@@ -67,21 +62,17 @@ export async function matchDirectoryUser(
   runner: SqlRunner = defaultRunner(),
 ): Promise<MatchResult> {
   if (accessSource() !== 'rollekatalog') return { status: 'skipped' };
-  // Email/password "identities" are self-asserted; only trusted SSO may link.
   if (!identity.providerId || identity.providerId === 'credential') return { status: 'refused' };
 
-  // Microsoft documents preferred_username/upn/email as mutable and unfit for authorization,
-  // and with the multi-tenant authority any Entra tenant (guests included) can sign in. So a
-  // Microsoft login may link to a directory row only when it provably comes from our ONE
-  // pinned tenant. All match modes and transforms; generic OIDC is the operator's own IdP.
+  // Entra's preferred_username/upn/email are mutable and any tenant can sign in: a Microsoft login links
+  // only when it provably comes from our ONE pinned tenant.
   if (identity.providerId === 'microsoft') {
     const tenant = singleTenantId();
     const tid = (identity.claims as Record<string, unknown>).tid;
     if (tenant === null) {
-      warnTenantNotPinnedOnce();
+      warnOnce('microsoft_tenant_not_pinned', 'refused', 'set MICROSOFT_TENANT_ID to your single tenant id');
       return { status: 'refused' };
     }
-    // A foreign-tenant or tid-less login is simply not ours: refuse quietly.
     if (typeof tid !== 'string' || tid.trim().toLowerCase() !== tenant) return { status: 'refused' };
   }
 
@@ -92,8 +83,7 @@ export async function matchDirectoryUser(
   try {
     return await runner.transaction(async (tx) => {
       const found = await tx.query<Candidate>(lookup.sql, [lookup.param]);
-      // Ambiguity is never resolved by picking one: linking the wrong person
-      // would hand them someone else's roles.
+      // Never pick one of several: the wrong person would get someone else's roles.
       if (found.rows.length > 1) return { status: 'ambiguous' as const };
       const target = found.rows[0];
       if (!target) return { status: 'no_match' as const };
@@ -103,13 +93,8 @@ export async function matchDirectoryUser(
       }
       if (target.app_user_id !== null) return conflict('target_linked_to_other_user');
 
-      // app_user_id is unique, so a user can hold one link only. Two existing
-      // links are stale and are moved to the target in this one transaction:
-      // a source='local' or source='claims' row (a leftover from before the switch
-      // to rollekatalog mode, ignored there) and a DISABLED source='rollekatalog' row (the person
-      // was deleted and re-created in Rollekatalog, so the sync disabled the old
-      // row and added a new one). A link to an enabled row, or to one we cannot
-      // classify, is never touched.
+      // app_user_id is unique. Only a stale own link moves, in this transaction: a local/claims row left from
+      // another mode, or a DISABLED rollekatalog row (the person was re-created there).
       const own = await tx.query<{ uuid: string; source: string; disabled: boolean }>(
         'SELECT uuid, source, disabled FROM public.directory_users WHERE app_user_id = $1',
         [identity.userId],
@@ -121,9 +106,7 @@ export async function matchDirectoryUser(
           ownRow.source === 'claims' ||
           (ownRow.source === 'rollekatalog' && ownRow.disabled === true);
         if (!releasable) return conflict('user_linked_to_other_entry');
-        // The guard repeats the ownership and staleness check on the row lock, so a
-        // concurrent login that already moved this link (or a re-enabled row) makes
-        // this release a no-op => conflict.
+        // Re-checked on the row lock: a concurrent move or re-enable makes this a no-op => conflict.
         const released = await tx.query(
           `UPDATE public.directory_users SET app_user_id = NULL, updated_at = now()
             WHERE uuid = $1 AND app_user_id = $2
@@ -140,7 +123,6 @@ export async function matchDirectoryUser(
       return { status: 'linked' as const, directoryUserUuid: target.uuid };
     });
   } catch (err) {
-    // A concurrent login of the same user can still trip the unique index.
     if ((err as { code?: unknown } | null)?.code === UNIQUE_VIOLATION) {
       return conflict('unique_violation');
     }
@@ -157,23 +139,12 @@ function linkRow(tx: SqlQueryable, directoryUuid: string, userId: string) {
   );
 }
 
-let tenantWarned = false;
-/** One content-free line per process, so operators see why nobody links. Reason code only. */
-function warnTenantNotPinnedOnce() {
-  if (tenantWarned) return;
-  tenantWarned = true;
-  console.warn(
-    '[authz] directory link refused (code microsoft_tenant_not_pinned): set MICROSOFT_TENANT_ID to your single tenant id',
-  );
-}
-
-let userIdDomainWarned = false;
-function warnUserIdDomainMissingOnce() {
-  if (userIdDomainWarned) return;
-  userIdDomainWarned = true;
-  console.warn(
-    '[authz] directory link not possible (code userid_domain_missing): DIRECTORY_USERID_TRANSFORM=strip-upn-domain needs DIRECTORY_USERID_DOMAIN',
-  );
+const warned = new Set<string>();
+/** One content-free line per process and code, so operators see why nobody links. */
+function warnOnce(code: string, what: string, hint: string) {
+  if (warned.has(code)) return;
+  warned.add(code);
+  console.warn(`[authz] directory link ${what} (code ${code}): ${hint}`);
 }
 
 function conflict(code: string): MatchResult {

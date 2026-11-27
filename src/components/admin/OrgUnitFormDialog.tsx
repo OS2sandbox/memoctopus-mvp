@@ -11,16 +11,14 @@ import { useToast } from '@/components/ui/toast';
 import { apiRequest } from './api';
 import { flattenOrgTree, indentedLabel, selfAndDescendants, type TreeUnit } from './org-tree';
 
-interface Props {
+export function OrgUnitFormDialog({ open, onOpenChange, unit, orgUnits, onSaved }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** null = create a new unit; otherwise rename and/or move this one. */
   unit: TreeUnit | null;
   orgUnits: TreeUnit[];
   onSaved: () => void;
-}
-
-export function OrgUnitFormDialog({ open, onOpenChange, unit, orgUnits, onSaved }: Props) {
+}) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -32,17 +30,8 @@ export function OrgUnitFormDialog({ open, onOpenChange, unit, orgUnits, onSaved 
 
 const MAX_NAME = 200;
 
-function Form({
-  unit,
-  orgUnits,
-  onClose,
-  onSaved,
-}: {
-  unit: TreeUnit | null;
-  orgUnits: TreeUnit[];
-  onClose: () => void;
-  onSaved: () => void;
-}) {
+function Form(p: { unit: TreeUnit | null; orgUnits: TreeUnit[]; onClose: () => void; onSaved: () => void }) {
+  const { unit, orgUnits, onClose, onSaved } = p;
   const { toast } = useToast();
   const [name, setName] = useState(unit?.name ?? '');
   const [parent, setParent] = useState(unit?.parentUuid ?? '');
@@ -50,8 +39,7 @@ function Form({
   const [serverError, setServerError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // Offering the unit itself or a descendant as parent would only produce a
-  // cycle; the server refuses it too, this just keeps the choice honest.
+  // The unit itself or a descendant as parent would be a cycle (the server refuses it too).
   const parentOptions = useMemo(() => {
     const blocked = unit ? selfAndDescendants(orgUnits, unit.uuid) : new Set<string>();
     return flattenOrgTree(orgUnits).filter((r) => !blocked.has(r.unit.uuid));
@@ -82,10 +70,7 @@ function Form({
       res = await apiRequest(`/api/admin/access/org-units/${unit.uuid}`, { method: 'PATCH', json: patch });
     }
     setSaving(false);
-    if (!res.ok) {
-      setServerError(res.message);
-      return;
-    }
+    if (!res.ok) return setServerError(res.message);
     toast({ message: unit ? 'Enheden er opdateret' : 'Enheden er oprettet', variant: 'success' });
     onSaved();
     onClose();
@@ -111,11 +96,7 @@ function Form({
           aria-invalid={nameError ? true : undefined}
           aria-describedby={nameError ? 'org-name-error' : undefined}
         />
-        {nameError && (
-          <p id="org-name-error" className="text-[13px] text-[var(--danger)]">
-            {nameError}
-          </p>
-        )}
+        {nameError && <p id="org-name-error" className="text-[13px] text-[var(--danger)]">{nameError}</p>}
       </div>
 
       <Select label="Overordnet enhed" value={parent} onChange={(e) => setParent(e.target.value)}>

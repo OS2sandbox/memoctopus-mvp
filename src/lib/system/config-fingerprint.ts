@@ -1,27 +1,14 @@
-// "Change of system configuration / integration settings" for the audit log. Every
-// setting of this app comes from the environment (no admin UI writes it), so the
-// only observable change is a different effective configuration at the next start.
-// At start the process computes a short fingerprint over the setting NAMES and their
-// non-secret values, compares it with the one kept in public.system_flags and, when
-// it differs (or is the first ever), records system.config_changed in the same
-// transaction as the update. The event says THAT something changed, never what.
+// "Change of system configuration" for the audit log. Every setting comes from the environment, so the only
+// observable change is a different effective configuration at the next start: a short fingerprint over the setting
+// NAMES and non-secret values is compared with the one in public.system_flags, and system.config_changed is
+// recorded in the same transaction when it differs (or is the first). The event says THAT, and which settings
+// (`changedKeys`, names only), changed, never a value.
 //
-// Secrets (keys, passwords, tokens, hashes, anything with credentials in a URL) enter the
-// readable `NAME=<set>` line only as set/unset. A ROTATED secret is detected through a KEYED
-// digest: HMAC-SHA-256 over `NAME + value`, keyed with a value derived from BETTER_AUTH_SECRET
-// (which never leaves the app host). The keyed digest goes into the fingerprint and, shortened,
-// into the stored flag (`secretDigests`); it is never put in an audit event (the event only names
-// the setting in `changedKeys`) and without the key it reveals nothing about the secret, so it
-// is acceptable in public.system_flags (a plain, unsalted hash of a secret would not be). When no
-// BETTER_AUTH_SECRET is available there is no key and secrets stay set/unset only: a rotation is
-// then not detected (the app cannot run without that secret in production, so this is the test
-// and misconfiguration case). Rotating BETTER_AUTH_SECRET itself changes the key: the stored
-// `keyId` then differs, the old and new secret digests are not comparable, so only
-// BETTER_AUTH_SECRET is named and the other secrets are not reported as changed.
-//
-// Next to the fingerprint the flag keeps a short digest PER setting name, so the event
-// can name WHICH settings changed (`changedKeys`: names only, never a value, at most 32).
-// A secret's entry in `digests` is a digest of `<set>`/`<unset>`, so it carries nothing but that state.
+// A secret enters the readable `NAME=<set>` line only as set/unset. A ROTATED secret is detected through a keyed
+// digest (HMAC-SHA-256 over name and value, keyed from BETTER_AUTH_SECRET, which never leaves the host): it enters
+// the fingerprint and, shortened, the stored flag (`secretDigests`), never an event, and reveals nothing without
+// the key. Without BETTER_AUTH_SECRET there is no key and rotations go unseen. Rotating BETTER_AUTH_SECRET itself
+// changes the key (`keyId`): then only it is named, the other digests are not comparable.
 import { createHash, createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { CODE_RE } from '@/lib/audit/events/types';
@@ -30,8 +17,6 @@ import { defaultRunner, type SqlRunner } from '@/lib/authz/pg-runner';
 
 export const CONFIG_FLAG_KEY = 'config_fingerprint';
 
-// The settings that make up "the system configuration and the integrations": auth,
-// access, Rollekatalog, the AI/STT/diarization/Teams integrations, storage and audit.
 export const SETTING_NAMES = [
   'BETTER_AUTH_URL', 'BETTER_AUTH_TRUSTED_ORIGINS', 'BETTER_AUTH_SECRET',
   'NEXT_PUBLIC_APP_URL', 'NEXT_APP_URL', 'DATABASE_URL', 'AUDIO_STORAGE_PATH',
@@ -79,7 +64,7 @@ function deriveKey(env: Record<string, string | undefined>): Buffer | null {
 const keyedDigest = (key: Buffer, name: string, value: string): string =>
   createHmac('sha256', key).update(`${name}\u0000${value}`).digest('hex');
 
-/** Identifies the key (not the secret): when it differs, keyed digests of two runs cannot be compared. */
+/** Identifies the key (not the secret). */
 const keyIdOf = (key: Buffer | null): string | null => (key ? createHmac('sha256', key).update('key-id').digest('hex').slice(0, 8) : null);
 
 const ENV_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -94,17 +79,15 @@ function fileDigest(path: string): string {
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
-/** The pseudo-setting that covers secrets a config file pulls in by ${ENV} reference (names in the file are arbitrary). */
+/** Pseudo-settings: the secrets the auth config pulls in by ${ENV}, and the SAML metadata files it names (the trust anchor). */
 const AUTH_FILE_REFERENCES = 'AUTH_CONFIG_FILE_REFERENCES';
-
-/** The pseudo-setting that covers the SAML IdP metadata files the auth config points at (the trust anchor lives there, not in the JSON). */
 const AUTH_FILE_METADATA = 'AUTH_CONFIG_FILE_METADATA';
 
 interface SettingLine {
   name: string;
-  /** The readable line: `NAME=value`, a secret's value replaced by `<set>` / `<unset>`. */
+  /** `NAME=value`, a secret's value replaced by `<set>` / `<unset>`. */
   line: string;
-  /** Keyed digest (full hex) of a SET secret's value; absent without a key, for non-secrets and unset secrets. */
+  /** Keyed digest of a SET secret's value (only with a key). */
   keyed?: string;
 }
 
@@ -113,7 +96,7 @@ interface Settings {
   keyId: string | null;
 }
 
-/** The values behind the `${NAME}` references of the auth config file, as one string; null when there is none or it cannot be read. */
+/** The values behind the `${NAME}` references of the auth config file, as one string; null when none or unreadable. */
 function referencedValues(path: string, env: Record<string, string | undefined>): string | null {
   let text: string;
   try {
@@ -125,11 +108,7 @@ function referencedValues(path: string, env: Record<string, string | undefined>)
   return names.length === 0 ? null : names.map((n) => `${n}=${(env[n] ?? '').trim()}`).join('\n');
 }
 
-/**
- * A combined digest of the `idpMetadataFile` contents the auth config file names, or null when it names none.
- * Tolerant on purpose: the file is read as plain JSON (the real validation lives in config-file.ts), `${NAME}`
- * in a path is expanded from env, and an unreadable file is its own state (see fileDigest).
- */
+/** A digest of the `idpMetadataFile`s the auth config names (`${NAME}` expanded); null for none. Tolerant on purpose. */
 function referencedMetadataDigest(path: string, env: Record<string, string | undefined>): string | null {
   let providers: unknown;
   try {
@@ -148,14 +127,9 @@ function referencedMetadataDigest(path: string, env: Record<string, string | und
 }
 
 /**
- * One line per setting, `NAME=value`, with a secret's value replaced by `<set>` / `<unset>` (plus a keyed
- * digest of its value when a key exists, see the header).
- * The auth config file contributes a digest of its bytes as the pseudo-setting AUTH_CONFIG_FILE_CONTENT:
- * it holds the identity providers and the role mapping, so a change to its CONTENT is a configuration
- * change too. Only a digest enters (the file carries secrets by ${ENV} reference, never in clear, but it
- * is not ours to echo), and an unreadable file is its own state. The values its ${ENV} references
- * resolve to are covered by AUTH_CONFIG_FILE_REFERENCES (keyed digest, only with a key), and the SAML
- * metadata files it points at (idpMetadataFile) by AUTH_CONFIG_FILE_METADATA (a digest of their bytes).
+ * One line per setting (see SettingLine), plus pseudo-settings for the auth config file: a digest of its bytes
+ * (AUTH_CONFIG_FILE_CONTENT: providers and role mapping are configuration too), of the metadata files it names,
+ * and a keyed digest of the values its ${ENV} references resolve to.
  */
 function settingLines(env: Record<string, string | undefined>): Settings {
   const key = deriveKey(env);
@@ -186,24 +160,18 @@ function digestsOf({ lines }: Settings): Record<string, string> {
   return out;
 }
 
-/** name -> first 12 hex characters of the keyed digest of each SET secret; empty without a key. */
 function secretDigestsOf({ lines }: Settings): Record<string, string> {
   const out: Record<string, string> = {};
   for (const l of lines) if (l.keyed) out[l.name] = l.keyed.slice(0, 12);
   return out;
 }
 
-/**
- * First 16 hex characters of a sha256 over the sorted `NAME=value` lines, with a
- * secret's value replaced by `<set>` (or `<unset>`) and, when BETTER_AUTH_SECRET gives a key,
- * followed by the keyed digest of its value (so a rotation changes the fingerprint). Pure; the
- * same environment always gives the same fingerprint.
- */
+/** 16 hex characters over the setting lines and keyed digests. Pure. */
 export function configFingerprint(env: Record<string, string | undefined> = process.env): string {
   return fingerprintOf(settingLines(env));
 }
 
-/** name -> first 12 hex characters of a sha256 of that setting's line (a secret: of its set/unset state only; rotations are in secretDigests). */
+/** name -> short digest of that setting's line (a secret's: of its set/unset state only). */
 export function settingDigests(env: Record<string, string | undefined> = process.env): Record<string, string> {
   return digestsOf(settingLines(env));
 }
@@ -239,12 +207,7 @@ function storedFlag(value: unknown): StoredFlag | null {
   return { digests, secretDigests: stringMap(v?.secretDigests), keyId: typeof v?.keyId === 'string' ? v.keyId : null };
 }
 
-/**
- * The names that differ between the stored flag and the current settings. Secrets are compared by their
- * keyed digests only when the stored flag has some AND was made with the same key; a different key means
- * BETTER_AUTH_SECRET itself changed (it is named, the other secrets are not guessed at). A flag from
- * before keyed digests has none, so no secret is reported on the first start after the upgrade.
- */
+/** The names that differ; secrets by keyed digest only under the same key (a flag without them names none). */
 function changedNames(previous: StoredFlag, current: Settings): string[] {
   const names = changedSettingNames(previous.digests, digestsOf(current));
   const extra = new Set<string>();
@@ -259,9 +222,8 @@ function changedNames(previous: StoredFlag, current: Settings): string[] {
   return [...new Set([...names, ...extra])].sort().slice(0, MAX_CHANGED_KEYS);
 }
 
-// Compare-and-swap in ONE statement, so instances starting together record one event:
-// a first insert returns inserted = true, a changed fingerprint returns inserted = false,
-// an unchanged one matches the WHERE and returns no row.
+// Compare-and-swap in ONE statement, so instances starting together record one event: inserted = true for the
+// first, false for a change, and no row when unchanged.
 const SWAP_SQL = `
   INSERT INTO public.system_flags (key, value)
   VALUES ($1, jsonb_build_object('fingerprint', $2::text, 'digests', $3::jsonb, 'secretDigests', $4::jsonb, 'keyId', $5::text))
@@ -272,11 +234,8 @@ const SWAP_SQL = `
 type ConfigCheck = 'unchanged' | 'baseline' | 'changed';
 
 /**
- * Stores the current fingerprint and records system.config_changed when it is new or
- * different, in one transaction (a failed audit write rolls the update back, so the
- * next start tries again). A change names the settings that differ (`changedKeys`) when
- * the stored flag carries per-setting digests (older flags do not). THROWS on a database
- * failure; callers go through checkConfigOnce, which never does.
+ * Stores the fingerprint and records system.config_changed when it is new or different, in one transaction (a
+ * failed audit write rolls the update back, so the next start tries again). THROWS; callers use checkConfigOnce.
  */
 export async function recordConfigFingerprint(
   env: Record<string, string | undefined> = process.env,
@@ -313,7 +272,7 @@ export async function recordConfigFingerprint(
 
 let checked = false;
 
-/** Waits before attempt 2, 3, 4 and 5. The database may simply not be up yet when the app starts. */
+/** Waits before attempts 2-5: the database may not be up yet when the app starts. */
 export const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
 
 const defaultSleep = (ms: number) =>
@@ -323,12 +282,7 @@ const defaultSleep = (ms: number) =>
     timer.unref?.();
   });
 
-/**
- * Once per process, never throws and never blocks startup: up to five attempts with a
- * growing pause (the database often comes up after the app), then a content-free warning
- * (the check simply runs again at the next start). Skipped during `next build`, which has
- * no database and must not be mistaken for a start.
- */
+/** Once per process, never throws or blocks startup; five attempts, then a content-free warning. Skipped in `next build`. */
 export async function checkConfigOnce(opts: { sleep?: (ms: number) => Promise<void> } = {}): Promise<ConfigCheck | 'failed' | 'skipped'> {
   if (process.env.NEXT_PHASE === 'phase-production-build') return 'skipped';
   if (checked) return 'unchanged';

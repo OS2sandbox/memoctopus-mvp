@@ -14,7 +14,7 @@ import { applyClaimsLoginSafely, clearClaimsRoles } from './claims-roles';
 import { takeLoginClaims } from './claims-stash';
 import { accessSource } from './config';
 import { matchDirectoryUser } from './directory-match';
-import { captureExternalIdentity, captureIdentityFromAttributes, type ExternalIdentity } from './identity';
+import { captureExternalIdentity, captureIdentityFromAttributes } from './identity';
 import { defaultRunner, errorLabel, type SqlRunner } from './pg-runner';
 
 /** The sign-in routes of the better-auth sso plugin that complete a SAML login (route templates). */
@@ -30,18 +30,10 @@ export async function runLoginHooks(userId: string, ctx?: AuthHookContext | null
 }
 
 /**
- * Nothing in this app uses an access or refresh token after the login (no Graph or userinfo call is made later, no
- * refresh), and the id token's claims have been captured into the whitelisted snapshot. Keeping them would put a
- * credential for the person's account at the IdP into every database backup, so they are removed as soon as the
- * login hooks have read them (better-auth rewrites them at the next login). Never throws.
- *
- * ONE exception: when the Teams/Graph integration is enabled (TEAMS_GRAPH_ENABLED) it reads Graph as the signed-in
- * user, long after the login, with the Microsoft access token and refreshes it with the refresh token
- * (src/lib/teams/graph-client.ts). For the 'microsoft' account those two tokens (and their expiries) are therefore
- * kept, encrypted at rest by better-auth (`account.encryptOAuthTokens`); its id token is scrubbed like every other.
- * A refresh by better-auth stores a fresh id token again, so the Graph token calls scrub it after each fetch too
- * (`scrubMicrosoftIdToken`); it is in the database only for the moment between a refresh's write and that scrub.
- * Every other provider (OIDC, SAML) is scrubbed in full whatever the flag says.
+ * Removes the provider tokens once the login hooks have read them: kept, they would put a credential for the
+ * person's IdP account into every database backup. Never throws. ONE exception: with TEAMS_GRAPH_ENABLED the
+ * 'microsoft' account keeps its access/refresh token (encrypted by better-auth), because the Teams poller reads
+ * Graph long after the login; its id token is scrubbed like every other (and again after each Graph token call).
  */
 export async function scrubAccountTokens(userId: string, runner: SqlRunner = defaultRunner()): Promise<void> {
   try {
@@ -60,57 +52,44 @@ export async function scrubAccountTokens(userId: string, runner: SqlRunner = def
   }
 }
 
-async function runLoginSteps(userId: string, ctx?: AuthHookContext | null): Promise<void> {
-  const { method, provider } = authMethodOf(ctx);
-  // SAML: the assertion's attributes only reach us in the sso plugin's provisionUser callback,
-  // which runs right after the session is created. runSamlLoginHooks does ALL the work there
-  // (identity capture, first-administrator bootstrap, claims or directory match).
-  if (method === 'saml') return;
-
-  let identities: ExternalIdentity[] = [];
-
+/** Runs one login step; a failure is logged as a label and the error class only. */
+async function step<T>(label: string, work: () => Promise<T>): Promise<T | undefined> {
   try {
-    identities = await captureExternalIdentity(userId);
+    return await work();
   } catch (err) {
-    console.error(`[authz] login step failed: capture_identity (${errorLabel(err)})`);
-  }
-
-  try {
-    await maybeBootstrapAdmin(userId);
-  } catch (err) {
-    console.error(`[authz] login step failed: bootstrap_admin (${errorLabel(err)})`);
-  }
-
-  // Local mode links roles to app users directly; claims are never used there.
-  // An invalid ACCESS_SOURCE throws ConfigError: log it and skip the match (this hook never throws).
-  let mode: ReturnType<typeof accessSource>;
-  try {
-    mode = accessSource();
-  } catch (err) {
-    console.error(`[authz] login step failed: access_source (${errorLabel(err)})`);
-    return;
-  }
-  if (mode === 'claims') {
-    await applyOidcLoginClaims(userId, method, provider);
-    return;
-  }
-  if (mode !== 'rollekatalog') return;
-  for (const identity of identities) {
-    try {
-      await matchDirectoryUser(identity);
-    } catch (err) {
-      console.error(`[authz] login step failed: match_directory_user (${errorLabel(err)})`);
-    }
+    console.error(`[authz] login step failed: ${label} (${errorLabel(err)})`);
+    return undefined;
   }
 }
 
+/** ACCESS_SOURCE, or null (logged) when it is invalid: the hooks then skip the mode-specific step. */
+function modeOrNull(): ReturnType<typeof accessSource> | null {
+  try {
+    return accessSource();
+  } catch (err) {
+    console.error(`[authz] login step failed: access_source (${errorLabel(err)})`);
+    return null;
+  }
+}
+
+async function runLoginSteps(userId: string, ctx?: AuthHookContext | null): Promise<void> {
+  const { method, provider } = authMethodOf(ctx);
+  // SAML attributes only reach us in the sso plugin's provisionUser: runSamlLoginHooks does all the work there.
+  if (method === 'saml') return;
+
+  const identities = (await step('capture_identity', () => captureExternalIdentity(userId))) ?? [];
+  await step('bootstrap_admin', () => maybeBootstrapAdmin(userId));
+
+  const mode = modeOrNull();
+  if (mode === 'claims') return applyOidcLoginClaims(userId, method, provider);
+  if (mode !== 'rollekatalog') return;
+  for (const identity of identities) await step('match_directory_user', () => matchDirectoryUser(identity));
+}
+
 /**
- * ACCESS_SOURCE=claims, OIDC / Entra: the role claims of THIS login, exactly as the provider mapper saw them
- * (id token + userinfo, after the audience / issuer / tenant checks), handed over in memory. There is no
- * fallback to a stored id token (none is kept, and a stash miss means something went wrong): then the person
- * holds no claim roles. A session that did not come from an IdP (password sign-in) carries no claims either, so
- * it must not keep roles an earlier SSO login wrote: they are cleared. For Entra the tenant is checked once more
- * here. Never throws.
+ * ACCESS_SOURCE=claims, OIDC / Entra: the role claims of THIS login as the provider mapper saw them, handed over
+ * in memory; no fallback to a stored id token. A session without IdP claims (password sign-in) clears the claims
+ * rows an earlier SSO login wrote. For Entra the tenant is checked once more. Never throws.
  */
 async function applyOidcLoginClaims(userId: string, method: LoginMethod, provider: string): Promise<void> {
   try {
@@ -118,10 +97,8 @@ async function applyOidcLoginClaims(userId: string, method: LoginMethod, provide
       await clearClaimsRoles(userId);
       return;
     }
-    // A person can hold more than one account at the provider (better-auth links a new account id to the
-    // existing user on a verified e-mail, e.g. after the IdP's `userId` claim changed), and nothing says which row
-    // this login used. The mapper stashed the claims under the account id of THIS login, so try every id (taking
-    // also removes the stale entries) and use the first hit: no ordering assumption.
+    // A person can hold several accounts at the provider and nothing says which one this login used: take
+    // (and so remove) every id's stash entry and use the first hit.
     const res = await defaultRunner().query<{ account_id: string }>(
       'SELECT account_id FROM public.accounts WHERE user_id = $1 AND provider_id = $2',
       [userId, provider],
@@ -143,63 +120,29 @@ async function applyOidcLoginClaims(userId: string, method: LoginMethod, provide
     await applyClaimsLoginSafely({ userId, providerId: provider, claims });
   } catch (err) {
     console.error(`[authz] login step failed: claims_roles (${errorLabel(err)})`);
-    try {
-      await clearClaimsRoles(userId);
-    } catch (clearErr) {
-      console.error(`[authz] login step failed: clear_claims (${errorLabel(clearErr)})`);
-    }
+    await step('clear_claims', () => clearClaimsRoles(userId));
   }
 }
 
 /**
- * Everything runLoginHooks does for an OIDC login, for a SAML login: called from the sso
- * plugin's provisionUser (provisionUserOnEveryLogin) with the mapped assertion attributes,
- * i.e. after the session exists but before the response is sent. Never throws.
+ * runLoginHooks for a SAML login: called from the sso plugin's provisionUser with the mapped assertion
+ * attributes, after the session exists. Never throws.
  */
 export async function runSamlLoginHooks(
   userId: string,
   providerId: string,
   userInfo: Record<string, unknown>,
 ): Promise<void> {
-  let identity: ExternalIdentity | null = null;
-  try {
-    identity = await captureIdentityFromAttributes(userId, providerId, userInfo);
-  } catch (err) {
-    console.error(`[authz] login step failed: capture_identity (${errorLabel(err)})`);
-  }
+  const identity = await step('capture_identity', () => captureIdentityFromAttributes(userId, providerId, userInfo));
+  await step('bootstrap_admin', () => maybeBootstrapAdmin(userId));
 
-  // The same first-administrator path as an OIDC login. A SAML identity only qualifies where
-  // identityQualifies says so (the plugin never asserts email_verified, so in practice it does not:
-  // bootstrapping the first administrator needs an OIDC / Entra login).
-  try {
-    await maybeBootstrapAdmin(userId);
-  } catch (err) {
-    console.error(`[authz] login step failed: bootstrap_admin (${errorLabel(err)})`);
-  }
-
-  let mode: ReturnType<typeof accessSource>;
-  try {
-    mode = accessSource();
-  } catch (err) {
-    console.error(`[authz] login step failed: access_source (${errorLabel(err)})`);
-    return;
-  }
-  if (mode === 'claims') {
-    await applyClaimsLoginSafely({ userId, providerId, claims: userInfo });
-  } else if (mode === 'rollekatalog' && identity) {
-    try {
-      await matchDirectoryUser(identity);
-    } catch (err) {
-      console.error(`[authz] login step failed: match_directory_user (${errorLabel(err)})`);
-    }
-  }
+  const mode = modeOrNull();
+  if (mode === 'claims') await applyClaimsLoginSafely({ userId, providerId, claims: userInfo });
+  else if (mode === 'rollekatalog' && identity) await step('match_directory_user', () => matchDirectoryUser(identity));
 }
 
 // ─── Audit events for login / failed login ──────────────────────────
-// Same contract as above: NEVER throws and never waits long. An audit failure or
-// a hung database must not block, delay materially or alter a login, so every
-// write goes through bestEffort(). Details are enums and short codes only: never
-// the email, the session token, or any provider error text.
+// NEVER throws and never waits long (bestEffort). Details are enums and short codes only.
 
 const AUDIT_TIMEOUT_MS = 2000;
 
@@ -223,9 +166,7 @@ export interface AuthHookContext {
 
 type LoginMethod = 'password' | 'oidc' | 'microsoft' | 'saml' | 'unknown';
 
-// The provider id comes from the URL path of an unauthenticated request, so it is
-// only stored when it names a provider that is actually configured; anything else
-// is attacker-chosen text and becomes 'unknown'.
+// The provider id comes from the URL of an unauthenticated request: only a configured one is kept.
 const asProvider = (v: unknown): string => {
   if (typeof v !== 'string' || !CODE_RE.test(v)) return 'unknown';
   return enabledAuthProviders().some((p) => p.id === v) ? v : 'unknown';
@@ -360,12 +301,8 @@ function locationOf(ctx: AuthHookContext): string | null {
 }
 
 /**
- * Turns a finished better-auth request into a failure description, or null when
- * the request was not a failed sign-in. Password: /sign-in/email answered with an
- * error status. OAuth: callbacks answer success AND failure with a redirect, so a
- * failure is an `error` query parameter on the redirect location. Only the
- * allow-listed `account_not_linked` is distinguished: the rest of the provider's
- * error value is attacker-influenced text and is never stored.
+ * A failed sign-in, or null. Password: /sign-in/email answered with an error status. OAuth/SAML: a redirect with
+ * an `error` parameter; only `account_not_linked` is distinguished, the provider's error text is never stored.
  */
 export function classifyAuthFailure(ctx: AuthHookContext | null | undefined): AuthFailure | null {
   if (!ctx) return null;
@@ -378,8 +315,7 @@ export function classifyAuthFailure(ctx: AuthHookContext | null | undefined): Au
     return { reason, method, provider, ...(hmac ? { emailHmac: hmac } : {}) };
   }
   if (ctx.path && SAML_LOGIN_PATHS.has(ctx.path)) {
-    // The ACS answers success AND most failures with a redirect (?error=...); a few failures are
-    // thrown as a 4xx instead. Neither carries anything but a short code, and none is stored.
+    // Most ACS failures are an error redirect, a few a thrown 4xx.
     const location = locationOf(ctx);
     if (!location) {
       const status = statusOf(ctx.context?.returned);
@@ -409,15 +345,6 @@ function failureFromLocation(location: string, method: LoginMethod, provider: st
 /** auth.login_failed: no actor (the attempt has no session). Capped per IP, with the excess counted in a summary row. */
 export async function auditAuthFailure(ctx: AuthHookContext | null | undefined): Promise<void> {
   try {
-    // Cheap path filter first: this hook sees every better-auth request.
-    if (
-      ctx?.path !== '/sign-in/email' &&
-      ctx?.path !== '/callback/:id' &&
-      ctx?.path !== '/oauth2/callback/:providerId' &&
-      !(ctx?.path && SAML_LOGIN_PATHS.has(ctx.path))
-    ) {
-      return;
-    }
     const failure = classifyAuthFailure(ctx);
     if (!failure) return;
     const headers = headersOf(ctx);

@@ -1,20 +1,16 @@
-// A tiny SAML 2.0 identity provider for tests and the dev simulation: it signs
-// assertions with a throwaway key and lets a test shape (or break) the response.
-// NOT for production use: it trusts whoever asks. Needs the `openssl` binary to make
-// the throwaway key and certificate.
+// A tiny SAML 2.0 identity provider for tests and the dev simulation: it signs assertions with a
+// throwaway key (made with the `openssl` binary) and lets a test shape or break the response. Not for production.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
-// samlify ships its own signing helper; using it keeps the stand-in byte-compatible with
-// what the better-auth sso plugin (which is built on samlify) validates.
+// samlify's own signing helper keeps the stand-in byte-compatible with what the sso plugin validates.
 import * as saml from 'samlify';
 
+/** PEM certificate and private key. */
 export interface IdpKeys {
-  /** PEM certificate */
   cert: string;
-  /** PEM private key */
   key: string;
 }
 
@@ -71,34 +67,28 @@ export function parseAuthnRequestUrl(redirectUrl: string): ParsedAuthnRequest {
   };
 }
 
+/**
+ * `issuer` is the IdP entity id, `audience` the SP's; `acsUrl` is also the default Destination and Recipient (`null`
+ * leaves either out). Leave `inResponseTo` out for an unsolicited response; `inResponseToLevel` puts it on both
+ * (default), only the Response, or only the assertion. Signs the assertion with RSA-SHA256 by default, valid from
+ * a minute ago for 5 minutes. `prelude` is put in front of the root element (e.g. a DOCTYPE) after signing.
+ */
 export interface ResponseOptions {
-  /** The IdP's entity id (Issuer). */
   issuer: string;
-  /** Where the response is posted; also the Destination and Recipient. */
   acsUrl: string;
-  /** The SP's entity id (Audience). */
   audience: string;
   nameId: string;
-  /** Attribute name -> one value or several. */
   attributes?: Record<string, string | string[]>;
-  /** ID of the AuthnRequest this answers; leave out for an unsolicited (IdP-initiated) response. */
   inResponseTo?: string;
-  /** What to sign. Default 'assertion'. */
   sign?: 'assertion' | 'message' | 'both' | 'none';
   keys: IdpKeys;
-  /** Validity window; defaults to now .. now + 5 min. */
   notBefore?: Date;
   notOnOrAfter?: Date;
   assertionId?: string;
-  /** Where InResponseTo is put: both (default), only on the Response, or only in the assertion's SubjectConfirmationData. */
   inResponseToLevel?: 'both' | 'response' | 'assertion';
-  /** Recipient of the bearer confirmation; default the ACS URL, `null` leaves the attribute out. */
   recipient?: string | null;
-  /** Destination of the Response; default the ACS URL, `null` leaves the attribute out. */
   destination?: string | null;
-  /** XML-DSig signature algorithm URI; default RSA-SHA256. */
   signatureAlgorithm?: string;
-  /** Markup put in front of the root element (e.g. a DOCTYPE), after signing. */
   prelude?: string;
 }
 
@@ -109,20 +99,12 @@ export function buildSamlResponse(o: ResponseOptions): string {
   const notOnOrAfter = (o.notOnOrAfter ?? new Date(now.getTime() + 5 * 60_000)).toISOString();
   const rand = () => `_${Math.random().toString(16).slice(2)}${Date.now().toString(16)}`;
 
-  const attributeStatement = o.attributes && Object.keys(o.attributes).length > 0
-    ? '<saml:AttributeStatement>' +
-      Object.entries(o.attributes)
-        .map(([name, value]) => {
-          const values = Array.isArray(value) ? value : [value];
-          return (
-            `<saml:Attribute Name="${xmlEscape(name)}" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic">` +
-            values.map((v) => `<saml:AttributeValue xsi:type="xs:string">${xmlEscape(v)}</saml:AttributeValue>`).join('') +
-            '</saml:Attribute>'
-          );
-        })
-        .join('') +
-      '</saml:AttributeStatement>'
-    : '';
+  const attribute = ([name, value]: [string, string | string[]]) =>
+    `<saml:Attribute Name="${xmlEscape(name)}" NameFormat="urn:oasis:names:tc:SAML:2.0:attrname-format:basic">` +
+    [value].flat().map((v) => `<saml:AttributeValue xsi:type="xs:string">${xmlEscape(v)}</saml:AttributeValue>`).join('') +
+    '</saml:Attribute>';
+  const attributes = Object.entries(o.attributes ?? {});
+  const attributeStatement = attributes.length > 0 ? `<saml:AttributeStatement>${attributes.map(attribute).join('')}</saml:AttributeStatement>` : '';
 
   const inResponseTo = o.inResponseTo ? ` InResponseTo="${xmlEscape(o.inResponseTo)}"` : '';
   const raw = saml.SamlLib.replaceTagsByValue(
@@ -194,7 +176,3 @@ export function buildSamlResponse(o: ResponseOptions): string {
   if (o.prelude) xml = xml.startsWith('<?xml') ? xml.replace(/^(<\?xml[^>]*\?>)/, `$1${o.prelude}`) : `${o.prelude}${xml}`;
   return Buffer.from(xml, 'utf8').toString('base64');
 }
-
-/** Decodes a response built above (to tamper with it in a test), and encodes it back. */
-export const decodeResponse = (b64: string): string => Buffer.from(b64, 'base64').toString('utf8');
-export const encodeResponse = (xml: string): string => Buffer.from(xml, 'utf8').toString('base64');

@@ -12,10 +12,8 @@
 // inline at all, so importing it as a *value* from a client component would
 // silently yield undefined. Import the AuthProvider type with `import type`.)
 //
-// Where the providers come from: the JSON file named by AUTH_CONFIG_FILE (any number
-// of OIDC providers, Entra and SAML, see ./config-file.ts), or — when no file is
-// configured — the legacy OIDC_* / MICROSOFT_* / AUTHENTIK_* variables, which are
-// synthesised into the same shapes. A configured file replaces the variables entirely.
+// The providers come from AUTH_CONFIG_FILE (./config-file.ts) or, without one, from the legacy OIDC_* /
+// MICROSOFT_* / AUTHENTIK_* variables synthesised into the same shapes; a configured file replaces them.
 //
 // Server-only: must not import @/lib/db (it opens a pg.Pool at module scope).
 import {
@@ -44,8 +42,7 @@ import { artifactMode, deleteRecordingEnabled } from '../teams/artifact-mode';
 export type AuthProvider =
   | { kind: 'social'; id: 'microsoft'; label: string }
   | { kind: 'oauth2'; id: string; label: string }
-  // SAML (and any other better-auth sso provider): signed in with signIn.sso({ providerId }).
-  | { kind: 'sso'; id: string; label: string };
+  | { kind: 'sso'; id: string; label: string }; // SAML: signIn.sso({ providerId })
 
 /** A fully resolved generic OIDC provider (from the config file or the legacy variables). */
 export interface OidcProviderConfig {
@@ -60,7 +57,6 @@ export interface OidcProviderConfig {
   userInfoUrl?: string;
   scopes: string[];
   pkce: boolean;
-  /** `prompt` / `max_age` sent to the IdP (session hygiene on shared workstations). */
   prompt?: IdpPrompt;
   maxAge?: number;
   claims: ClaimMapping;
@@ -105,9 +101,7 @@ const DEPRECATED_CREDENTIALS = [
 
 // providerId ends up in the callback path (<baseURL>/api/auth/oauth2/callback/
 // <providerId>) and in the accounts.provider_id column, so it must be a safe URL
-// path segment. Reusing a built-in provider's id ('microsoft', 'credential') or an
-// audit placeholder ('password', 'unknown') would make two identity sources
-// cross-match or look alike: see RESERVED_PROVIDER_IDS in ./config-file.
+// path segment: PROVIDER_ID_RE and RESERVED_PROVIDER_IDS in ./config-file.
 
 // `||` not `??`: docker-compose passes unset variables through as `${VAR:-}`,
 // which arrives as an empty string rather than undefined (same hazard documented
@@ -259,12 +253,7 @@ export function microsoftGraphScopes(): string[] {
   return teamsGraphScopes().filter((s) => !MICROSOFT_BUILTIN_SCOPES.includes(s));
 }
 
-/**
- * E-mail/password sign-in. In claims mode the roles come from the IdP and a password account
- * holds none, so password sign-in is hard-wired OFF there (and sign-up closed, see
- * emailPasswordSignUpDisabled): EMAIL_PASSWORD_ENABLED means something in local and
- * rollekatalog mode only.
- */
+/** E-mail/password sign-in; hard-wired OFF in claims mode (a password account holds no claims roles). */
 export function emailPasswordEnabled(): boolean {
   if (claimsModeConfigured()) return false;
   return flag('EMAIL_PASSWORD_ENABLED', DEPRECATED_FLAGS.EMAIL_PASSWORD_ENABLED);
@@ -305,8 +294,7 @@ export function microsoftConfig(): EntraProviderConfig | null {
   if (!clientId || !clientSecret) return null;
   if (!flag('MICROSOFT_ENABLED')) return null;
 
-  // ACCESS_SOURCE=claims: a multi-tenant authority would let any tenant's people (and their
-  // self-assigned roles) in. The legacy variables carry no role mapping, but keep the rule uniform.
+  // Claims mode: a multi-tenant authority would let any tenant's people (and self-assigned roles) in.
   const tenantId = env('MICROSOFT_TENANT_ID') || 'common';
   if (claimsModeConfigured() && !isGuid(tenantId)) {
     console.warn('[auth] Ignoring Microsoft login: ACCESS_SOURCE=claims needs MICROSOFT_TENANT_ID to be one tenant id (a GUID), not common / organizations / consumers.');
@@ -326,19 +314,15 @@ export function microsoftTenantId(): string | undefined {
 }
 
 // The multi-tenant authorities: any tenant's users may sign in, so nothing they assert
-// about themselves is vouched for by *our* tenant. A deliberate setting outside claims
-// mode, so singleTenantId does not warn about them.
+// about themselves is vouched for by *our* tenant.
+// A deliberate setting outside claims mode, so singleTenantId does not warn about them.
 const MULTI_TENANT_AUTHORITIES = ['common', 'organizations', 'consumers'];
 
 let tenantNotGuidWarned = false;
 
 /**
- * The one rule for "a single Entra tenant": the tenant (default: as configured, enabled or not)
- * as a trimmed, lower-cased GUID, else null. A token's `tid` is always the GUID, so a tenant
- * domain name (a valid Entra authority) can never be checked against it and counts as not
- * pinned, with one content-free warning per process; the multi-tenant authorities and blank
- * are null without one. Used for the id-token tid/iss check, email vetting, directory
- * linking, bootstrap and claims logins.
+ * The one rule for "a single Entra tenant": the tenant (default: as configured) as a lower-cased GUID, else null.
+ * A token's `tid` is always the GUID, so a tenant domain name counts as not pinned (one content-free warning).
  */
 export function singleTenantId(tenantId: string | undefined = microsoftTenantId()): string | null {
   const tenant = (tenantId ?? '').trim().toLowerCase();
@@ -352,19 +336,14 @@ export function singleTenantId(tenantId: string | undefined = microsoftTenantId(
   return null;
 }
 
-/**
- * True when Microsoft login is on and its tenant is one tenant (singleTenantId), false for the
- * multi-tenant authorities, a non-GUID and when Microsoft login is off. Only in a single tenant
- * does its admin control the `email` claim.
- */
+/** Microsoft login is on with one tenant (singleTenantId): only then does its admin control the `email` claim. */
 export function microsoftSingleTenant(): boolean {
   return !!microsoftConfig() && singleTenantId() !== null;
 }
 
 /**
  * The generic OIDC provider of the LEGACY variables — Keycloak, Authentik, or any
- * compliant IdP. oidcProviders() is what the rest of the app uses; it falls back to this
- * when no AUTH_CONFIG_FILE is configured.
+ * compliant IdP (oidcProviders() falls back to it without AUTH_CONFIG_FILE).
  *
  * Credential sets are all-or-nothing and never mixed: the OIDC_* triple wins,
  * and the deprecated AUTHENTIK_* triple is used only when OIDC_* is incomplete.
@@ -417,30 +396,11 @@ function defaultProviderLabel(providerId: string): string {
 export function oidcProviders(): OidcProviderConfig[] {
   const file = loadAuthConfig();
   if (file.configured) {
-    return file.providers.flatMap((p): OidcProviderConfig[] =>
-      p.type === 'oidc'
-        ? [
-            {
-              providerId: p.id,
-              providerName: p.label ?? defaultProviderLabel(p.id),
-              clientId: p.clientId,
-              clientSecret: p.clientSecret,
-              discoveryUrl: p.discoveryUrl,
-              issuer: p.issuer,
-              authorizationUrl: p.authorizationUrl,
-              tokenUrl: p.tokenUrl,
-              userInfoUrl: p.userInfoUrl,
-              scopes: p.scopes,
-              pkce: p.pkce,
-              ...(p.prompt ? { prompt: p.prompt } : {}),
-              ...(p.maxAge !== undefined ? { maxAge: p.maxAge } : {}),
-              claims: p.claims ?? {},
-              rolesClaim: p.rolesClaim,
-              groupsClaim: p.groupsClaim,
-            },
-          ]
-        : [],
-    );
+    return file.providers.flatMap((p): OidcProviderConfig[] => {
+      if (p.type !== 'oidc') return [];
+      const { type: _type, id, label, enabled: _enabled, claims, ...rest } = p;
+      return [{ ...rest, providerId: id, providerName: label ?? defaultProviderLabel(id), claims: claims ?? {} }];
+    });
   }
   const legacy = oidcConfig();
   return legacy
@@ -492,8 +452,7 @@ export function enabledAuthProviders(): AuthProvider[] {
     providers.push({ kind: 'oauth2', id: oidc.providerId, label: oidc.providerName });
   }
 
-  // The SAML plugin skips every provider while BETTER_AUTH_URL is unset (it has no ACS URL to give
-  // the IdP); a button for one would lead to a 404, so the sign-in page must not offer it.
+  // Without BETTER_AUTH_URL the SAML plugin skips every provider (no ACS URL): no button that leads to a 404.
   for (const saml of authBaseUrl() ? samlProviders() : []) {
     providers.push({ kind: 'sso', id: saml.id, label: saml.label ?? defaultProviderLabel(saml.id) });
   }
@@ -504,7 +463,6 @@ export function enabledAuthProviders(): AuthProvider[] {
 /** Called once at startup from auth/index.ts. */
 export function warnDeprecatedAuthEnv(): void {
   if (authConfigFilePath()) {
-    // The file replaces the variables; say so, or an operator keeps editing .env in vain.
     const ignored = [
       'OIDC_CLIENT_ID',
       'OIDC_CLIENT_SECRET',

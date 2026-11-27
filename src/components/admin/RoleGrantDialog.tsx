@@ -12,48 +12,25 @@ import { roleDescriptions, roleLabels } from '@/lib/authz/labels.da';
 import { ROLE_KEYS, type RoleKey } from '@/lib/authz/types';
 import { apiRequest } from './api';
 
-interface GrantTarget {
-  id: string;
-  name: string;
-}
+type GrantTarget = { id: string; name: string };
+type FieldErrors = { role?: string; dates?: string };
 
-interface Props {
+export function RoleGrantDialog(p: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   user: GrantTarget | null;
   onGranted: () => void;
-}
-
-export function RoleGrantDialog({ open, onOpenChange, user, onGranted }: Props) {
+}) {
   return (
-    <Dialog open={open && user !== null} onOpenChange={onOpenChange}>
+    <Dialog open={p.open && p.user !== null} onOpenChange={p.onOpenChange}>
       <DialogContent>
-        {user && (
-          <GrantForm
-            user={user}
-            onClose={() => onOpenChange(false)}
-            onGranted={onGranted}
-          />
-        )}
+        {p.user && <GrantForm user={p.user} onClose={() => p.onOpenChange(false)} onGranted={p.onGranted} />}
       </DialogContent>
     </Dialog>
   );
 }
 
-interface FieldErrors {
-  role?: string;
-  dates?: string;
-}
-
-function GrantForm({
-  user,
-  onClose,
-  onGranted,
-}: {
-  user: GrantTarget;
-  onClose: () => void;
-  onGranted: () => void;
-}) {
+function GrantForm({ user, onClose, onGranted }: { user: GrantTarget; onClose: () => void; onGranted: () => void }) {
   const { toast } = useToast();
   const [roleKey, setRoleKey] = useState<RoleKey | ''>('');
   const [startDate, setStartDate] = useState('');
@@ -61,11 +38,6 @@ function GrantForm({
   const [errors, setErrors] = useState<FieldErrors>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  function changeRole(next: string) {
-    setRoleKey(next as RoleKey | '');
-    setErrors({});
-  }
 
   function validate(): FieldErrors {
     const e: FieldErrors = {};
@@ -84,18 +56,10 @@ function GrantForm({
     setSubmitting(true);
     const res = await apiRequest('/api/admin/access/assignments', {
       method: 'POST',
-      json: {
-        appUserId: user.id,
-        roleKey,
-        startDate: startDate || null,
-        stopDate: stopDate || null,
-      },
+      json: { appUserId: user.id, roleKey, startDate: startDate || null, stopDate: stopDate || null },
     });
     setSubmitting(false);
-    if (!res.ok) {
-      setServerError(res.message);
-      return;
-    }
+    if (!res.ok) return setServerError(res.message);
     toast({ message: `Rollen »${roleLabels[roleKey]}« er tildelt ${user.name}`, variant: 'success' });
     onGranted();
     onClose();
@@ -113,7 +77,10 @@ function GrantForm({
       <Select
         label="Rolle"
         value={roleKey}
-        onChange={(e) => changeRole(e.target.value)}
+        onChange={(e) => {
+          setRoleKey(e.target.value as RoleKey | '');
+          setErrors({});
+        }}
         error={errors.role}
         hint={roleKey ? roleDescriptions[roleKey] : undefined}
       >

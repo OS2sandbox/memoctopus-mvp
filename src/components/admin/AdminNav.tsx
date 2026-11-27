@@ -3,14 +3,8 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 
-interface AdminNavItem {
-  key: string;
-  href: string;
-  label: string;
-}
-
 /** Section tabs for /admin. The list comes from the server gate, so it matches what the server lets the user open. */
-export function AdminNav({ sections }: { sections: AdminNavItem[] }) {
+export function AdminNav({ sections }: { sections: { key: string; href: string; label: string }[] }) {
   const pathname = usePathname();
   return (
     <nav aria-label="Administration" className="flex gap-6 border-b border-[var(--line)]">

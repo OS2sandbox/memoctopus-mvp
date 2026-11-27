@@ -1,6 +1,5 @@
-// Turns a resolved OIDC provider (./providers.ts) into a better-auth genericOAuth config.
-// Everything here is pure or takes `fetch` as a seam, so it is unit-tested without a
-// real IdP. Nothing the IdP sends is logged.
+// Turns a resolved OIDC provider (./providers.ts) into a better-auth genericOAuth config, and builds the hardened
+// Entra provider. Pure, or takes `fetch` as a seam. Nothing the IdP sends is logged.
 import type { GenericOAuthConfig } from 'better-auth/plugins';
 import { claimSubset, readClaim } from '@/lib/authz/claims-roles';
 import { stashLoginClaims } from '@/lib/authz/claims-stash';
@@ -54,14 +53,10 @@ function configuredUserId(profile: Profile, p: OidcProviderConfig): string | und
 }
 
 /**
- * better-auth's `mapProfileToUser`: identity fields from the configured claim names, with
- * the usual fallbacks, and — as a side effect — the hand-over of this login's role/group
- * claims to the login hook (see authz/claims-stash.ts).
- *
- * `emailVerified` is only ever asserted from the explicitly configured `claims.emailVerified`
- * (a real `true`, or the string "true" that e.g. AD FS sends), and never for an address that
- * was taken from a fallback claim: better-auth uses it to decide whether a login may be
- * linked to an existing account with the same address.
+ * better-auth's `mapProfileToUser`: identity fields from the configured claim names with the usual fallbacks, and
+ * as a side effect the hand-over of this login's role/group claims to the login hook (authz/claims-stash.ts).
+ * `emailVerified` (better-auth links accounts on it) comes only from a configured `claims.emailVerified` (true or
+ * "true", as AD FS sends it), and never for an address taken from a fallback claim.
  */
 export function mapOidcProfile(p: OidcProviderConfig, profile: Profile): { id?: string; email?: string; name?: string; emailVerified?: boolean } {
   const picked = pickEmail(profile, p);
@@ -80,16 +75,13 @@ export function mapOidcProfile(p: OidcProviderConfig, profile: Profile): { id?: 
     out.emailVerified = false;
   }
 
-  // Hand the role/group claims over, keyed the way better-auth keys the account: provider + id.
-  // Only in claims mode: elsewhere the login hook never takes the entry, so it would just sit in memory.
+  // Keyed the way better-auth keys the account; only in claims mode (nothing else takes the entry).
   if (claimsModeConfigured() && (p.rolesClaim || p.groupsClaim)) {
     const stashId = out.id ?? str(profile.id) ?? str(profile.sub);
     if (stashId) stashLoginClaims(p.providerId, stashId, claimSubset(profile, p));
   }
   return out;
 }
-
-// ─── userinfo merge ──────────────────────────────────────────────────────────
 
 type FetchLike = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) => Promise<{
   ok: boolean;
@@ -115,7 +107,7 @@ interface Discovered {
   issuer?: string;
 }
 
-/** Remembers a discovery document's userinfo endpoint and issuer for the life of the process (they do not change). */
+/** A discovery document's userinfo endpoint and issuer, per provider, for the life of the process. */
 const discovered = new Map<string, Discovered>();
 
 async function discover(p: OidcProviderConfig, fetchFn: FetchLike): Promise<Discovered> {
@@ -123,7 +115,6 @@ async function discover(p: OidcProviderConfig, fetchFn: FetchLike): Promise<Disc
   const hit = discovered.get(p.providerId);
   if (hit) return hit;
   const doc = await fetchJson(fetchFn, p.discoveryUrl, { Accept: 'application/json' });
-  // Only a successful answer is remembered, so a discovery blip does not stick.
   if (!doc) return {};
   const found: Discovered = { userinfo: str(doc.userinfo_endpoint), issuer: str(doc.issuer) };
   discovered.set(p.providerId, found);
@@ -142,10 +133,8 @@ async function expectedIssuerOf(p: OidcProviderConfig, fetchFn: FetchLike): Prom
 const CLOCK_TOLERANCE_S = 60;
 
 /**
- * The checks OIDC Core 3.1.3.7 asks of a client before it trusts an id token that came straight
- * from the token endpoint (so the signature itself need not be verified): `aud` contains our
- * client id, `iss` is the expected issuer, and the token has not expired. Pure. The reason is a
- * short code, never a value.
+ * OIDC Core 3.1.3.7 for an id token straight from the token endpoint (no signature check needed): `aud` contains
+ * our client id, `iss` is the expected issuer, not expired. The result is a short code, never a value.
  */
 export function checkIdTokenClaims(
   claims: Profile,
@@ -162,14 +151,10 @@ export function checkIdTokenClaims(
 }
 
 /**
- * better-auth's default reads ONLY the id_token when it carries sub and email, and never asks
- * the userinfo endpoint; with no email in the id_token it gives up unless the userinfo has one.
- * Role and group claims, and the mail / upn / preferred_username fallbacks, are often available
- * only at the userinfo endpoint, so this merges its response in for whatever the id_token lacks.
- * The id_token (straight from the token endpoint) wins on every key both have, and a userinfo
- * answer whose `sub` differs from the id_token's is discarded (OIDC Core 5.3.2). Falls back to
- * the id_token alone when the endpoint is unknown or fails: the claims are then simply absent,
- * which grants nothing.
+ * The profile of a login: the checked id token, merged with the userinfo answer for whatever it lacks (role and
+ * group claims, the e-mail fallbacks and the userId claim often live only there; better-auth's default never asks).
+ * The id token wins on a clash, a userinfo answer for another `sub` is discarded (OIDC Core 5.3.2), and a failing
+ * endpoint leaves the claims absent, which grants nothing.
  */
 export async function loadOidcProfile(
   p: OidcProviderConfig,
@@ -182,8 +167,7 @@ export async function loadOidcProfile(
     return null;
   }
   if (fromToken) {
-    // Before any claim is trusted. With a discoveryUrl or issuer configured the issuer MUST be knowable
-    // (a failed discovery refuses the login); with only explicit endpoints there is nothing to compare.
+    // With a discoveryUrl or issuer configured the issuer MUST be knowable (a failed discovery refuses the login).
     const expected = await expectedIssuerOf(p, fetchFn);
     const knowable = !!(p.issuer || p.discoveryUrl);
     const verdict = knowable && expected === undefined ? 'iss' : checkIdTokenClaims(fromToken, p.clientId, expected);
@@ -195,28 +179,24 @@ export async function loadOidcProfile(
   const wanted = [p.rolesClaim, p.groupsClaim].flatMap((s) => (s ? [s.name] : []));
   const missingClaim = wanted.some((name) => !fromToken || readClaim(fromToken, name) === undefined);
   const needsEmail = !fromToken || !pickEmail(fromToken, p);
-  // A configured userId claim is the account key; it may live only at the userinfo endpoint.
   const missingId = !!p.claims.userId && (!fromToken || !configuredUserId(fromToken, p));
 
   let merged: Profile = { ...(fromToken ?? {}) };
   if ((missingClaim || needsEmail || missingId) && tokens.accessToken) {
     const url = await userInfoUrlOf(p, fetchFn);
     const info = url ? await fetchJson(fetchFn, url, { Authorization: `Bearer ${tokens.accessToken}`, Accept: 'application/json' }) : null;
-    // The userinfo answer must name the same person (OIDC Core 5.3.2); without an id token there is nothing to compare.
     const sameSubject = !fromToken?.sub || info?.sub === fromToken.sub;
     if (info && sameSubject) merged = { ...info, ...merged };
   }
 
   const sub = str(merged.sub);
   if (!sub) return null;
-  // Without an address better-auth would log the WHOLE profile (role and group claims included) while
-  // refusing the login. Refuse here instead, with a line that names the provider only.
+  // Without an address better-auth would log the WHOLE profile (role claims included) while refusing: refuse here.
   if (!pickEmail(merged, p)) {
     console.warn(`[auth] login refused: no e-mail address in the profile from provider ${p.providerId}`);
     return null;
   }
-  // The configured userId claim keys the account. Falling back to `sub` would key this login differently
-  // from one where the claim is present and split one person across two accounts: refuse instead.
+  // Falling back to `sub` would split one person across two accounts: refuse instead.
   if (p.claims.userId && !configuredUserId(merged, p)) {
     console.warn(`[auth] login refused: userId claim missing in the profile from provider ${p.providerId}`);
     return null;
@@ -229,7 +209,6 @@ export function resetOidcDiscoveryCache(): void {
   discovered.clear();
 }
 
-/** The genericOAuth entry for one provider. */
 export function genericOAuthConfigFor(p: OidcProviderConfig): GenericOAuthConfig {
   return {
     providerId: p.providerId,
@@ -252,8 +231,6 @@ export function genericOAuthConfigFor(p: OidcProviderConfig): GenericOAuthConfig
   };
 }
 
-// ─── Microsoft Entra ID (the built-in social provider) ───────────────────────
-
 export interface EntraProviderConfig {
   clientId: string;
   clientSecret: string;
@@ -264,11 +241,7 @@ export interface EntraProviderConfig {
 
 const ENTRA_AUTHORITY = 'https://login.microsoftonline.com';
 
-/**
- * What an Entra id token must satisfy before a login is built from it: the audience is our app; and with ONE
- * tenant configured (a GUID) the token comes from that tenant (`tid`) and its issuer is that tenant's. With a
- * multi-tenant authority (only possible outside claims mode) the issuer varies per tenant and cannot be checked.
- */
+/** Our audience, and with ONE tenant (a GUID) that tenant's `tid` and issuer (a multi-tenant issuer varies, unchecked). */
 export function checkEntraIdToken(claims: Profile, m: Pick<EntraProviderConfig, 'clientId' | 'tenantId'>, now = Date.now()): 'ok' | 'aud' | 'iss' | 'tid' | 'exp' {
   const singleTenant = singleTenantId(m.tenantId) ?? undefined;
   const base = checkIdTokenClaims(claims, m.clientId, singleTenant ? `${ENTRA_AUTHORITY}/${singleTenant}/v2.0` : undefined, now);
@@ -278,15 +251,11 @@ export function checkEntraIdToken(claims: Profile, m: Pick<EntraProviderConfig, 
 }
 
 /**
- * The better-auth `socialProviders.microsoft` options. Differences from the defaults, all deliberate:
- *  - scopes are explicit and never include offline_access (no refresh token is wanted) or User.Read (no Graph call);
- *  - `getUserInfo` reads the id token from the token endpoint like the default does, but first checks audience,
- *    issuer and tenant, hands the role/group claims to the login hook, and never touches Graph;
- *  - a token that fails the checks refuses the login (better-auth answers unable_to_get_user_info);
- *  - `disableIdTokenSignIn`: a token posted by a client to /sign-in/social is refused (verifyIdToken answers false);
- *  - `overrides` (only wired with overrideUserInfoOnSignIn, see auth/index.ts) vets the email and emailVerified before
- *    better-auth writes them over the stored user. better-auth calls its own `mapProfileToUser` option only inside its
- *    default getUserInfo, which this config replaces, so the hook is applied here.
+ * The better-auth `socialProviders.microsoft` options, hardened: explicit scopes without offline_access or User.Read;
+ * `getUserInfo` checks audience, issuer and tenant (a failure refuses the login), hands the role/group claims to the
+ * login hook and never touches Graph; a client-posted id token is refused (`disableIdTokenSignIn`). `overrides`
+ * (with overrideUserInfoOnSignIn, auth/index.ts) vets email and emailVerified here, because better-auth calls
+ * `mapProfileToUser` only inside the default getUserInfo this replaces.
  */
 export function entraSocialConfig(
   m: EntraProviderConfig,
@@ -301,8 +270,7 @@ export function entraSocialConfig(
     scope: [...new Set(['openid', 'profile', 'email', ...extra])],
     ...(m.prompt ? { prompt: m.prompt } : {}),
     disableProfilePhoto: true,
-    // The id token only ever comes from the token endpoint (code flow). Without this, POST /sign-in/social
-    // would accept a caller-supplied id token (and access token) and skip state, PKCE and the claims hand-off.
+    // Else POST /sign-in/social would take a caller-supplied id token and skip state, PKCE and the claims hand-off.
     disableIdTokenSignIn: true,
     getUserInfo: async (token: { idToken?: string }) => {
       const claims = token.idToken ? decodeJwtPayload(token.idToken) : null;
