@@ -96,7 +96,7 @@ export const sharedSkabeloner = pgTable('shared_skabeloner', {
 // One set of mirror tables fed by three sources (`source` = 'local' admin UI,
 // 'rollekatalog' sync, or 'claims': role rows written at login from the IdP's claims).
 // Permission code reads only these tables.
-// Requires PostgreSQL 15+ (UNIQUE ... NULLS NOT DISTINCT on role_assignments).
+// Requires PostgreSQL 15+ (the supported version; CI runs 16).
 
 const sourceIn = (col: string) => sql.raw(`"${col}" in ('local', 'rollekatalog', 'claims')`);
 

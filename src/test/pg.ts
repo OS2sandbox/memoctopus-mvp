@@ -2,7 +2,7 @@
 // migrations, so tests that need them use this helper and are SKIPPED unless
 // TEST_DATABASE_URL is set.
 //
-// Run it (PostgreSQL 15+ required: NULLS NOT DISTINCT):
+// Run it (PostgreSQL 15+, as in production):
 //   TEST_DATABASE_URL=postgres://user:pass@localhost:5432/scratch \
 //     npx vitest run src/lib/db/migrations.pg.test.ts
 //

@@ -140,6 +140,18 @@ describe('loadOidcProfile', () => {
     expect(checkIdTokenClaims({ aud: 'c', iss: 'i', exp: now / 1000 - 30 }, 'c', 'i', now)).toBe('ok');
     expect(checkIdTokenClaims({ aud: 'c', iss: 'i', exp: now / 1000 - 90 }, 'c', 'i', now)).toBe('exp');
     expect(checkIdTokenClaims({ aud: 'c' }, 'c', undefined)).toBe('ok');
+    // Regression: a token WITHOUT an iss is refused once an issuer is expected.
+    expect(checkIdTokenClaims({ aud: 'c' }, 'c', 'i')).toBe('iss');
+  });
+
+  it('a refused id token is logged by provider and check only, never with a claim value', async () => {
+    const warn = vi.mocked(console.warn);
+    warn.mockClear();
+    const p = provider({ issuer: ISS });
+    expect(await load(p, { sub: 's', email: 'a@k.dk', iss: 'https://evil.example', roles: ['top-secret-role'] })).toBeNull();
+    const logged = warn.mock.calls.flat().join(' ');
+    expect(logged).toContain('iss check failed');
+    expect(logged).not.toMatch(/evil|top-secret|a@k\.dk/);
   });
 });
 

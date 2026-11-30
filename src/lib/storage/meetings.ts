@@ -76,7 +76,10 @@ export async function updateMeeting(
 }
 
 // Rows written by older versions may lack the array; treat that as empty.
-const sameStrings = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every((v, i) => v === b[i]);
+const sameStrings = (a?: string[] | null, b?: string[] | null) => {
+  const x = a ?? [], y = b ?? [];
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+};
 
 // Reports what actually changed against the stored row (a repeated value reports nothing): the participant
 // list (a COUNT) and the recording date. Not reported here: audio deletion (deleteAudio is its only

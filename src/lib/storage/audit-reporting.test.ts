@@ -119,6 +119,19 @@ describe('meetings', () => {
     await expect(saveTranscriptSegments('m1', [seg('a', 'Taler 2')])).resolves.toBeUndefined();
   });
 
+  // Regression: a malformed stored row costs the audit report, never the edit or the participants event.
+  it('a malformed stored row never fails the write and a null participant list still reports', async () => {
+    await transcript([seg('a')]);
+    const row = [...h.stores.transcripts.values()][0] as { segments: unknown };
+    row.segments = [null];
+    await expect(saveTranscriptSegments('m1', [seg('b')])).resolves.toBeUndefined();
+    expect(([...h.stores.transcripts.values()][0] as { segments: unknown[] }).segments).toEqual([seg('b')]);
+    (h.stores.meetings.get(id) as { participants: unknown }).participants = null;
+    fresh();
+    await updateMeeting(id, { participants: ['A'] });
+    expect(calls()).toEqual([{ type: 'meeting.metadata_edit', entityId: id, details: { field: 'participants', count: 1 }, outcome: undefined }]);
+  });
+
   it.each(['user', 'auto_generate'] as const)('a meeting that never held audio (Teams) reports no net audio_delete for the %s delete + flag', async (trigger) => {
     const retract = vi.fn();
     h.report.mockReturnValue(retract);

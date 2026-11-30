@@ -77,11 +77,17 @@ export async function saveTranscriptSegments(
   const existing = (await db.getAllFromIndex('transcripts', 'by-meeting', meetingId))[0];
   if (!existing) return;
   const rawText = segments.map((s) => s.text).join(' ');
-  // Worked out BEFORE the write, so a failed write is reported as failed for the same things.
-  const before = existing.segments ?? [];
-  const machine = diarizationStatus !== undefined;
-  const speakersChanged = !machine && speakerSequence(before) !== speakerSequence(segments);
-  const textChanged = !machine && textOf(before) !== textOf(segments);
+  // Worked out BEFORE the write, so a failed write is reported as failed for the same things. Best effort:
+  // a malformed stored row must cost the audit report, never the edit.
+  let speakersChanged = false;
+  let textChanged = false;
+  if (diarizationStatus === undefined) {
+    try {
+      const before = existing.segments ?? [];
+      speakersChanged = speakerSequence(before) !== speakerSequence(segments);
+      textChanged = textOf(before) !== textOf(segments);
+    } catch {}
+  }
   const speakerCount = new Set(segments.map((s) => s.speaker)).size;
   await reportedWrite(
     () => db.put('transcripts', { ...existing, segments, rawText, ...(diarizationStatus ? { diarizationStatus } : {}) }),

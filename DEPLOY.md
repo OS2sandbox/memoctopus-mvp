@@ -282,7 +282,7 @@ What a deployment has to set (all in `.env`, runtime only: edit, then `docker co
 - `BOOTSTRAP_ADMIN_EMAILS` (local mode only; one-shot first administrator) and `AUDIT_RETENTION_DAYS` (default 365 days).
 - Rollekatalog variables are needed for `ACCESS_SOURCE=rollekatalog`; the optional role catalogue needs only `ROLLEKATALOG_URL` and `ROLLEKATALOG_READ_API_KEY`, in any mode.
 
-**PostgreSQL 15 or newer** is required (the migrations use `NULLS NOT DISTINCT`); the compose file runs `postgres:16-alpine`. Migrations run in the `migrate` service.
+**PostgreSQL 15 or newer** is required; the compose file runs `postgres:16-alpine`. Migrations run in the `migrate` service. A test database that ran this branch's earlier migrations 0002–0007 (before they were merged into one `0001_central_access`) cannot be upgraded in place: recreate it.
 
 ## Scheduling
 
