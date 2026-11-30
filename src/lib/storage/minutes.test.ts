@@ -793,3 +793,41 @@ describe('setActiveMinutesVersion', () => {
     expect(result!.versions[1].content).toEqual(makeContent('v2'));
   });
 });
+
+describe('minutes templateRef provenance', () => {
+  beforeEach(resetStores);
+
+  const CENTRAL_REF = { source: 'central' as const, id: 'c-1', version: 3, name: 'Månedsmøde' };
+
+  it('round-trips templateRef on first generation, and leaves it absent when none is given', async () => {
+    await appendMinutesVersion('brand-new', makeContent('x'), 'c-1', CENTRAL_REF);
+    expect((await getMinutes('brand-new'))!.templateRef).toEqual(CENTRAL_REF);
+    expect('templateRef' in (await appendMinutesVersion('other', makeContent('x')))).toBe(false);
+  });
+
+  it('a regeneration replaces an older ref, or keeps it when it passes none', async () => {
+    seedMinutesRow(makeStoredMinutes({ templateRef: { source: 'personal', id: 'p-1', version: null } }));
+    expect((await appendMinutesVersion('meet-1', makeContent('gen 2'), 'c-1', CENTRAL_REF)).templateRef).toEqual(CENTRAL_REF);
+    expect((await appendMinutesVersion('meet-1', makeContent('gen 3'))).templateRef).toEqual(CENTRAL_REF);
+    expect((await getMinutes('meet-1'))!.templateRef).toEqual(CENTRAL_REF);
+  });
+
+  it('survives autosave, snapshot and version switching', async () => {
+    seedMinutesRow(makeStoredMinutes({ templateRef: CENTRAL_REF }));
+    expect((await saveMinutes('meet-1', makeContent('edited')))!.templateRef).toEqual(CENTRAL_REF);
+    expect((await snapshotMinutes('meet-1', makeContent('edited 2')))!.templateRef).toEqual(CENTRAL_REF);
+    expect((await setActiveMinutesVersion('meet-1', 'v1'))!.templateRef).toEqual(CENTRAL_REF);
+  });
+
+  it('reads records written before templateRef existed, and keeps it through the legacy row rebuild', async () => {
+    seedMinutesRow(makeStoredMinutes());
+    expect((await getMinutes('meet-1'))!.templateRef).toBeUndefined();
+
+    const createdAt = new Date().toISOString();
+    stores.minutes.set('legacy-ref', {
+      id: 'legacy-ref', meetingId: 'meet-legacy-ref', templateId: null, templateRef: CENTRAL_REF,
+      content: makeContent('live'), version: 1, createdAt, versions: [],
+    });
+    expect((await getMinutes('meet-legacy-ref'))!.templateRef).toEqual(CENTRAL_REF);
+  });
+});

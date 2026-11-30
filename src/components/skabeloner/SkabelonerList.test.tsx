@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, waitFor, act } from '@testing-library/react';
+import { screen, waitFor, act, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { SkabelonerList } from './SkabelonerList';
-import type { Skabelon } from '@/types';
+import type { Skabelon, CentralSkabelonSummary } from '@/types';
 import { renderWithOnboarding } from '@/test/onboarding';
 
 // Onboarding hints wrap the tab-purpose header and each card's "Del" button;
@@ -105,6 +105,7 @@ function makeSkabelon(overrides: Partial<Skabelon> = {}): Skabelon {
 function setupFetch(
   skabeloner: Skabelon[] = [],
   shareConfig = { code: true, link: false },
+  centralSkabeloner?: CentralSkabelonSummary[],
 ) {
   vi.stubGlobal(
     'fetch',
@@ -112,7 +113,7 @@ function setupFetch(
       if (typeof url === 'string' && url === '/api/skabeloner' && (!init || init.method === undefined || init.method === 'GET')) {
         return Promise.resolve({
           ok: true,
-          json: () => Promise.resolve({ skabeloner }),
+          json: () => Promise.resolve(centralSkabeloner ? { skabeloner, centralSkabeloner } : { skabeloner }),
         } as Response);
       }
       if (typeof url === 'string' && url === '/api/skabeloner/share-config') {
@@ -963,5 +964,136 @@ describe('SkabelonerList — set-default action error', () => {
 
     await waitFor(() => screen.getByRole('alert'));
     expect(screen.queryByText('Skabelon valgt som standard')).not.toBeInTheDocument();
+  });
+});
+
+function makeCentral(overrides: Partial<CentralSkabelonSummary> = {}): CentralSkabelonSummary {
+  return {
+    id: 'cen-1',
+    source: 'central',
+    name: 'Bestyrelsesmøde',
+    description: 'Fast referatformat',
+    includeDeltagere: true,
+    includeBeslutningspunkter: false,
+    includeDagsorden: false,
+    includeDato: true,
+    locked: true,
+    version: 4,
+    allowUserInstruction: false,
+    allowToggleOverrides: false,
+    ...overrides,
+  };
+}
+
+describe('SkabelonerList — central templates (read-only)', () => {
+  it('lists central templates in their own locked section from the same response: no controls but the heart, never a prompt', async () => {
+    const leaky = { ...makeCentral({ allowUserInstruction: true }), prompt: 'HEMMELIG PROMPT' } as CentralSkabelonSummary;
+    setupFetch([makeSkabelon()], { code: true, link: false }, [leaky]);
+    render(<SkabelonerList />);
+    expect(await screen.findByText('Centrale skabeloner (låst)')).toBeInTheDocument();
+    const card = screen.getByTestId('central-skabelon');
+    for (const text of ['Bestyrelsesmøde', 'Fast referatformat', 'v4', 'Deltagere', 'Dato', 'Du kan tilføje egne instruktioner.']) expect(card).toHaveTextContent(text);
+    expect(screen.getByText(/stillet til rådighed af din organisation/)).toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(1);
+    const buttons = card.querySelectorAll('button');
+    expect([...buttons].map((b) => b.getAttribute('aria-label'))).toEqual(['Gør til standard']);
+    expect(document.body.textContent).not.toContain('HEMMELIG PROMPT');
+  });
+
+  it('shows the section without personal templates; omits it when the response has none (or no field: an older server)', async () => {
+    setupFetch([], { code: true, link: false }, [makeCentral()]);
+    const first = render(<SkabelonerList />);
+    expect(await screen.findByText(/Du har ingen egne skabeloner endnu\./)).toBeInTheDocument();
+    expect(screen.queryByText('Ingen skabeloner endnu.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '+ Opret en egen skabelon' })).toBeInTheDocument();
+    first.unmount();
+    for (const central of [undefined, []]) {
+      setupFetch([makeSkabelon()], { code: true, link: false }, central);
+      const view = render(<SkabelonerList />);
+      await screen.findByText('Test skabelon');
+      expect(screen.queryByText('Centrale skabeloner (låst)')).not.toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it('says so when the server could not resolve the shared list (centralError)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) =>
+        Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve(url === '/api/skabeloner/share-config' ? { share: { code: true, link: false } } : { skabeloner: [makeSkabelon()], centralSkabeloner: [], centralError: true }),
+        } as Response),
+      ),
+    );
+    render(<SkabelonerList />);
+    expect(await screen.findByText(/Fælles skabeloner kunne ikke hentes/)).toBeInTheDocument();
+  });
+});
+
+describe('SkabelonerList — central templates as default', () => {
+  it('calls POST /api/skabeloner/:id/default for a central id and leaves exactly one default', async () => {
+    const user = userEvent.setup();
+    setupFetch([makeSkabelon({ id: 'per-1', name: 'Min skabelon', isDefault: true })], { code: true, link: false }, [
+      makeCentral({ id: 'cen-9' }),
+    ]);
+    render(<SkabelonerList />);
+    const card = await screen.findByTestId('central-skabelon');
+    await user.click(within(card).getByRole('button', { name: 'Gør til standard' }));
+
+    await waitFor(() => {
+      const calls = vi.mocked(fetch).mock.calls.filter(
+        ([url, init]) => url === '/api/skabeloner/cen-9/default' && (init as RequestInit)?.method === 'POST',
+      );
+      expect(calls).toHaveLength(1);
+    });
+    // The personal default is cleared: one filled heart in total, on the central card.
+    await waitFor(() => expect(within(card).getByRole('button', { name: 'Standardskabelon' })).toBeInTheDocument());
+    expect(screen.getAllByRole('button', { name: 'Standardskabelon' })).toHaveLength(1);
+    expect(screen.getAllByText('Skabelon valgt som standard')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Gør til standard' })).toBeInTheDocument();
+  });
+
+  it('clears the central default when a personal template is made the default', async () => {
+    const user = userEvent.setup();
+    setupFetch([makeSkabelon({ id: 'per-1', isDefault: false })], { code: true, link: false }, [makeCentral({ isDefault: true })]);
+    render(<SkabelonerList />);
+    const card = await screen.findByTestId('central-skabelon');
+    expect(card).toHaveTextContent('Skabelon valgt som standard');
+    expect(within(card).getByRole('button', { name: 'Standardskabelon' })).toHaveAttribute('aria-pressed', 'true');
+
+    const personalHeart = screen.getAllByRole('button', { name: 'Gør til standard' })[0];
+    await user.click(personalHeart);
+
+    await waitFor(() => expect(card).not.toHaveTextContent('Skabelon valgt som standard'));
+    expect(within(card).getByRole('button', { name: 'Gør til standard' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Standardskabelon' })).toHaveLength(1);
+  });
+
+  it('shows the error and keeps the old default when setting a central default fails', async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === '/api/skabeloner' && !init) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ skabeloner: [makeSkabelon({ isDefault: true })], centralSkabeloner: [makeCentral()] }),
+          } as Response);
+        }
+        if (url === '/api/skabeloner/share-config') {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ share: { code: true } }) } as Response);
+        }
+        return Promise.resolve({ ok: false, status: 404 } as Response);
+      }),
+    );
+    render(<SkabelonerList />);
+    const card = await screen.findByTestId('central-skabelon');
+    await user.click(within(card).getByRole('button', { name: 'Gør til standard' }));
+
+    expect(await screen.findByText('Kunne ikke sætte standardskabelon. Prøv igen.')).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: 'Gør til standard' })).toBeInTheDocument();
+    expect(card).not.toHaveTextContent('Skabelon valgt som standard');
   });
 });

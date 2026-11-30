@@ -1,26 +1,115 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { nextCookies } from 'better-auth/next-js';
+import { createAuthMiddleware } from 'better-auth/api';
 import { genericOAuth } from 'better-auth/plugins';
+import { sso } from '@better-auth/sso';
 import { db } from '@/lib/db';
+import {
+  auditAuthFailure,
+  auditLogin,
+  runLoginHooks,
+  runSamlLoginHooks,
+  type AuthHookContext,
+} from '@/lib/authz/login-hook';
+import { accessSource, requireRoleToLogin, roleClaimsMaxSeconds } from '@/lib/authz/config';
 import { users, sessions, accounts, verifications } from '@/lib/db/schema';
 import {
+  authRolesConfig,
   emailPasswordEnabled,
+  emailPasswordSignUpDisabled,
   microsoftConfig,
   microsoftGraphScopes,
   microsoftSingleTenant,
-  oidcConfig,
+  oidcProviders,
+  samlProviders,
   warnDeprecatedAuthEnv,
 } from './providers';
+import { authIpHeaders } from './ip-headers';
 import { entraUserInfoOverrides } from './entra-user-info';
+import { entraSocialConfig, genericOAuthConfigFor } from './oidc-config';
+import { SSO_DISABLED_PATHS, ssoPluginOptions } from './saml';
+import { samlBeforeHook } from './saml-guard';
 
 // Resolved in ./providers so the sign-in page renders exactly what is
 // registered here.
 const microsoft = microsoftConfig();
-const oidc = oidcConfig();
+const oidc = oidcProviders();
 const graphScopes = microsoftGraphScopes();
+const samlConfigured = samlProviders();
+const ssoOptions = ssoPluginOptions(samlConfigured, runSamlLoginHooks);
+// Only the providers the plugin actually got (one without a usable SP entity id is skipped there).
+const samlList = samlConfigured.filter((p) => ssoOptions?.defaultSSO?.some((d) => d.providerId === p.id));
+const ipAddressHeaders = authIpHeaders();
 
 warnDeprecatedAuthEnv();
+
+// Start-up warnings about risky combinations, once and content-free.
+function warnRiskyConfig(): void {
+  let mode: ReturnType<typeof accessSource>;
+  try {
+    mode = accessSource();
+  } catch {
+    // Reported (503) by the request guards; startup stays alive.
+    return;
+  }
+  if (mode === 'local' && process.env.NODE_ENV === 'production') {
+    console.warn(
+      '[auth] ACCESS_SOURCE=local in production: the in-app role admin and the first-administrator bootstrap are active. ' +
+        'Municipal installations should use claims or rollekatalog (local mode is for development and demos).',
+    );
+  }
+  const roles = authRolesConfig();
+  if (mode !== 'claims' && roles.state !== 'unset') {
+    console.warn(`[auth] The config file has a "roles" section but ACCESS_SOURCE is not claims: it is ignored.`);
+  }
+  if (mode !== 'claims') return;
+  if (roles.state !== 'ok') {
+    console.warn(
+      `[auth] ACCESS_SOURCE=claims but the config file has ${roles.state === 'unset' ? 'no' : 'an invalid'} "roles" section: nobody will get a role from claims.`,
+    );
+  }
+  if (!requireRoleToLogin()) {
+    console.warn('[auth] ACCESS_SOURCE=claims with REQUIRE_ROLE_TO_LOGIN=false: a person the IdP maps to no role still gets the baseline role.');
+  }
+}
+warnRiskyConfig();
+
+// In claims mode a login's roles are a snapshot that expires (ROLE_CLAIMS_MAX_SECONDS): the session ends with it
+// and is never extended, so the next sign-in refreshes the roles.
+function claimsSession(): { session: { expiresIn: number; updateAge: number; disableSessionRefresh: true } } | Record<string, never> {
+  try {
+    if (accessSource() !== 'claims') return {};
+  } catch {
+    return {};
+  }
+  const seconds = roleClaimsMaxSeconds();
+  return { session: { expiresIn: seconds, updateAge: seconds, disableSessionRefresh: true } };
+}
+
+// Microsoft Entra: the hardened config of ./oidc-config.ts plus the Teams/Graph needs.
+//
+// overrideUserInfoOnSignIn keeps the stored name and email in step with Entra on every sign-in (better-auth
+// otherwise writes them once, so a user who moved mailbox kept showing the old address). Only for one named
+// tenant, whose admin controls the `email` claim; a multi-tenant authority's claim is not vouched for. The claims
+// are vetted first (entra-user-info.ts, applied inside entraSocialConfig's getUserInfo): an email another user
+// holds is not taken over (UNIQUE(users.email) would lock this user out), a verified user is not downgraded.
+//
+// The Graph scopes are requested only with TEAMS_GRAPH_ENABLED (two need tenant-admin consent; without it the
+// whole sign-in fails), with User.Read and offline_access for the refresh token getAccessToken() trades in;
+// scrubAccountTokens keeps the Microsoft tokens in that case only. Older tokens lack the scopes:
+// hasGraphScopes() (teams/graph-client.ts) detects that and the UI asks for a new sign-in.
+function microsoftSocial(m: NonNullable<typeof microsoft>) {
+  const singleTenant = microsoftSingleTenant();
+  const base = entraSocialConfig(m, singleTenant ? entraUserInfoOverrides : undefined);
+  return {
+    ...base,
+    ...(singleTenant && { overrideUserInfoOnSignIn: true }),
+    ...(graphScopes.length > 0 && {
+      scope: [...new Set([...base.scope, 'User.Read', 'offline_access', ...graphScopes])],
+    }),
+  };
+}
 
 // ─── Real better-auth instance ────────────────────────────────────────────────
 // Each user gets a stable `user.id`, which the rest of the app uses as the
@@ -58,49 +147,50 @@ export const auth = betterAuth({
   }),
   emailAndPassword: {
     enabled: emailPasswordEnabled(),
+    ...(emailPasswordSignUpDisabled() ? { disableSignUp: true } : {}),
   },
-  // overrideUserInfoOnSignIn keeps the stored name and email in step with Entra on every
-  // sign-in. Without it better-auth writes them once, at account creation, and never again:
-  // it matches the account on the provider's subject claim, so a user whose mail attribute
-  // or display name later changes keeps the address they first signed up with. That
-  // happened here: an account created under one address kept showing it after the user
-  // moved to a new mailbox, which reads as being logged in as the wrong person.
-  //
-  // mapProfileToUser vets the claims before better-auth writes them: an email another user
-  // already holds is not taken over (it would break the UNIQUE constraint and lock this
-  // user out of Microsoft sign-in), and a verified user is not downgraded. See
-  // entra-user-info.ts.
-  //
-  // Only for one named tenant (MICROSOFT_TENANT_ID). There the tenant admin controls the
-  // `email` claim. Under the multi-tenant authorities (blank, common, organizations,
-  // consumers) it comes from whichever tenant the user signs in from, and Entra does not
-  // guarantee it is verified or unchanged, so it must not overwrite what we store.
-  //
-  // The Teams integration reads Graph as the signed-in user (delegated), so the
-  // Graph scopes must be consented to at login — but only when TEAMS_GRAPH_ENABLED
-  // is set: two of them need tenant-admin consent, and a tenant that has not
-  // granted it rejects the whole sign-in. With the flag off no `scope` is passed
-  // at all and sign-in is exactly what it was before the integration existed.
-  // better-auth's microsoft provider already requests
-  // openid/profile/email/User.Read/offline_access and appends `scope` to them —
-  // offline_access is what yields the refresh token that
-  // auth.api.getAccessToken() later trades for a fresh access token.
-  // Users who signed in before these scopes existed keep a token without them;
-  // hasGraphScopes() in src/lib/teams/graph-client.ts detects that and the UI
-  // asks them to sign in again.
-  socialProviders: microsoft
-    ? {
-        microsoft: {
-          ...microsoft,
-          ...(microsoftSingleTenant() && {
-            overrideUserInfoOnSignIn: true,
-            mapProfileToUser: (profile: { sub?: unknown; email?: unknown }) =>
-              entraUserInfoOverrides(profile),
-          }),
-          ...(graphScopes.length > 0 && { scope: graphScopes }),
+  ...claimsSession(),
+  // Always closed: the account-link endpoints write provider tokens onto an account without a session, so
+  // scrubAccountTokens never runs (and add accounts the claims hook could mistake for the person's own); and the
+  // sso plugin's provider-management endpoints (providers come from AUTH_CONFIG_FILE only).
+  disabledPaths: ['/link-social', '/oauth2/link', '/unlink-account', ...(ssoOptions ? SSO_DISABLED_PATHS : [])],
+  ...(ipAddressHeaders ? { advanced: { ipAddress: { ipAddressHeaders } } } : {}),
+  // Identity capture / bootstrap / directory link, then the login audit, after the session row is committed. Both
+  // never throw (bounded wait), so they cannot block a login. No session.cookieCache: roles are resolved live.
+  databaseHooks: {
+    session: {
+      create: {
+        after: async (session, ctx) => {
+          await runLoginHooks(session.userId, ctx as AuthHookContext | null);
+          await auditLogin(session, ctx as AuthHookContext | null);
         },
-      }
-    : {},
+      },
+    },
+  },
+  // Failed sign-ins have no session; `after` reports them and never changes the response. With SAML, `before`
+  // answers unknown provider ids with 404 and runs saml-guard.ts.
+  hooks: {
+    ...(ssoOptions
+      ? {
+          before: samlBeforeHook(samlList, {
+            // Refused before better-auth's `after` hooks see it: report it as a failed login here.
+            onRefused: (ctx) => {
+              const c = ctx as AuthHookContext & { request?: { headers?: unknown } | null };
+              return auditAuthFailure({
+                path: c.path,
+                params: c.params,
+                headers: c.headers ?? c.request?.headers,
+                context: { returned: { statusCode: 400 } },
+              });
+            },
+          }),
+        }
+      : {}),
+    after: createAuthMiddleware(async (ctx) => {
+      await auditAuthFailure(ctx as unknown as AuthHookContext);
+    }),
+  },
+  socialProviders: microsoft ? { microsoft: microsoftSocial(microsoft) } : {},
   // OAuth access and refresh tokens are encrypted at rest with BETTER_AUTH_SECRET. Once
   // Teams is enabled the refresh token gives about 90 days of offline access to meeting
   // transcripts and recordings, so a database dump or backup must not hand it out. Rows
@@ -116,23 +206,11 @@ export const auth = betterAuth({
   // victim's address could then link into that victim's account. Here user.id is
   // the per-user PostgreSQL schema key, so that is a data breach. The defaults
   // require both sides to be verified; leave them alone.
+  // So an SSO login for an existing (unverified) password account is REFUSED (account_not_linked), not merged,
+  // and the first-admin bootstrap (authz/bootstrap.ts) goes by provider, not emailVerified.
   plugins: [
-    ...(oidc
-      ? [
-          genericOAuth({
-            config: [
-              {
-                providerId: oidc.providerId,
-                clientId: oidc.clientId,
-                clientSecret: oidc.clientSecret,
-                discoveryUrl: oidc.discoveryUrl,
-                scopes: ['openid', 'profile', 'email'],
-                pkce: oidc.pkce,
-              },
-            ],
-          }),
-        ]
-      : []),
+    ...(oidc.length > 0 ? [genericOAuth({ config: oidc.map(genericOAuthConfigFor) })] : []),
+    ...(ssoOptions ? [sso(ssoOptions)] : []),
     // nextCookies must be last so it can set cookies on the response.
     nextCookies(),
   ],

@@ -1,6 +1,9 @@
 import { getDB, StoredMeeting } from './db';
 import { MeetingStatus } from '@/types';
-import { deleteAudio } from './audio';
+import { reportAuditEvent } from '@/lib/audit/client';
+import { withRetractableReport } from '@/lib/audit/retractable-report';
+import type { DeleteTrigger } from '@/lib/audit/events/meeting';
+import { reportedWrite } from './reported-write';
 
 function newId(): string {
   return crypto.randomUUID();
@@ -59,15 +62,65 @@ export async function createMeeting(data: {
 export async function updateMeeting(
   id: string,
   patch: Partial<Omit<StoredMeeting, 'id' | 'createdAt'>>,
+  // Machine writes (the Teams hand-off in TeamsMeetingScreen, which writes the speaker names
+  // Teams published) pass `automatic: true`: they are not a user edit, so not reported as one.
+  opts: { automatic?: boolean } = {},
 ): Promise<void> {
   const db = await getDB();
   const existing = await db.get('meetings', id);
   if (!existing) return;
-  await db.put('meetings', { ...existing, ...patch, updatedAt: new Date().toISOString() });
+  await reportedWrite(
+    () => db.put('meetings', { ...existing, ...patch, updatedAt: new Date().toISOString() }),
+    (o) => reportMeetingChanges(existing, patch, opts, o),
+  );
 }
 
-export async function deleteMeeting(id: string): Promise<void> {
+// Rows written by older versions may lack the array; treat that as empty.
+const sameStrings = (a?: string[] | null, b?: string[] | null) => {
+  const x = a ?? [], y = b ?? [];
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+};
+
+// Reports what actually changed against the stored row (a repeated value reports nothing): the participant
+// list (a COUNT) and the recording date. Not reported here: audio deletion (deleteAudio is its only
+// reporter), status, and the title (pipeline steps write it too; a person's rename is reported where they make it).
+function reportMeetingChanges(
+  existing: StoredMeeting,
+  patch: Partial<Omit<StoredMeeting, 'id' | 'createdAt'>>,
+  opts: { automatic?: boolean },
+  o?: { outcome: 'error' },
+): void {
+  const id = existing.id;
+  if (opts.automatic) return;
+  if (patch.recordedAt !== undefined && patch.recordedAt !== existing.recordedAt) {
+    reportAuditEvent('meeting.metadata_edit', id, { field: 'recorded_at' }, o);
+  }
+  if (patch.participants !== undefined && !sameStrings(patch.participants, existing.participants)) {
+    reportAuditEvent('meeting.metadata_edit', id, { field: 'participants', count: (patch.participants ?? []).length }, o);
+  }
+}
+
+export async function deleteMeeting(
+  id: string,
+  // Why it was deleted, for the audit log: the person asked (default) or the app did it on its own.
+  opts: { trigger?: DeleteTrigger } = {},
+): Promise<void> {
+  const trigger = opts.trigger ?? 'user';
+  // An automatic delete is reported before anything is awaited (it can run from the pagehide purge);
+  // withRetractableReport retracts it when the meeting did not exist or the delete failed.
+  await withRetractableReport(
+    trigger !== 'user',
+    () => reportAuditEvent('meeting.delete', id, { trigger }),
+    (retractIfMissing) => deleteMeetingRows(id, retractIfMissing),
+    () => reportAuditEvent('meeting.delete', id, { trigger }, { outcome: 'error' }),
+  );
+}
+
+/** Deletes the meeting and everything that belongs to it; resolves to whether the meeting existed. */
+async function deleteMeetingRows(id: string, retractIfMissing: () => void): Promise<boolean> {
   const db = await getDB();
+  const existed = (await db.get('meetings', id)) !== undefined;
+  if (!existed) retractIfMissing();
   const tx = db.transaction(['meetings', 'transcripts', 'minutes', 'audio'], 'readwrite');
 
   // Find and delete transcript
@@ -84,4 +137,5 @@ export async function deleteMeeting(id: string): Promise<void> {
   await tx.objectStore('audio').delete(id);
   await tx.objectStore('meetings').delete(id);
   await tx.done;
+  return existed;
 }

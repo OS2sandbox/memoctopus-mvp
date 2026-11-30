@@ -1,0 +1,34 @@
+// Shared contract for central access control: the three OS2ai roles (bruger, bygger, admin).
+
+export const ROLE_KEYS = ['bruger', 'bygger', 'admin'] as const;
+export type RoleKey = (typeof ROLE_KEYS)[number];
+
+export const CAPABILITIES = [
+  'template.use',
+  'template.manage',
+  'template.manage_all',
+  'audit.read',
+  'audit.export',
+  'access.manage',
+  'sync.run',
+] as const;
+export type Capability = (typeof CAPABILITIES)[number];
+
+type PrincipalSource = 'local' | 'rollekatalog' | 'claims' | 'baseline';
+
+export interface Principal {
+  userId: string;
+  directoryUserUuid: string | null;
+  roles: RoleKey[];
+  capabilities: Capability[];
+  disabled: boolean;
+  source: PrincipalSource;
+}
+
+/** One role grant as the pure resolver sees it (DB row, minus ids). */
+export interface RoleAssignmentRow {
+  /** Deliberately a string: rows from the DB may hold keys we no longer know. */
+  roleKey: string;
+  startDate?: Date | null;
+  stopDate?: Date | null;
+}

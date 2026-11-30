@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
+vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
+
 const mockGroupIntoChapters = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/ai/chapters', () => ({
@@ -21,6 +25,7 @@ import { FAKE_SESSION, makeJsonReq } from '@/test/helpers';
 const mockGetSession = vi.mocked(auth.api.getSession);
 
 const BASE_URL = 'http://localhost/api/meetings/meet-1/chapters';
+const PARAMS = { params: Promise.resolve({ id: 'meet-1' }) };
 
 const sampleSegments = [
   { speaker: 'Taler 1', start: 0, end: 5, text: 'Punkt et.' },
@@ -43,7 +48,7 @@ describe('POST /api/meetings/[id]/chapters', () => {
 
   it('returns 401 when not authenticated', async () => {
     mockGetSession.mockResolvedValueOnce(null as never);
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }));
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }), PARAMS);
     expect(res.status).toBe(401);
     expect(mockGroupIntoChapters).not.toHaveBeenCalled();
   });
@@ -51,7 +56,7 @@ describe('POST /api/meetings/[id]/chapters', () => {
   it('returns generated chapters from groupIntoChapters', async () => {
     mockGroupIntoChapters.mockResolvedValueOnce(sampleChapters);
 
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }));
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }), PARAMS);
 
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -61,14 +66,14 @@ describe('POST /api/meetings/[id]/chapters', () => {
   });
 
   it('returns an empty chapters array when segments is empty (no AI call)', async () => {
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: [] }));
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: [] }), PARAMS);
     expect(res.status).toBe(200);
     expect((await res.json()).chapters).toEqual([]);
     expect(mockGroupIntoChapters).not.toHaveBeenCalled();
   });
 
   it('returns an empty chapters array when segments is missing', async () => {
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', {}));
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {}), PARAMS);
     expect(res.status).toBe(200);
     expect((await res.json()).chapters).toEqual([]);
     expect(mockGroupIntoChapters).not.toHaveBeenCalled();
@@ -79,13 +84,12 @@ describe('POST /api/meetings/[id]/chapters', () => {
     const aiError = new Error('AI error');
     mockGroupIntoChapters.mockRejectedValueOnce(aiError);
 
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }));
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { segments: sampleSegments }), PARAMS);
     expect(res.status).toBe(200);
     expect((await res.json()).chapters).toEqual([]);
-    expect(consoleErrorSpy).toHaveBeenCalledWith(
-      '[chapters route] groupIntoChapters failed, returning empty fallback:',
-      aiError,
-    );
+    // The log line carries the error name only, never the message or the error object.
+    expect(consoleErrorSpy).toHaveBeenCalledOnce();
+    expect(consoleErrorSpy).toHaveBeenCalledWith('[chapters route] name=Error');
     consoleErrorSpy.mockRestore();
   });
 });

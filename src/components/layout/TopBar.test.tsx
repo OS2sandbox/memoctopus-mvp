@@ -53,6 +53,14 @@ vi.mock('@/lib/auth-client', () => ({
   useSession: () => mockSessionData,
 }));
 
+type Me = { data: unknown; loading: boolean; error: string | null; reload: () => void };
+let mockMe: Me = { data: null, loading: true, error: null, reload: () => {} };
+vi.mock('@/lib/hooks/use-me', () => ({ useMe: () => mockMe }));
+const setMe = (capabilities: string[] | null, extra: Partial<Me> = {}) => {
+  const data = capabilities && { user: { id: 'u1', name: 'A', email: 'a@example.com' }, roles: ['bruger'], capabilities, source: 'local', readOnly: false };
+  mockMe = { data, loading: false, error: null, reload: () => {}, ...extra };
+};
+
 let mockHasAudio = false;
 
 vi.mock('@/lib/review-audio-context', () => ({
@@ -103,6 +111,7 @@ beforeEach(() => {
   mockSignOut.mockReset().mockResolvedValue(undefined);
   mockSessionData = { data: null };
   mockHasAudio = false;
+  mockMe = { data: null, loading: true, error: null, reload: () => {} };
   mockPathname = '/dashboard';
   mockDeleteAudioDialogOnDeleted.mockReset();
   mockDeleteAudioDialogOnOpenChange.mockReset();
@@ -151,6 +160,47 @@ describe('TopBar — basic rendering', () => {
     renderTopBar();
     const header = screen.getByRole('banner');
     expect(header).toBeInTheDocument();
+  });
+});
+
+// ── Administration link ────────────────────────────────────────────────────
+
+describe('TopBar — Administration link', () => {
+  it.each([
+    ['while /api/me is loading (no flash for ordinary users)', null, { loading: true }],
+    ['when /api/me failed', null, { error: 'x' }],
+    ['to an ordinary user', ['template.use'], {}],
+  ] as const)('is not shown %s', (_n, caps, extra) => {
+    setMe(caps && [...caps], extra);
+    renderTopBar();
+    expect(screen.queryByRole('link', { name: 'Administration' })).toBeNull();
+  });
+
+  it.each(['access.manage', 'template.manage', 'audit.read'])('is shown next to the existing nav for a user with %s', (cap) => {
+    setMe(['template.use', cap]);
+    renderTopBar();
+    expect(screen.getByRole('link', { name: 'Administration' })).toHaveAttribute('href', '/admin');
+    expect(screen.getByRole('link', { name: 'Arkiv' })).toBeInTheDocument();
+  });
+
+  it('is highlighted on /admin sub-pages and navigates via the router', () => {
+    setMe(['template.use', 'access.manage']);
+    mockPathname = '/admin/brugere';
+    renderTopBar();
+    const link = screen.getByRole('link', { name: 'Administration' });
+    expect(link).toHaveStyle({ fontWeight: 500 });
+    fireEvent.click(link);
+    expect(mockPush).toHaveBeenCalledWith('/admin');
+  });
+
+  it('still prompts before leaving a review with pending audio', () => {
+    setMe(['template.use', 'access.manage']);
+    mockPathname = '/meeting/m1/review';
+    mockHasAudio = true;
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Administration' }));
+    expect(screen.getByTestId('delete-audio-dialog')).toBeInTheDocument();
+    expect(mockPush).not.toHaveBeenCalled();
   });
 });
 
@@ -222,7 +272,6 @@ describe('TopBar — reviewMeetingId extraction', () => {
     mockHasAudio = true;
     renderTopBar();
     // DeleteAudioDialog is rendered when reviewMeetingId is set and hasAudio is true
-    const dialog = screen.queryByTestId('delete-audio-dialog');
     // Dialog is not visible yet (showConfirm=false), but clicking a nav item should open it
     const optagLink = screen.getByRole('link', { name: 'Optag' });
     fireEvent.click(optagLink);

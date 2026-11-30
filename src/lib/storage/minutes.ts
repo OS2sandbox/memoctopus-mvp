@@ -1,11 +1,32 @@
 import { getDB, StoredMinutes, StoredMinutesVersion } from './db';
-import type { MinutesContent } from '@/types';
+import type { MinutesContent, MinutesTemplateRef } from '@/types';
+import { reportAuditEvent } from '@/lib/audit/client';
+import { reportedWrite } from './reported-write';
 
 function newId(): string {
   return crypto.randomUUID();
 }
 
 const MAX_VERSIONS = 50;
+
+// Every write to the minutes goes through here, and so does its audit reporting (actions and the
+// version label only, never content; outcome 'error' when the write throws).
+async function putMinutes(minutes: StoredMinutes, report: (o?: { outcome: 'error' }) => void): Promise<void> {
+  const db = await getDB();
+  await reportedWrite(() => db.put('minutes', minutes), report);
+}
+
+// Pure: the caller reports the prune once the write that performs it has succeeded.
+function capVersions(versions: StoredMinutesVersion[]): { versions: StoredMinutesVersion[]; prunedCount: number } {
+  if (versions.length <= MAX_VERSIONS) return { versions, prunedCount: 0 };
+  // Keep the highest labels (the active snapshot is always among them).
+  const kept = [...versions].sort((a, b) => a.label - b.label).slice(versions.length - MAX_VERSIONS);
+  return { versions: kept, prunedCount: versions.length - kept.length };
+}
+
+function reportPrune(meetingId: string, prunedCount: number): void {
+  if (prunedCount > 0) reportAuditEvent('meeting.minutes_version_prune', meetingId, { prunedCount });
+}
 
 // A stored row as it may exist on disk, including rows written before stable
 // version labels / an explicit active version existed (label + updatedAt absent).
@@ -21,6 +42,7 @@ interface LegacyMinutes {
   id: string;
   meetingId: string;
   templateId: string | null;
+  templateRef?: MinutesTemplateRef;
   content: MinutesContent;
   version: number;
   createdAt: string;
@@ -75,6 +97,8 @@ function ensureVersioned(row: LegacyMinutes): StoredMinutes {
     id: row.id,
     meetingId: row.meetingId,
     templateId: row.templateId,
+    // The legacy rebuild must not drop provenance (absent on pre-central rows).
+    ...(row.templateRef ? { templateRef: row.templateRef } : {}),
     content: active.content,
     version: active.label,
     createdAt: row.createdAt ?? now,
@@ -116,7 +140,6 @@ export async function saveMinutes(
   content: MinutesContent,
   templateId?: string | null,
 ): Promise<StoredMinutes> {
-  const db = await getDB();
   const existing = await readRow(meetingId);
   const now = new Date().toISOString();
 
@@ -132,7 +155,7 @@ export async function saveMinutes(
       activeVersionId: v.id,
       versions: [v],
     };
-    await db.put('minutes', minutes);
+    await putMinutes(minutes, (o) => reportAuditEvent('meeting.minutes_save', meetingId, undefined, o));
     return minutes;
   }
 
@@ -144,7 +167,13 @@ export async function saveMinutes(
     templateId: templateId !== undefined ? templateId : existing.templateId,
     versions,
   });
-  await db.put('minutes', minutes);
+  // The editor also saves when it is merely left open or closed: an autosave that
+  // rewrites identical content is not an edit and reports nothing (success or failure).
+  const before = existing.versions.find((v) => v.id === existing.activeVersionId);
+  const changed = !before || JSON.stringify(before.content) !== JSON.stringify(content);
+  await putMinutes(minutes, (o) => {
+    if (changed) reportAuditEvent('meeting.minutes_save', meetingId, undefined, o);
+  });
   return minutes;
 }
 
@@ -159,7 +188,6 @@ export async function snapshotMinutes(
   meetingId: string,
   content: MinutesContent,
 ): Promise<StoredMinutes | null> {
-  const db = await getDB();
   const existing = await readRow(meetingId);
   if (!existing) return null;
 
@@ -179,14 +207,11 @@ export async function snapshotMinutes(
     updatedAt: now,
   };
 
-  let versions = [...reverted, snapshot];
-  if (versions.length > MAX_VERSIONS) {
-    // Keep the highest labels (the active snapshot is always among them).
-    versions = [...versions].sort((a, b) => a.label - b.label).slice(versions.length - MAX_VERSIONS);
-  }
+  const { versions, prunedCount } = capVersions([...reverted, snapshot]);
 
   const minutes = withActiveMirror({ ...existing, activeVersionId: snapshot.id, versions });
-  await db.put('minutes', minutes);
+  await putMinutes(minutes, (o) => reportAuditEvent('meeting.minutes_version', meetingId, { versionNumber: snapshot.label, action: 'snapshot' }, o));
+  reportPrune(meetingId, prunedCount);
   return minutes;
 }
 
@@ -198,8 +223,8 @@ export async function appendMinutesVersion(
   meetingId: string,
   content: MinutesContent,
   templateId?: string | null,
+  templateRef?: MinutesTemplateRef,
 ): Promise<StoredMinutes> {
-  const db = await getDB();
   const existing = await readRow(meetingId);
   const now = new Date().toISOString();
 
@@ -209,29 +234,30 @@ export async function appendMinutesVersion(
       id: newId(),
       meetingId,
       templateId: templateId ?? null,
+      ...(templateRef ? { templateRef } : {}),
       content,
       version: 1,
       createdAt: now,
       activeVersionId: v.id,
       versions: [v],
     };
-    await db.put('minutes', minutes);
+    await putMinutes(minutes, (o) => reportAuditEvent('meeting.minutes_version', meetingId, { versionNumber: 1, action: 'generate' }, o));
     return minutes;
   }
 
   const nextLabel = existing.versions.reduce((m, v) => Math.max(m, v.label), 0) + 1;
   const fresh: StoredMinutesVersion = { id: newId(), label: nextLabel, content, baseline: content, createdAt: now, updatedAt: now };
-  let versions = [...existing.versions, fresh];
-  if (versions.length > MAX_VERSIONS) {
-    versions = [...versions].sort((a, b) => a.label - b.label).slice(versions.length - MAX_VERSIONS);
-  }
+  const { versions, prunedCount } = capVersions([...existing.versions, fresh]);
   const minutes = withActiveMirror({
     ...existing,
     templateId: templateId !== undefined ? templateId : existing.templateId,
+    // A regeneration replaces the provenance; omitting it keeps the previous one.
+    ...(templateRef ? { templateRef } : {}),
     activeVersionId: fresh.id,
     versions,
   });
-  await db.put('minutes', minutes);
+  await putMinutes(minutes, (o) => reportAuditEvent('meeting.minutes_version', meetingId, { versionNumber: fresh.label, action: 'generate' }, o));
+  reportPrune(meetingId, prunedCount);
   return minutes;
 }
 
@@ -242,12 +268,18 @@ export async function setActiveMinutesVersion(
   meetingId: string,
   versionId: string,
 ): Promise<StoredMinutes | null> {
-  const db = await getDB();
   const existing = await readRow(meetingId);
   if (!existing) return null;
-  if (!existing.versions.some((v) => v.id === versionId)) return existing;
+  const target = existing.versions.find((v) => v.id === versionId);
+  if (!target) return existing;
 
+  // Switching to a version older than the newest IS a restore (one 'restore' row); going back to the
+  // newest or re-selecting the active version reports nothing.
+  const newest = existing.versions.reduce((m, v) => Math.max(m, v.label), 0);
+  const restoring = target.label < newest && existing.activeVersionId !== versionId;
   const minutes = withActiveMirror({ ...existing, activeVersionId: versionId });
-  await db.put('minutes', minutes);
+  await putMinutes(minutes, (o) => {
+    if (restoring) reportAuditEvent('meeting.minutes_version', meetingId, { versionNumber: target.label, action: 'restore' }, o);
+  });
   return minutes;
 }

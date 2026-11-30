@@ -1,10 +1,11 @@
 /**
  * Next.js instrumentation hook (stable in Next 15, no config flag needed).
- * Runs once per server process — the place to start background work.
+ * Runs once per server process — the place to start background work and the one-off
+ * start-up bookkeeping (config fingerprint audit, role catalogue from the auth config file).
  */
-export async function register() {
+export async function register(): Promise<void> {
   // Only the Node.js server runtime; the edge runtime has no pg pool.
-  // The import MUST sit inside the positive branch: `process.env.NEXT_RUNTIME`
+  // The imports MUST sit inside the positive branch: `process.env.NEXT_RUNTIME`
   // is inlined at build time, so webpack drops the whole block (and with it the
   // `pg` dependency chain) when compiling this file for the edge runtime.
   if (process.env.NEXT_RUNTIME === 'nodejs') {
@@ -18,5 +19,9 @@ export async function register() {
     // Bounds how long an uncollected transcript stays on disk; see pending-sweeper.ts.
     const { startPendingSweeper } = await import('@/lib/pending-sweeper');
     startPendingSweeper();
+
+    // Fire-and-forget (both skip `next build`): neither may stop start-up, nor one failing skip the other.
+    await import('@/lib/system/config-fingerprint').then((m) => void m.checkConfigOnce()).catch(() => {});
+    await import('@/lib/authz/external-roles').then((m) => void m.syncConfigCatalogueOnce()).catch(() => {});
   }
 }
