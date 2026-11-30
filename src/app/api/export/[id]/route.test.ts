@@ -171,6 +171,28 @@ describe('POST /api/export/[id]', () => {
     }
   });
 
+  it('PDF: a word wider than the line breaks mid-word instead of overflowing the margin', async () => {
+    const { FakeJsPDF, textCalls } = makeFakeJsPDF();
+    vi.doMock('jspdf', () => ({ jsPDF: FakeJsPDF }));
+    try {
+      // Fake getTextWidth is 1 per character; the content width is 210−40=170,
+      // so a 400-char unbroken "URL" must come back as several chunks that each
+      // fit the line, with no character lost.
+      const longWord = 'https://example.test/' + 'x'.repeat(379);
+      const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+        content: { body: `Se ${longWord} her` },
+        format: 'pdf',
+      }));
+      expect(res.status).toBe(200);
+      for (const c of textCalls) expect(c.text.length).toBeLessThanOrEqual(170);
+      const chunks = textCalls.map((c) => c.text).filter((t) => longWord.includes(t) && t.length > 10);
+      expect(chunks.length).toBeGreaterThanOrEqual(3);
+      expect(chunks.join('')).toBe(longWord);
+    } finally {
+      vi.doUnmock('jspdf');
+    }
+  });
+
   it('PDF: ordered items keep their numbers, bullets keep their dot', async () => {
     const { FakeJsPDF, textCalls } = makeFakeJsPDF();
     vi.doMock('jspdf', () => ({ jsPDF: FakeJsPDF }));
@@ -226,6 +248,33 @@ describe('POST /api/export/[id]', () => {
     expect(numIds[2]).not.toBe(numIds[0]); // new list = new numbering instance
     // No literal numerals baked into the text.
     expect(document).not.toMatch(/<w:t[^>]*>1\./);
+  });
+
+  it('docx: a list interrupted by a paragraph resumes at its source numeral', async () => {
+    // The PDF prints the source numeral (2.); Word must agree, via the
+    // numbering reference's start value, instead of restarting at 1.
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+      content: { body: '1. et\n\ntekst imellem\n\n2. fortsat' },
+      format: 'docx',
+    }));
+    expect(res.status).toBe(200);
+    const { numbering } = await readDocx(res);
+    expect(numbering).toMatch(/<w:start w:val="2"/);
+  });
+
+  it('docx: a nested ordered list numbers separately and the outer list resumes', async () => {
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+      content: { body: '1. a\n   1. sub1\n   2. sub2\n2. b' },
+      format: 'docx',
+    }));
+    expect(res.status).toBe(200);
+    const { document } = await readDocx(res);
+    const numIds = [...document.matchAll(/<w:numId w:val="(\d+)"/g)].map((m) => m[1]);
+    expect(numIds).toHaveLength(4);
+    expect(numIds[0]).toBe(numIds[3]); // outer list: a … b
+    expect(numIds[1]).toBe(numIds[2]); // nested list: sub1, sub2
+    expect(numIds[1]).not.toBe(numIds[0]); // …and they are different lists,
+    // so Word numbers b as 2 (continuing the outer list), matching the PDF.
   });
 
   it('returns a parseable JSON 500 when the PDF renderer throws', async () => {

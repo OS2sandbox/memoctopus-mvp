@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { parseInline, parseLines, runsToPlainText } from './markdown-lines';
+import { parseInline, parseLines, type InlineRun } from './markdown-lines';
+
+const runsToPlainText = (runs: InlineRun[]) => runs.map((r) => r.text).join('');
 
 describe('parseInline', () => {
   it('returns plain text as a single unstyled run', () => {
@@ -35,6 +37,22 @@ describe('parseInline', () => {
       { text: 'fed med ', bold: true },
       { text: 'kursiv', bold: true, italic: true },
       { text: ' indeni', bold: true },
+    ]);
+  });
+
+  it('closes a bold span whose last word is italic without leaking asterisks', () => {
+    // Serialised by the editor when a bold span ends in italic: the italic's
+    // closing * is flush against the bold's closing ** (three in a row).
+    expect(parseInline('**fed *og kursiv***')).toEqual([
+      { text: 'fed ', bold: true },
+      { text: 'og kursiv', bold: true, italic: true },
+    ]);
+  });
+
+  it('closes an italic span whose first words are bold without leaking asterisks', () => {
+    expect(parseInline('***fed kursiv** kun kursiv*')).toEqual([
+      { text: 'fed kursiv', bold: true, italic: true },
+      { text: ' kun kursiv', italic: true },
     ]);
   });
 
@@ -114,6 +132,17 @@ describe('parseLines', () => {
   it('a bullet between ordered items splits the list', () => {
     const lines = parseLines('1. et\n- punkt\n1. ny');
     expect(lines.map((l) => (l.kind === 'ordered' ? l.group : l.kind))).toEqual([0, 'bullet', 1]);
+  });
+
+  it('a nested ordered list is its own group; the outer list resumes after it', () => {
+    const lines = parseLines('1. a\n   1. sub1\n   2. sub2\n2. b');
+    expect(lines.map((l) => l.kind === 'ordered' && l.group)).toEqual([0, 1, 1, 0]);
+    expect(lines.map((l) => l.kind === 'ordered' && l.number)).toEqual([1, 1, 2, 2]);
+  });
+
+  it('a nested list restarting at 1 twice is two groups', () => {
+    const lines = parseLines('1. a\n   1. sub1\n   1. ny sub\n2. b');
+    expect(lines.map((l) => l.kind === 'ordered' && l.group)).toEqual([0, 1, 2, 0]);
   });
 
   it('drops blank lines', () => {
