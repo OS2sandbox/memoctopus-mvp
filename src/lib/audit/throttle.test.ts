@@ -21,4 +21,16 @@ describe('createThrottle', () => {
     t.reset();
     expect(t.size()).toBe(0);
   });
+
+  // Nothing is dropped silently: an evicted key reports its unreported excess, and summaryAt reports early.
+  it('reports the excess of an evicted key and at each summaryAt count, adding up to the total', () => {
+    const onSummary = vi.fn();
+    const t = createThrottle({ limit: 1, windowMs: 60_000, maxKeys: 2, summaryAt: [2], onSummary });
+    for (let i = 0; i < 4; i++) t.allow('a'); // 1 allowed, 3 dropped: reported early at 2
+    expect(onSummary).toHaveBeenCalledExactlyOnceWith('a', 2);
+    t.allow('b');
+    t.allow('c'); // evicts 'a', the oldest live window
+    expect(onSummary).toHaveBeenLastCalledWith('a', 1);
+    expect(t.size()).toBe(2);
+  });
 });

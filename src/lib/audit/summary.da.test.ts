@@ -140,7 +140,7 @@ const VARIANTS: Array<[SummarisableEvent, string]> = [
   [run({ kind: 'org_sync', trigger: 'cron', status: 'aborted', code: 'removal_threshold' }, { outcome: 'error' }), 'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men en sikkerhedsgrænse stoppede kørslen'],
   [run({ kind: 'org_sync', trigger: 'cron', status: 'error', code: 'timeout' }, { outcome: 'error' }), 'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men kørslen fejlede'],
   // Refused central template writes say what was refused, by closed reason.
-  [denied('out_of_scope'), `${NAME} fik afvist en ændring af en central skabelon uden for sit område`],
+  [denied('not_owner'), `${NAME} fik afvist en ændring af en central skabelon, som en anden har oprettet`],
   [denied('missing_capability'), `${NAME} fik adgang nægtet til »Administrere egne centrale skabeloner«`],
 ];
 

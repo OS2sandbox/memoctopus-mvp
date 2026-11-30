@@ -48,13 +48,10 @@ const METHOD_TEXT: Record<string, string> = {
   saml: ' via single sign-on (SAML)',
 };
 
-// Refused central template writes. out_of_scope and *_needs_global are kept for rows of the earlier model.
+// Refused central template writes (central.ts AUDITED_REFUSAL_CODES).
 const TEMPLATE_MANAGE_REFUSAL: Record<string, string> = {
   not_owner: 'fik afvist en ændring af en central skabelon, som en anden har oprettet',
-  out_of_scope: 'fik afvist en ændring af en central skabelon uden for sit område',
-  principal_targets_need_global: 'fik afvist en ændring af en central skabelon, der kræver tilladelse for hele organisationen (roller eller grupper)',
   principal_targets_need_claims: 'fik afvist at gøre en central skabelon tilgængelig for roller eller grupper, fordi rollerne ikke kommer fra login',
-  org_wide_needs_global: 'fik afvist at oprette en central skabelon for hele organisationen',
   version_conflict: 'fik afvist en ændring af en central skabelon, fordi den var ændret af en anden',
 };
 

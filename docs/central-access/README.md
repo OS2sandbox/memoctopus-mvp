@@ -30,7 +30,7 @@ There are three roles, matching the OS2ai roles Admin / Bygger / Bruger. They ar
 - A disabled directory user has no roles and no capabilities, not even the baseline.
 - Baseline: unless `REQUIRE_ROLE_TO_LOGIN=true`, every non-disabled principal implicitly holds `bruger`, also users with no directory row.
 - Org-tree reads (the template audience in `resolve.ts`) are cycle-safe: recursive CTEs use `UNION` and a depth cap `MAX_ORG_DEPTH` (64, `scope.ts`); deeper counts as not covered.
-- Resources outside the caller's scope answer 404, not 403 (`notFoundOrForbidden`).
+- A central template another person created answers 404 to a bygger, not 403 (`central.ts`).
 - An invalid non-empty `ACCESS_SOURCE` throws `ConfigError`; routes answer 503 "Adgangskontrol er midlertidigt utilgængelig" and the layout shows the retry screen. A typo never means `local`.
 
 ## The three modes

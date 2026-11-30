@@ -145,7 +145,7 @@ describe('recordEvent best-effort (never throws)', () => {
 
 describe('validateEvent', () => {
   const central = { type: 'central_template.archive', actorUserId: 'u', entityId: UUID, details: { version: 1 } };
-  const denied = { type: 'authz.denied', actorUserId: 'u', details: { required: 'access.manage', reason: 'out_of_scope' } };
+  const denied = { type: 'authz.denied', actorUserId: 'u', details: { required: 'access.manage', reason: 'not_owner' } };
 
   it.each([
     ['a non-uuid entity id', exportEvent({ entityId: 'meeting-1' }), 'invalid_entity_id'],

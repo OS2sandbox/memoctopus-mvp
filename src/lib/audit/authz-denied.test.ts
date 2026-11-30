@@ -29,10 +29,10 @@ afterEach(() => {
 describe('recordAuthzDenied (best-effort)', () => {
   it('records a denial with outcome denied, the entity when it is a uuid, and the request ip and user agent', async () => {
     const req = { headers: new Headers({ 'x-forwarded-for': '203.0.113.9', 'user-agent': 'Probe/2' }) };
-    await recordAuthzDenied({ actorUserId: 'u1', required: 'template.manage', reason: 'out_of_scope', entityType: 'org_unit', entityId: UNIT_ID, req });
+    await recordAuthzDenied({ actorUserId: 'u1', required: 'template.manage', reason: 'not_owner', entityType: 'org_unit', entityId: UNIT_ID, req });
     expect(String(h.poolQuery.mock.calls[0][0])).toContain('INSERT INTO public.audit_events');
     expect(values()).toEqual(expect.arrayContaining(['authz.denied', 'denied', 'u1', 'org_unit', UNIT_ID, '203.0.113.9', 'Probe/2']));
-    expect(detailsOf(0)).toBe(JSON.stringify({ required: 'template.manage', reason: 'out_of_scope' }));
+    expect(detailsOf(0)).toBe(JSON.stringify({ required: 'template.manage', reason: 'not_owner' }));
   });
 
   it('keeps the denial when the entity or the codes are unusable: drops the entity, replaces prose by a code', async () => {
