@@ -53,10 +53,15 @@ const dbUserLookups: UserLookups = {
  * holds the new address (logged when skipped). A verified user stays verified.
  *
  * Returns { emailVerified: true } on a first sign-in: Entra issues no email_verified
- * claim for its own accounts, so better-auth would map the profile unverified and refuse
- * to link it to the user holding that email (?error=account_not_linked). This function
- * only runs with one named tenant, where the mail attribute is directory-managed, so the
- * self-registered-lookalike attack the strict default guards against cannot occur.
+ * claim for its own accounts, so better-auth maps the profile unverified and refuses to
+ * link it to the user holding that email (?error=account_not_linked) — even when that
+ * user is verified. This function only runs with one named tenant, where the mail
+ * attribute is directory-managed, so asserting it is safe for the incoming side. The
+ * local side keeps its own guard: better-auth's requireLocalEmailVerified default still
+ * refuses to link into a user whose stored email is unverified, so an unverified
+ * self-registered account can never be linked into (see the accountLinking note in
+ * index.ts). The override therefore enables linking only into verified users — e.g.
+ * ones a verified-asserting OIDC provider created.
  *
  * Returns {} — better-auth's own behaviour — if the lookup fails.
  */

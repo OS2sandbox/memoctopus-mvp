@@ -116,6 +116,17 @@ export const auth = betterAuth({
   // victim's address could then link into that victim's account. Here user.id is
   // the per-user PostgreSQL schema key, so that is a data breach. The defaults
   // require both sides to be verified; leave them alone.
+  //
+  // One deliberate exception on the incoming side: with a single named tenant,
+  // entraUserInfoOverrides asserts emailVerified on a first Entra sign-in,
+  // because Entra issues no email_verified claim at all — without it no Entra
+  // sign-in could ever link, even into a verified user. The local-side guard is
+  // untouched: requireLocalEmailVerified (default true) still refuses to link
+  // into a user whose stored email is unverified, and this app never verifies
+  // email/password registrations, so a self-registered password account cannot
+  // be linked into. Linking is possible only into users created by a
+  // verified-asserting IdP (e.g. the generic OIDC provider). See
+  // entra-user-info.ts.
   plugins: [
     ...(oidc
       ? [
