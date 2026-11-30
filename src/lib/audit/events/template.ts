@@ -1,8 +1,5 @@
-// Personal templates. Template NAMES and prompt text are never logged; only the
-// opaque id and which fields changed. Ids are the per-user `gen_random_uuid()::text`.
-// A failed create/update/delete is recorded with outcome 'error' (the
-// route re-throws afterwards); such an event may have no id (a create that never got
-// one), so the id is not required.
+// Personal templates: the id and which fields changed, never names or prompts. A failed write is
+// outcome 'error' and may have no id yet.
 import { z } from 'zod';
 import { count, defineEvent } from './types';
 
@@ -25,10 +22,7 @@ export const templateEvents = {
   }),
   'template.update': defineEvent({
     ...base,
-    // hasChangeNote: whether the person wrote an (optional) note about the edit; the note itself
-    // lives only in their own schema and never reaches audit_events. `version` is the history version
-    // of that edit, so the viewer and the CSV export can look the note up at read time (same as the
-    // central templates' notes).
+    // Never the note itself: `version` lets the viewer look it up at read time.
     details: z
       .object({
         changedFields: z.array(z.enum(TEMPLATE_FIELDS)).max(TEMPLATE_FIELDS.length),

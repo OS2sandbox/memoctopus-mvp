@@ -1,14 +1,10 @@
-// Service-to-service authentication for the cron routes and the bot callbacks.
-// No cookies and no session are involved. Secrets are never logged or echoed,
-// and the comparisons are constant-time.
+// Secret authentication of the cron routes: never logged or echoed, compared in constant time.
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { internalCronSecret } from './config';
 
-/** The one header the cron secret is read from. */
 export const CRON_SECRET_HEADER = 'x-cron-secret';
 
-// A real key is short; refusing long values keeps the hash input bounded.
 const MAX_SECRET_LENGTH = 512;
 
 const sha256 = (value: string): Buffer => createHash('sha256').update(value, 'utf8').digest();

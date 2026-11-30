@@ -1,26 +1,15 @@
-// CSV for the audit export. RFC 4180 quoting, CRLF line ends, comma separated
-// (what log tooling expects), a UTF-8 BOM so Excel reads æøå correctly.
-//
-// Cells are also made safe against spreadsheet formula injection: a cell that
-// starts with = + - @ tab or CR/LF would be evaluated by Excel or Sheets, and
-// some of these fields (an actor's display name) are not under our control.
+// CSV for the audit export: RFC 4180, CRLF, a UTF-8 BOM for Excel, and every cell guarded against
+// formula injection (a display name is not under our control). Client-safe.
 import type { AuditEventRow } from './query';
 import { eventTypeLabel, outcomeLabels, sourceLabels } from './labels.da';
 
-/**
- * Hard cap on one export; a larger result is cut off and flagged. Lives here (not in the
- * route, which may only export handlers) so the route and the UI warning share one number.
- * This module is client-safe: it only imports a type and the Danish labels.
- */
+/** Hard cap on one export (shared by the route and the UI warning); a larger result is cut off and flagged. */
 export const AUDIT_EXPORT_MAX_ROWS = 50_000;
 
 /** Response header the export route sets to 'true' when the file was cut off at the cap. */
 export const AUDIT_TRUNCATED_HEADER = 'X-Audit-Truncated';
 
-/**
- * Download name of an export. A truncated file carries `-afkortet` before the extension so it
- * stays recognisable once it has left the platform (the CSV itself has no marker row, to stay parseable).
- */
+/** A truncated file is named `-afkortet` so it stays recognisable off-platform (the CSV has no marker row). */
 export function auditExportFilename(day: string, truncated: boolean): string {
   return `log-${day}${truncated ? '-afkortet' : ''}.csv`;
 }
@@ -33,7 +22,6 @@ const NEEDS_QUOTES = /[",\r\n]/;
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return '';
   let text = value instanceof Date ? value.toISOString() : String(value);
-  // The apostrophe makes spreadsheets treat the cell as text; it is the standard mitigation.
   if (FORMULA_START.test(text)) text = `'${text}`;
   return NEEDS_QUOTES.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
@@ -65,7 +53,6 @@ type CsvChangeNotes = ReadonlyMap<string, { changeNote: string }>;
 export function auditRowToCsvFields(row: AuditEventRow, notes?: CsvChangeNotes): unknown[] {
   return [
     row.occurredAt,
-    // Only a client event carries one; it is the browser's own claim (clamped), not proof.
     row.clientOccurredAt,
     eventTypeLabel(row.eventType),
     row.eventType,
@@ -82,7 +69,6 @@ export function auditRowToCsvFields(row: AuditEventRow, notes?: CsvChangeNotes):
     row.userAgent,
     row.requestId,
     JSON.stringify(row.details),
-    // The reason for a template change: user-written text, so csvCell neutralises formulas in it.
     notes?.get(row.id)?.changeNote ?? '',
   ];
 }

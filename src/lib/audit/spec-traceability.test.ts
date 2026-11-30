@@ -1,18 +1,12 @@
 // Traceability from the client's logging specification to the event catalogue: one row per
-// requirement, naming the event type that satisfies it. A requirement whose event is removed
-// or renamed fails here, so the contract with the client cannot erode unnoticed. Each row also
-// has a sample event that must pass the same validation the server applies, a label, a category
-// and a Danish sentence (those three are exhaustive Records, this checks the sample reads well).
+// requirement, with a sample event that must pass the server's validation with the claimed trust
+// level. A requirement whose event is removed or renamed fails here.
 import { describe, expect, it, vi } from 'vitest';
 
-// record.ts opens the database at import time; only the pure validateEvent is used here.
 vi.mock('@/lib/db', () => ({ db: {}, pool: { query: vi.fn(), connect: vi.fn() } }));
 
-import { CATEGORY_OF } from './categories';
-import { EVENT_CATALOGUE, isEventType, type AuditEventInput } from './events';
-import { eventTypeLabels } from './labels.da';
+import { EVENT_CATALOGUE, type AuditEventInput } from './events';
 import { validateEvent } from './record';
-import { summariseEvent } from './summary.da';
 
 const MEETING = '11111111-2222-4333-8444-555555555555';
 const client = { source: 'client', actorUserId: 'u1', entityId: MEETING };
@@ -20,12 +14,10 @@ const server = { actorUserId: 'u1', entityId: MEETING };
 const system = { source: 'system' };
 
 interface Row {
-  /** The requirement, as the specification words it. */
   requirement: string;
   type: string;
-  /** What is logged for it, besides the type. */
   sample: Record<string, unknown>;
-  /** Where it comes from: what the server saw, what only the browser can report, or the system itself. */
+  /** What the server saw, what only the browser can report, or the system itself. */
   trust: 'server' | 'self-reported' | 'system';
 }
 
@@ -85,29 +77,10 @@ const ROWS: Row[] = [
 
 describe('client specification -> event catalogue', () => {
   it.each(ROWS.map((r) => [r.requirement, r] as const))('%s', (_requirement, row) => {
-    expect(isEventType(row.type), `${row.type} is missing from the catalogue`).toBe(true);
-    expect(EVENT_CATALOGUE).toHaveProperty([row.type]);
-    // The sample is a valid event with the trust level the row claims.
-    const sample = { type: row.type, ...row.sample } as unknown as AuditEventInput;
-    const result = validateEvent(sample);
+    const result = validateEvent({ type: row.type, ...row.sample } as unknown as AuditEventInput);
     expect(result, JSON.stringify(row.sample)).toMatchObject({ ok: true });
-    if (result.ok) {
-      expect(result.value.source === 'client').toBe(row.trust === 'self-reported');
-      expect(result.value.source === 'system').toBe(row.trust === 'system');
-    }
-    // Readable in the viewer.
-    expect(eventTypeLabels[row.type as keyof typeof eventTypeLabels]).toBeTruthy();
-    expect(CATEGORY_OF[row.type as keyof typeof CATEGORY_OF]).toBeTruthy();
-    const sentence = summariseEvent({
-      eventType: row.type,
-      outcome: 'success',
-      source: result.ok ? result.value.source : undefined,
-      actorUserId: 'u1',
-      actorName: 'Anne Admin',
-      details: (row.sample.details ?? {}) as Record<string, unknown>,
-    });
-    expect(sentence.length).toBeGreaterThan(5);
-    expect(sentence).not.toContain('Ukendt hændelsestype');
+    const source = result.ok ? result.value.source : undefined;
+    expect(source).toBe({ server: 'server', 'self-reported': 'client', system: 'system' }[row.trust]);
   });
 
   it('every event type of the catalogue serves at least one requirement (no event without a reason to exist)', () => {

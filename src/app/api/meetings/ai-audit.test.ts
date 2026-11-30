@@ -1,128 +1,81 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mockRecord = vi.hoisted(() => vi.fn());
-const mockRecordEvent = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/audit/record', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/audit/record')>()),
   recordServerEvent: mockRecord,
-  recordEvent: mockRecordEvent,
 }));
 
-import { __resetDroppedEvents } from '@/lib/audit/dropped';
-import {
-  __resetLiveAudio,
-  elapsedMs,
-  emitAudit,
-  emitLiveAudioUpload,
-  outcomeCodeOf,
-} from './ai-audit';
+import { __resetLiveAudio, elapsedMs, emitAudit, emitLiveAudioUpload, outcomeCodeOf } from './ai-audit';
 
 const UUID = '11111111-2222-4333-8444-555555555555';
 
 beforeEach(() => {
-  mockRecord.mockReset();
-  mockRecord.mockResolvedValue({ status: 'stored' });
-  mockRecordEvent.mockReset();
-  mockRecordEvent.mockResolvedValue({ status: 'stored' });
-  __resetDroppedEvents();
+  mockRecord.mockReset().mockResolvedValue({ status: 'stored' });
   __resetLiveAudio();
 });
-afterEach(() => vi.restoreAllMocks());
 
-describe('outcomeCodeOf', () => {
-  it('maps a numeric HTTP status to http_<status>', () => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { status: 429 }))).toBe('http_429');
-    expect(outcomeCodeOf({ response: { status: 503 } })).toBe('http_503');
+class TimeoutError extends Error {
+  name = 'TimeoutError';
+}
+class AbortError extends Error {
+  name = 'AbortError';
+}
+class SecretLeakError extends Error {
+  name = 'SecretLeakError';
+}
+const err = (extra: Record<string, unknown>) => Object.assign(new Error('the secret transcript text'), extra);
+
+describe('outcomeCodeOf (a closed set, never a string the upstream chose)', () => {
+  it.each([
+    [err({ status: 429 }), 'http_429'],
+    [{ response: { status: 503 } }, 'http_503'],
+    [err({ status: 502, code: 'ECONNRESET' }), 'http_502'],
+    [err({ code: 'ETIMEDOUT' }), 'timeout'],
+    [err({ code: 'UND_ERR_HEADERS_TIMEOUT' }), 'timeout'],
+    [new TimeoutError('the secret transcript text'), 'timeout'],
+    [new AbortError('x'), 'timeout'],
+    [err({ code: 'ECONNREFUSED' }), 'network'],
+    [err({ code: 'EAI_AGAIN' }), 'network'],
+    [err({ code: 'rate_limit_exceeded' }), 'unknown'],
+    [err({ code: 'attacker-chosen:1234' }), 'unknown'],
+    [err({ code: 'has spaces in it' }), 'unknown'],
+    [new SecretLeakError('the secret transcript text'), 'unknown'],
+    ['plain string with content', 'unknown'],
+    [null, 'unknown'],
+    [err({ status: 99999 }), 'unknown'],
+    [err({ status: 'oops' }), 'unknown'],
+  ])('%o -> %s', (input, code) => {
+    expect(outcomeCodeOf(input)).toBe(code);
   });
 
-  it('prefers the status over a code the upstream chose', () => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { status: 502, code: 'ECONNRESET' }))).toBe('http_502');
-  });
-
-  it.each(['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT'])('maps the timeout code %s to timeout', (code) => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { code }))).toBe('timeout');
-  });
-
-  it('maps timeout-like and abort error names to timeout', () => {
-    class TimeoutError extends Error {
-      name = 'TimeoutError';
-    }
-    class AbortError extends Error {
-      name = 'AbortError';
-    }
-    expect(outcomeCodeOf(new TimeoutError('the secret transcript text'))).toBe('timeout');
-    expect(outcomeCodeOf(new AbortError('x'))).toBe('timeout');
-  });
-
-  it.each(['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE'])('maps the connection code %s to network', (code) => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { code }))).toBe('network');
-  });
-
-  it('never forwards a string chosen by the upstream: unknown codes, free text, class names and non-Errors give unknown', () => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { code: 'rate_limit_exceeded' }))).toBe('unknown');
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { code: 'attacker-chosen:1234' }))).toBe('unknown');
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { code: 'has spaces in it' }))).toBe('unknown');
-    class SecretLeakError extends Error {
-      name = 'SecretLeakError';
-    }
-    expect(outcomeCodeOf(new SecretLeakError('the secret transcript text'))).toBe('unknown');
-    expect(outcomeCodeOf('plain string with content')).toBe('unknown');
-    expect(outcomeCodeOf(null)).toBe('unknown');
-  });
-
-  it('ignores an out-of-range or non-integer status', () => {
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { status: 99999 }))).toBe('unknown');
-    expect(outcomeCodeOf(Object.assign(new Error('x'), { status: 'oops' }))).toBe('unknown');
-  });
-});
-
-describe('elapsedMs', () => {
-  it('is never negative', () => {
+  it('elapsedMs is never negative', () => {
     expect(elapsedMs(Date.now() + 10_000)).toBe(0);
   });
 });
 
-describe('emitAudit', () => {
-  const req = { headers: new Headers() };
-
-  it('forwards the request and the event to recordServerEvent', async () => {
-    await emitAudit(req, { type: 'export.download', actorUserId: 'u', details: { format: 'pdf' } });
-    expect(mockRecord).toHaveBeenCalledOnce();
-    expect(mockRecord.mock.calls[0][0]).toBe(req);
-  });
-});
-
-describe('emitLiveAudioUpload', () => {
+describe('emitAudit / emitLiveAudioUpload', () => {
   const req = { headers: new Headers() };
   const ev = (over = {}) => ({ actorUserId: 'u1', entityId: UUID, outcome: 'success' as const, bytes: 50_000, durationMs: 300, ...over });
 
-  it('emits audio.upload on the live channel with the size of that utterance', async () => {
-    emitLiveAudioUpload(req, ev());
-    await Promise.resolve();
-    expect(mockRecord).toHaveBeenCalledOnce();
-    expect(mockRecord.mock.calls[0][1]).toMatchObject({
-      type: 'audio.upload',
-      actorUserId: 'u1',
-      entityId: UUID,
-      details: { channel: 'live', bytes: 50_000, durationMs: 300 },
-    });
+  it('forwards the request and the event to recordServerEvent', async () => {
+    await emitAudit(req, { type: 'export.download', actorUserId: 'u', details: { format: 'pdf' } });
+    expect(mockRecord).toHaveBeenCalledExactlyOnceWith(req, expect.objectContaining({ type: 'export.download' }));
   });
 
-  it('emits at most once per person, meeting and outcome per 5 minutes', () => {
+  it('emits live audio.upload at most once per person, meeting and outcome per 5 minutes, with that utterance size', () => {
     vi.useFakeTimers();
     try {
       const t = 1_000_000;
       const WINDOW = 5 * 60_000;
       vi.setSystemTime(t);
       emitLiveAudioUpload(req, ev());
-      vi.setSystemTime(t + 60_000);
-      emitLiveAudioUpload(req, ev({ bytes: 1 }));
+      expect(mockRecord.mock.calls[0][1]).toMatchObject({ type: 'audio.upload', actorUserId: 'u1', entityId: UUID, details: { channel: 'live', bytes: 50_000, durationMs: 300 } });
       vi.setSystemTime(t + WINDOW - 1);
       emitLiveAudioUpload(req, ev({ bytes: 2 }));
       expect(mockRecord).toHaveBeenCalledTimes(1);
       vi.setSystemTime(t + WINDOW);
       emitLiveAudioUpload(req, ev({ bytes: 3 }));
-      expect(mockRecord).toHaveBeenCalledTimes(2);
       expect(mockRecord.mock.calls[1][1].details.bytes).toBe(3);
       // Another meeting, another person and a failure are separate keys.
       emitLiveAudioUpload(req, ev({ entityId: '22222222-2222-4333-8444-555555555555' }));

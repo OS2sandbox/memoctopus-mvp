@@ -1,14 +1,6 @@
-// Durable queue for client-reported audit events (browser only).
-//
-// The app is used on flaky connections, so an event must survive a lost request or
-// a closed tab and be delivered on a later load. The queue lives in its OWN small
-// IndexedDB database per user, never in the meetings database: that leaves the main
-// schema version untouched, and users sharing a browser never see each other's
-// queue (same per-user naming idea as storage/db.ts).
-//
-// Everything here is best-effort: a failing IndexedDB makes the functions return
-// "nothing queued" instead of throwing, because reporting must never break the
-// storage operation that triggered it.
+// Durable queue for client-reported audit events (browser only), so an event survives a lost
+// request or a closed tab. Its OWN small IndexedDB database per user, never the meetings database.
+// Best-effort: a failing IndexedDB means "nothing queued", never a throw.
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 
 export const OUTBOX_MAX_EVENTS = 1000;
@@ -21,14 +13,13 @@ export interface OutboxEvent {
   type: string;
   entityId: string;
   details: Record<string, unknown>;
-  /** When the user action happened (ISO). The server clamps it. */
   occurredAt: string;
   /** Set only for a failed action ('error'); absent = success. */
   outcome?: 'error';
-  /** When it entered the queue (ms); drives TTL and oldest-first eviction. */
+  /** ms; drives TTL and oldest-first eviction. */
   queuedAt: number;
   attempts: number;
-  /** Earliest time (ms) the next delivery attempt is allowed (backoff). */
+  /** ms; earliest next delivery attempt (backoff). */
   nextAttemptAt: number;
 }
 
@@ -55,7 +46,6 @@ function open(userId: string): Promise<IDBPDatabase<OutboxDB>> {
   let p = opened.get(userId);
   if (!p) {
     const forget = () => {
-      // Only drop our own entry: a newer connection may already have replaced it.
       if (opened.get(userId) === p) opened.delete(userId);
     };
     p = openDB<OutboxDB>(outboxDbName(userId), 1, {
@@ -63,13 +53,11 @@ function open(userId: string): Promise<IDBPDatabase<OutboxDB>> {
         const store = db.createObjectStore('events', { keyPath: 'clientEventId' });
         store.createIndex('by-queued', 'queuedAt');
       },
-      // Another tab wants to upgrade or delete the database: let go of it, and do not
-      // keep handing out a connection that is about to be closed.
+      // Another tab wants to upgrade or delete the database: let go of it.
       blocking() {
         forget();
         void p?.then((db) => db.close()).catch(() => undefined);
       },
-      // The browser closed the connection on its own (storage cleared, profile removed).
       terminated() {
         forget();
       },
@@ -86,17 +74,10 @@ export function backoffMs(attempts: number): number {
   return Math.min(BACKOFF_BASE_MS * 2 ** Math.max(0, attempts - 1), BACKOFF_MAX_MS);
 }
 
-// ─── events lost before delivery ─────────────────────────────────────────────
-//
-// An event that leaves the queue WITHOUT being delivered (evicted because the queue is full,
-// expired after 7 days, refused for good by the server, or never queued because storage failed)
-// is counted here and reported with a later successful flush as an audit.events_dropped row
-// (reason client_outbox), so a loss is a counted event and not silence. The counts live in
-// localStorage (per user; IndexedDB would need a schema bump) with an in-memory fallback, as a
-// list of deltas: every loss is its own entry with its own id, and an entry is removed only once
-// the server confirmed that id. Every tab of the origin shares the list, so two tabs may send the
-// same entry, which the server dedupes on the id; a running total under a fresh id would instead
-// be stored twice.
+// Events lost before delivery (evicted, expired, refused for good, never stored) are counted
+// here and reported later as audit.events_dropped (client_outbox). Per user in localStorage (with
+// an in-memory fallback), as a list of deltas, each with its own id and removed only once the
+// server confirmed it: two tabs may send the same entry, and the server dedupes on the id.
 export interface DroppedLocally {
   count: number;
   clientEventId: string;
@@ -107,27 +88,18 @@ const droppedMemory = new Map<string, DroppedLocally[]>();
 /** Bounds the list in localStorage; beyond it a loss is added to the newest entry (under a new id). */
 const DROPPED_MAX_ENTRIES = 1000;
 
-function newId(): string {
-  return crypto.randomUUID();
-}
-
-const isEntry = (v: unknown): v is DroppedLocally =>
-  !!v &&
-  typeof (v as DroppedLocally).count === 'number' &&
-  (v as DroppedLocally).count > 0 &&
-  typeof (v as DroppedLocally).clientEventId === 'string';
+const isEntry = (v: unknown): v is DroppedLocally => {
+  const e = v as DroppedLocally | null;
+  return !!e && typeof e.count === 'number' && e.count > 0 && typeof e.clientEventId === 'string';
+};
 
 function readDropped(userId: string): DroppedLocally[] {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DROPPED_KEY(userId)) : null;
-    if (raw) {
-      const v = JSON.parse(raw) as unknown;
-      if (Array.isArray(v)) {
-        return v.filter(isEntry).map(({ count, clientEventId }) => ({ count, clientEventId }));
-      }
-    }
+    const v = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(v)) return v.filter(isEntry).map(({ count, clientEventId }) => ({ count, clientEventId }));
   } catch {
-    // Fall through to the in-memory copy.
+    // Use the in-memory copy.
   }
   return droppedMemory.get(userId) ?? [];
 }
@@ -149,12 +121,8 @@ export function addDroppedLocally(userId: string, n: number): void {
   if (n <= 0) return;
   try {
     const entries = readDropped(userId);
-    if (entries.length >= DROPPED_MAX_ENTRIES) {
-      const last = entries.pop()!;
-      entries.push({ count: Math.min(last.count + n, 1_000_000), clientEventId: newId() });
-    } else {
-      entries.push({ count: Math.min(n, 1_000_000), clientEventId: newId() });
-    }
+    const carried = entries.length >= DROPPED_MAX_ENTRIES ? entries.pop()!.count : 0;
+    entries.push({ count: Math.min(carried + n, 1_000_000), clientEventId: crypto.randomUUID() });
     writeDropped(userId, entries);
   } catch {
     // Best effort.
@@ -187,18 +155,13 @@ export async function addToOutbox(
   if (!outboxAvailable()) return false;
   try {
     const db = await open(userId);
-    // One transaction: the event and the eviction of the oldest ones beyond the bound go in together.
     const tx = db.transaction('events', 'readwrite');
     await tx.store.put({ ...event, queuedAt: now, attempts: 0, nextAttemptAt: now });
-    const size = await tx.store.count();
-    let evicted = 0;
-    if (size > OUTBOX_MAX_EVENTS) {
-      const oldest = await tx.store.index('by-queued').getAllKeys(undefined, size - OUTBOX_MAX_EVENTS);
-      await Promise.all(oldest.map((key) => tx.store.delete(key)));
-      evicted = oldest.length;
-    }
+    const excess = (await tx.store.count()) - OUTBOX_MAX_EVENTS;
+    const oldest = excess > 0 ? await tx.store.index('by-queued').getAllKeys(undefined, excess) : [];
+    await Promise.all(oldest.map((key) => tx.store.delete(key)));
     await tx.done;
-    addDroppedLocally(userId, evicted);
+    addDroppedLocally(userId, oldest.length);
     return true;
   } catch {
     return false;
@@ -210,7 +173,7 @@ export async function takeDue(userId: string, limit: number, now = Date.now()): 
   if (!outboxAvailable()) return [];
   try {
     const db = await open(userId);
-    // An empty queue (the usual case at every flush) costs one count, not a full read.
+    // An empty queue (the usual case) costs one count, not a full read.
     if ((await db.count('events')) === 0) return [];
     const tx = db.transaction('events', 'readwrite');
     const all = await tx.store.index('by-queued').getAll();

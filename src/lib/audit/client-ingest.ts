@@ -1,6 +1,5 @@
-// Server side of the client-reported audit events: the request envelope, the
-// time clamp and the per-user rate limit used by POST /api/audit/client-events.
-// Kept out of route.ts because a Next route file may only export handlers.
+// Server side of POST /api/audit/client-events: envelope, time clamp and limits
+// (kept out of route.ts, which may only export handlers).
 import { z } from 'zod';
 import { defaultRunner, type SqlQueryable } from '@/lib/authz/pg-runner';
 import { auditClientEventsDailyCap } from './config';
@@ -8,21 +7,14 @@ import type { EventType } from './events';
 import { meetingEvents } from './events/meeting';
 
 const MAX_CLIENT_EVENTS_PER_REQUEST = 50;
-/** About 32 KB: 50 catalogue events are a few KB, so this is generous. */
 export const MAX_CLIENT_BODY_BYTES = 32 * 1024;
 const MAX_PAST_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_FUTURE_MS = 5 * 60 * 1000;
 
-// Only the meeting.* types: a browser may not report anything else through here.
 const TYPES = Object.keys(meetingEvents) as [EventType, ...EventType[]];
 const TYPE_SET: ReadonlySet<string> = new Set(TYPES);
 
-/**
- * True when the body looks like a batch that only fails because one event has a type this
- * server does not know (a newer client reaching an older instance in a rolling deploy). The
- * route answers that with 400 + code 'unknown_event_type', which the browser treats as
- * "try again later" instead of throwing the event away.
- */
+/** A batch with a type this server does not know (a rolling deploy): the browser retries it later. */
 export function hasUnknownEventType(json: unknown): boolean {
   const events = (json as { events?: unknown } | null)?.events;
   if (!Array.isArray(events)) return false;
@@ -32,24 +24,18 @@ export function hasUnknownEventType(json: unknown): boolean {
   });
 }
 
-/** Response body for a batch with an unknown event type; the browser keys on `code`. */
 export const UNKNOWN_EVENT_TYPE_BODY = { error: 'Invalid request', code: 'unknown_event_type' } as const;
 
 const CLIENT_OUTCOMES = ['success', 'error'] as const;
 
-// STRICT: any other key (an `actor`, `ip`, `userId`, `source` ...) fails parsing.
-// `details` is only shape-checked here; the per-type strict schema runs in
-// validateEvent / recordEvent.
+// STRICT: any other key (an actor, ip, source ...) fails. `details` gets its per-type schema in validateEvent.
 export const clientEventsBody = z
   .object({
-    // The browser's own count of events it lost before delivering them (outbox full, expired
-    // after 7 days, refused for good). Recorded as one audit.events_dropped row (reason
-    // client_outbox). The id makes a redelivery idempotent.
+    // Events the browser lost before delivery, recorded as one audit.events_dropped (client_outbox) row.
     droppedLocally: z
       .object({ count: z.number().int().min(1).max(1_000_000), clientEventId: z.string().uuid() })
       .strict()
       .optional(),
-    // May be empty only when droppedLocally is present (the route refuses a batch with neither).
     events: z
       .array(
         z
@@ -59,9 +45,7 @@ export const clientEventsBody = z
             type: z.enum(TYPES),
             entityId: z.string().uuid(),
             details: z.record(z.unknown()).default({}),
-            // How the action ended, as the browser saw it. Only these two: a local action cannot be
-            // 'denied', and any other value fails the strict parse (refused for good, counted by the
-            // browser). Absent = success. Self-reported like everything else here.
+            // Never 'denied': a local action cannot be refused. Absent = success.
             outcome: z.enum(CLIENT_OUTCOMES).optional(),
           })
           .strict(),
@@ -70,11 +54,7 @@ export const clientEventsBody = z
   })
   .strict();
 
-/**
- * The client's clock is not trusted: a time more than 7 days back or 5 minutes
- * ahead (or unparseable) is replaced by the server's time. The result is stored
- * next to, never instead of, the server's own occurred_at.
- */
+/** A client time over 7 days back, 5 minutes ahead or unparseable becomes the server time (stored beside occurred_at). */
 export function clampClientTime(claimed: string, now: Date = new Date()): Date {
   const t = Date.parse(claimed);
   if (Number.isNaN(t)) return now;
@@ -82,11 +62,7 @@ export function clampClientTime(claimed: string, now: Date = new Date()): Date {
   return new Date(t);
 }
 
-// Per-user fixed window, in memory: counts are per server instance, so with several
-// instances the effective limit is N times higher. Good enough to stop a runaway
-// client; it is not an accounting mechanism. Generous on purpose: the log is a
-// documentation requirement, so the limit is for runaway clients, not for normal use
-// (a refused batch stays in the browser's outbox and is retried, see client.ts).
+// Per-user fixed window in memory, per instance: a generous runaway-client guard (a refused batch is retried).
 export const RATE_LIMIT_EVENTS = 1000;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 const windows = new Map<string, { start: number; count: number }>();
@@ -106,12 +82,7 @@ export function takeClientEventBudget(userId: string, n: number, now = Date.now(
   return null;
 }
 
-/**
- * How many source='client' events this user already has in the last 24 h, counted up to
- * `limit` (the query stops scanning at `limit` rows, so a flooded actor stays cheap).
- * Uses audit_events_actor_idx (actor_user_id, id). THROWS on a database failure: the
- * route answers 503 and stores nothing (self-reported telemetry is not worth a guess).
- */
+/** This user's source='client' events of the last 24 h, counted up to `limit`. Throws on failure (the route answers 503). */
 export async function countRecentClientEvents(
   userId: string,
   limit: number,
@@ -130,10 +101,7 @@ export async function countRecentClientEvents(
   return n;
 }
 
-/**
- * Room left in the user's daily cap: `cap - used`, never negative. Throws like
- * countRecentClientEvents.
- */
+/** Room left in the user's daily cap, never negative. */
 export async function remainingClientEventsToday(userId: string, runner?: SqlQueryable): Promise<number> {
   const cap = auditClientEventsDailyCap();
   const used = await countRecentClientEvents(userId, cap, runner);

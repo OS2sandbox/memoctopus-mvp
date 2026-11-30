@@ -1,18 +1,10 @@
-// Makes the server's own limits visible. When the daily cap or the per-minute rate limit
-// makes the log skip events, the skipped events are COUNTED here and reported as `audit.events_dropped`
-// rows (source 'system', a reason and a count, never what was skipped): the first drop of a
-// (person, reason) is reported at once, further drops inside the next WINDOW_MS are added
-// up and reported once when the window ends (from an unref'd timer). Dropping is then a
-// documented, counted event, not a silent loss. The event itself is exempt from every cap
-// (it is written directly, not through the client-event budget).
-//
-// In memory and per process, bounded: when MAX_KEYS entries are tracked the oldest is
-// reported and evicted. A crash inside a window loses that window's pending count.
+// Events a server limit skipped are COUNTED and reported as audit.events_dropped rows (a reason and
+// a count): the first drop of a (person, reason) at once, later ones per window. In memory, per
+// process and bounded (the oldest entry is reported and evicted).
 import type { DropReason } from './events/audit';
 import { recordEvent } from './record';
 import { safeRequestContext, type HeaderSource, type RequestContext } from './request-context';
 
-/** The reasons the server itself reports; `client_outbox` is self-reported by the browser. */
 type ServerDropReason = Exclude<DropReason, 'client_outbox'>;
 
 export const DROPPED_WINDOW_MS = 10 * 60_000;
@@ -43,10 +35,7 @@ function emit(e: Entry, now: number): void {
   ).catch(() => undefined);
 }
 
-/**
- * Count `count` events of `actorUserId` that were skipped for `reason`. Never throws.
- * `req` (optional) only gives the report an ip and user agent.
- */
+/** Count `count` skipped events of `actorUserId`. Never throws; `req` only adds ip and user agent. */
 export function noteDroppedEvents(
   actorUserId: string,
   reason: ServerDropReason,
@@ -70,11 +59,9 @@ export function noteDroppedEvents(
       entries.set(key, e);
     }
     e.pending += count;
-    // No request metadata is better than no report.
     if (req) e.context = safeRequestContext(req) ?? e.context;
     if (now - e.lastEmit >= DROPPED_WINDOW_MS) {
       emit(e, now);
-      // Keep Map order oldest-first for eviction.
       entries.delete(key);
       entries.set(key, e);
       return;

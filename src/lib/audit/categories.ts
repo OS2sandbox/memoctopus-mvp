@@ -1,8 +1,4 @@
-// The viewer groups the closed event catalogue into six human categories. The
-// Record is exhaustive over EventType: a new event type without a category is a
-// compile error, and the categories together cover the catalogue exactly once.
-// Client-safe: only a type import and plain data (EVENT_TYPES is a value import
-// from the catalogue, which the viewer already pulls in through labels.da).
+// The viewer's six categories. CATEGORY_OF is exhaustive over EventType (a missing one does not compile).
 import { EVENT_TYPES, type EventType } from './events';
 
 export const CATEGORY_KEYS = ['login', 'templates', 'meetings', 'views', 'edits', 'log'] as const;

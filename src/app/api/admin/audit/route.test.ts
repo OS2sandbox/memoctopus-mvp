@@ -20,10 +20,10 @@ import { FAKE_PRINCIPAL_ADMIN, FAKE_SESSION, NO_PARAMS, makeJsonReq, makePrincip
 const mockGetSession = vi.mocked(auth.api.getSession);
 const mockResolve = vi.mocked(resolvePrincipal);
 const mockList = vi.mocked(listAuditEvents);
-const req = (qs = '') => makeJsonReq(`http://localhost/api/admin/audit${qs}`, 'GET');
+const get = (qs = '') => GET(makeJsonReq(`http://localhost/api/admin/audit${qs}`, 'GET'), NO_PARAMS);
 
-const UNIT = 'aaaa0000-0000-4000-8000-00000000000a';
 const ENTITY = '11111111-1111-4111-8111-111111111111';
+const TEMPLATE = '33333333-3333-4333-8333-333333333333';
 
 const row = (over: Partial<AuditEventRow> = {}): AuditEventRow => ({
   id: '5',
@@ -33,7 +33,7 @@ const row = (over: Partial<AuditEventRow> = {}): AuditEventRow => ({
   outcome: 'success',
   actorUserId: 'u1',
   actorName: 'Anne',
-  actorOrgUnitUuid: UNIT,
+  actorOrgUnitUuid: 'aaaa0000-0000-4000-8000-00000000000a',
   entityType: 'meeting',
   entityId: ENTITY,
   secondaryEntityType: null,
@@ -45,6 +45,7 @@ const row = (over: Partial<AuditEventRow> = {}): AuditEventRow => ({
   clientOccurredAt: null,
   ...over,
 });
+const templateRow = row({ id: '8', eventType: 'central_template.update', entityType: 'central_template', entityId: TEMPLATE, details: { version: 3 } });
 
 beforeEach(() => {
   mockGetSession.mockReset().mockResolvedValue(FAKE_SESSION as never);
@@ -55,7 +56,7 @@ beforeEach(() => {
 describe('GET /api/admin/audit (audit.read)', () => {
   it('401 without a session', async () => {
     mockGetSession.mockResolvedValueOnce(null as never);
-    expect((await GET(req(), NO_PARAMS)).status).toBe(401);
+    expect((await get()).status).toBe(401);
     expect(mockList).not.toHaveBeenCalled();
   });
 
@@ -66,134 +67,70 @@ describe('GET /api/admin/audit (audit.read)', () => {
     ['a disabled administrator', { ...FAKE_PRINCIPAL_ADMIN, disabled: true }],
   ])('403 for %s', async (_l, principal) => {
     mockResolve.mockResolvedValue(principal);
-    expect((await GET(req(), NO_PARAMS)).status).toBe(403);
+    expect((await get()).status).toBe(403);
     expect(mockList).not.toHaveBeenCalled();
   });
 
-  it('a reader gets rows, the cursor, and the IP address', async () => {
-    const res = await GET(req('?limit=20'), NO_PARAMS);
-    expect(res.status).toBe(200);
+  it('returns whitelisted fields only (no user agent, unit or unknown column), the cursor and no-store', async () => {
+    mockList.mockResolvedValue({ rows: [{ ...row(), clientEventId: 'x', extra: 'x' } as AuditEventRow], nextCursor: '5' });
+    const res = await get('?limit=20');
     expect(res.headers.get('cache-control')).toBe('no-store');
     const body = await res.json();
     expect(body.nextCursor).toBe('5');
-    expect(body.events[0]).toMatchObject({
-      id: '5',
-      occurredAt: '2026-10-05T09:00:00.000Z',
-      eventType: 'export.download',
-      entityId: ENTITY,
-      ipAddress: '10.0.0.1',
-    });
-    expect(body.events[0]).not.toHaveProperty('userAgent');
-    expect(body.events[0]).not.toHaveProperty('actorOrgUnitUuid');
+    expect(body.events[0]).toMatchObject({ id: '5', occurredAt: '2026-10-05T09:00:00.000Z', entityId: ENTITY, ipAddress: '10.0.0.1' });
+    for (const hidden of ['userAgent', 'actorOrgUnitUuid', 'clientEventId', 'extra']) expect(body.events[0]).not.toHaveProperty(hidden);
     expect(mockList).toHaveBeenCalledWith(expect.objectContaining({ limit: 20 }));
   });
 
-  it('attaches the change note of a central template event, read from the changelog', async () => {
-    const TEMPLATE = '33333333-3333-4333-8333-333333333333';
-    mockList.mockResolvedValue({
-      rows: [
-        row({ id: '8', eventType: 'central_template.update', entityType: 'central_template', entityId: TEMPLATE, details: { version: 3, changedFields: ['prompt'] } }),
-        row({ id: '7' }),
-      ],
-      nextCursor: null,
-    });
-    vi.mocked(pool.query).mockResolvedValueOnce({
-      rows: [{ template_id: TEMPLATE, version: 3, change_note: 'Tonen er gjort mere formel efter ønske fra afdelingen.', template_name: 'Referat' }],
-    } as never);
-    const events = (await (await GET(req(), NO_PARAMS)).json()).events;
-    expect(events[0]).toMatchObject({ id: '8', changeNote: 'Tonen er gjort mere formel efter ønske fra afdelingen.', templateName: 'Referat' });
+  it('attaches the change note read from the changelog, and still returns the log when that lookup fails', async () => {
+    mockList.mockResolvedValue({ rows: [templateRow, row({ id: '7' })], nextCursor: null });
+    vi.mocked(pool.query).mockResolvedValueOnce({ rows: [{ template_id: TEMPLATE, version: 3, change_note: 'Mere formel tone.', template_name: 'Referat' }] } as never);
+    const events = (await (await get()).json()).events;
+    expect(events[0]).toMatchObject({ id: '8', changeNote: 'Mere formel tone.', templateName: 'Referat' });
     expect('changeNote' in events[1]).toBe(false);
-  });
 
-  it('still returns the log when the changelog lookup fails', async () => {
-    mockList.mockResolvedValue({
-      rows: [row({ id: '8', eventType: 'central_template.create', entityId: ENTITY, details: { version: 1, targetCount: 1 } })],
-      nextCursor: null,
-    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(pool.query).mockRejectedValueOnce(new Error('boom'));
-    const res = await GET(req(), NO_PARAMS);
+    const res = await get();
     expect(res.status).toBe(200);
     expect('changeNote' in (await res.json()).events[0]).toBe(false);
   });
 
-  it('returns only whitelisted fields (a new column does not leak by accident)', async () => {
-    mockList.mockResolvedValue({ rows: [{ ...row(), clientEventId: 'secret-ish', extra: 'x' } as AuditEventRow], nextCursor: null });
-    const event = (await (await GET(req(), NO_PARAMS)).json()).events[0];
-    expect(event).not.toHaveProperty('clientEventId');
-    expect(event).not.toHaveProperty('extra');
-  });
-
-  it('passes validated filters to the query', async () => {
-    await GET(
-      req(
-        `?eventType=meeting.delete&eventType=meeting.recording_start&outcome=denied&source=client&actorUserId=u9&entityId=${ENTITY}` +
-          `&from=2026-10-01T00:00:00.000Z&to=2026-10-05T23:59:59.999Z&cursor=100`,
-      ),
-      NO_PARAMS,
+  it('passes validated filters, a trimmed name search and the cursor to the query', async () => {
+    await get(
+      `?eventType=meeting.delete&eventType=meeting.recording_start&outcome=denied&source=client&actorUserId=u9&entityId=${ENTITY}` +
+        `&from=2026-10-01T00:00:00.000Z&to=2026-10-05T23:59:59.999Z&cursor=100&q=${encodeURIComponent('  Mette %_ Æ  ')}`,
     );
-    const call = mockList.mock.calls[0][0];
-    expect(call.cursor).toBe('100');
-    expect(call.filters).toEqual({
-      eventTypes: ['meeting.delete', 'meeting.recording_start'],
-      actorUserId: 'u9',
-      entityId: ENTITY,
-      outcome: 'denied',
-      source: 'client',
-      from: new Date('2026-10-01T00:00:00.000Z'),
-      to: new Date('2026-10-05T23:59:59.999Z'),
+    expect(mockList.mock.calls[0][0]).toMatchObject({
+      cursor: '100',
+      filters: {
+        eventTypes: ['meeting.delete', 'meeting.recording_start'],
+        actorUserId: 'u9',
+        entityId: ENTITY,
+        outcome: 'denied',
+        source: 'client',
+        q: 'Mette %_ Æ',
+        from: new Date('2026-10-01T00:00:00.000Z'),
+        to: new Date('2026-10-05T23:59:59.999Z'),
+      },
     });
-  });
-
-  it('passes a trimmed name search as q', async () => {
-    await GET(req(`?q=${encodeURIComponent('  Mette %_ Æ  ')}&actorUserId=u9`), NO_PARAMS);
-    const call = mockList.mock.calls[0][0];
-    expect(call.filters).toMatchObject({ q: 'Mette %_ Æ', actorUserId: 'u9' });
+    expect((await get(`?q=${'x'.repeat(100)}`)).status).toBe(200);
   });
 
   it.each([
-    '?q=',
-    '?q=%20%20',
-    `?q=${'x'.repeat(101)}`,
-    '?q=a%00b',
-    '?q=a%0Ab',
-    '?q=a&q=b',
+    ...['?q=', '?q=%20%20', `?q=${'x'.repeat(101)}`, '?q=a%00b', '?q=a&q=b', '?limit=0', '?limit=101', '?cursor=-1'],
+    ...['?outcome=bogus', '?source=bogus', '?eventType=not.an.event', '?eventType=toString', '?entityId=nope'],
+    ...['?actorUserId=has%20space', '?from=yesterday', '?to=2026-10-05', '?outcome=success&outcome=denied', '?foo=1'],
   ])('400 for %s', async (qs) => {
-    expect((await GET(req(qs), NO_PARAMS)).status).toBe(400);
-    expect(mockList).not.toHaveBeenCalled();
-  });
-
-  it('accepts a 100 character name search', async () => {
-    expect((await GET(req(`?q=${'x'.repeat(100)}`), NO_PARAMS)).status).toBe(200);
-  });
-
-  it.each([
-    '?limit=0',
-    '?limit=101',
-    '?limit=abc',
-    '?cursor=abc',
-    '?cursor=-1',
-    '?outcome=bogus',
-    '?source=bogus',
-    '?eventType=not.an.event',
-    '?eventType=toString',
-    '?entityId=nope',
-    '?actorUserId=has%20space',
-    '?from=yesterday',
-    '?to=2026-10-05',
-    '?outcome=success&outcome=denied',
-    '?foo=1',
-  ])('400 for %s', async (qs) => {
-    const res = await GET(req(qs), NO_PARAMS);
-    expect(res.status).toBe(400);
+    expect((await get(qs)).status).toBe(400);
     expect(mockList).not.toHaveBeenCalled();
   });
 
   it('a failing query is a JSON 500 that does not leak the error', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     mockList.mockRejectedValue(new Error('relation "audit_events" does not exist'));
-    const res = await GET(req(), NO_PARAMS);
+    const res = await get();
     expect(res.status).toBe(500);
     expect(JSON.stringify(await res.json())).not.toContain('audit_events');
-    spy.mockRestore();
   });
 });

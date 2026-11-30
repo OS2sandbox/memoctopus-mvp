@@ -1,8 +1,5 @@
-// Read side of public.audit_events: the admin viewer and the CSV export. All SQL is parameterised; the only interpolated text is the
-// table name, which is a trusted constant (overridden only by the Postgres test
-// lane, which runs in a throwaway schema, like scope.ts's orgUnitsTable).
-//
-// Only admin holds audit.read, and there is no per-unit view, so whoever reaches this sees every row.
+// Read side of public.audit_events (viewer and CSV export). All SQL is parameterised; only the
+// trusted table name is interpolated. There is no per-unit view: a reader sees every row.
 import { pool } from '@/lib/db';
 import { EVENT_TYPES } from './events';
 import type { EventOutcome, EventSource } from './events/types';
@@ -11,7 +8,6 @@ import { TABLE_RE } from './record';
 
 const DEFAULT_PAGE_SIZE = 50;
 export const MAX_PAGE_SIZE = 100;
-/** Rows per round trip when exporting; the export itself is capped by the caller. */
 const EXPORT_BATCH = 500;
 
 const ID_RE = /^\d{1,18}$/;
@@ -34,10 +30,7 @@ function checkedTable(env: AuditQueryEnv): string {
 export interface AuditFilters {
   eventTypes?: string[];
   actorUserId?: string;
-  /**
-   * Name search: a case-insensitive substring of the actor's name snapshot (actor_name, as written
-   * when the event happened), or an exact actor_user_id. It only narrows.
-   */
+  /** A case-insensitive substring of the actor's name snapshot, or an exact actor_user_id. */
   q?: string;
   /** Matches the primary or the secondary entity. */
   entityId?: string;
@@ -69,8 +62,7 @@ export interface AuditEventRow {
   clientOccurredAt: Date | null;
 }
 
-// An explicit column list (never SELECT *): a column added later does not
-// silently start flowing to the viewer.
+// Never SELECT *: a column added later must not flow to the viewer silently.
 const COLUMNS = `id, occurred_at, source, event_type, outcome, actor_user_id, actor_name, actor_org_unit_uuid,
   entity_type, entity_id, secondary_entity_type, secondary_entity_id, ip_address, user_agent, request_id,
   details, client_occurred_at`;
@@ -150,10 +142,7 @@ function buildWhere(filters: AuditFilters, cursor: string | undefined, params: u
     params.push(likeContains(filters.q), filters.q);
     where.push(`(actor_name ILIKE $${params.length - 1} OR actor_user_id = $${params.length})`);
   }
-  // Rows of a type this build does not know (written by a newer or older release) are NOT hidden:
-  // the viewer and the export show them as "Ukendt hændelsestype (<kode>)", so a rolling deploy
-  // or a rollback never makes log rows vanish. The one exception is the removed, unreleased
-  // access.* events, which stay hidden (they stay in the table).
+  // Unknown types (another release wrote them) are shown, never hidden; only the removed access.* ones are.
   add((p) => `(event_type = ANY(${p}::text[]) OR event_type NOT LIKE 'access.%')`, EVENT_TYPES);
   return where;
 }
@@ -184,10 +173,7 @@ export async function listAuditEvents(opts: ListOptions, env: AuditQueryEnv = de
   return selectPage(opts, clampLimit(opts.limit, MAX_PAGE_SIZE), env);
 }
 
-/**
- * Newest first, up to `maxRows`, fetched in batches. Used by the CSV export.
- * `truncated` is true when more rows matched than the cap allowed.
- */
+/** Newest first, up to `maxRows`, in batches (the CSV export); `truncated` when more rows matched. */
 export async function collectAuditEvents(
   opts: Omit<ListOptions, 'limit' | 'cursor'> & { maxRows: number },
   env: AuditQueryEnv = defaultEnv(),

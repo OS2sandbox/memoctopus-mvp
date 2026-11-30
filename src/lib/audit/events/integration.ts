@@ -1,10 +1,5 @@
-// Runs of an integration towards an external system: today the two Rollekatalog pulls
-// (user/organisation sync and the role/group catalogue refresh). The event says THAT a run
-// happened, how it was triggered, how it ended (a closed status and short code) and, for a run
-// that applied, how many rows each step touched. Counts only: never a name, a person, a role or
-// group identifier, a key or a URL, and not WHO got or lost which role (changes of rights are
-// deliberately not audited, only that the run happened). A run that found another run already
-// holding the lock changed nothing and is not recorded.
+// A Rollekatalog run: trigger, closed status and code, and COUNTS only; never a name, person, role,
+// key or URL, and not who got or lost which role.
 import { z } from 'zod';
 import { SYNC_COUNT_KEYS } from '@/lib/rollekatalog/types';
 import { count, code, defineEvent } from './types';
@@ -22,7 +17,6 @@ const counts = Object.fromEntries(INTEGRATION_COUNT_KEYS.map((k) => [k, count().
 
 export const integrationEvents = {
   'integration.sync_run': defineEvent({
-    // 'system' for the scheduled (cron) run, 'server' for an administrator's button.
     sources: ['system', 'server'],
     entityType: null,
     entityIdRequired: false,
@@ -30,9 +24,7 @@ export const integrationEvents = {
       .object({
         kind: z.enum(['org_sync', 'role_catalogue']),
         trigger: z.enum(['cron', 'manual']),
-        // aborted = a safety guard (empty response, removal threshold) stopped it before any write.
         status: z.enum(['success', 'aborted', 'error']),
-        // The closed short code of an aborted or failed run (empty_response, removal_threshold, timeout, ...).
         code: code().optional(),
         ...counts,
       })

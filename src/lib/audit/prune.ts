@@ -1,7 +1,5 @@
-// Retention pruner: the ONLY code allowed to delete audit rows. The immutability
-// trigger refuses DELETE unless the transaction ran
-// set_config('audit.allow_prune', 'on', true) (transaction-local, so it cannot
-// leak to a pooled connection's next use). Batches keep each transaction short.
+// Retention pruner, the ONLY code that deletes audit rows: the trigger allows DELETE only in a
+// transaction that set the transaction-local audit.allow_prune flag. Batches keep transactions short.
 import { defaultRunner, type SqlRunner } from '@/lib/authz/pg-runner';
 import { recordEvent, TABLE_RE } from './record';
 
@@ -20,11 +18,7 @@ interface PruneOptions {
   emitEvent?: boolean;
 }
 
-/**
- * Deletes audit rows older than the cutoff and returns how many. Records one
- * `audit.prune` system event when something was deleted (also when a later batch fails), so callers (the cron
- * route) must not record it again.
- */
+/** Deletes rows older than the cutoff; records the one audit.prune event itself (also when a later batch fails). */
 export async function pruneAuditEvents(opts: PruneOptions): Promise<number> {
   const { olderThanDays } = opts;
   if (!Number.isSafeInteger(olderThanDays) || olderThanDays < 1) {
@@ -54,7 +48,6 @@ export async function pruneAuditEvents(opts: PruneOptions): Promise<number> {
       if (deleted < batchSize) break;
     }
   } finally {
-    // Earlier batches are already committed: a later failure must still leave the audit row for what is gone.
     if (total > 0 && opts.emitEvent !== false) {
       await recordEvent({
         type: 'audit.prune',

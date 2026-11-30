@@ -20,8 +20,7 @@ export const GET = withAuthz('admin/audit/export GET', 'audit.export', async (re
     maxRows: AUDIT_EXPORT_MAX_ROWS,
   });
 
-  // The change notes (the reason for a template change) are looked up at read time and belong in the
-  // file. An export that cannot get them is refused rather than handed out with silent gaps.
+  // An export without its change notes would have silent gaps: refused.
   let notes;
   try {
     notes = await changeNotesFor(rows);
@@ -30,9 +29,7 @@ export const GET = withAuthz('admin/audit/export GET', 'audit.export', async (re
     return NextResponse.json({ error: 'Eksporten kunne ikke hente ændringsbeskrivelserne og er derfor afvist' }, { status: 500 });
   }
 
-  // The export is recorded BEFORE the file leaves. If that record cannot be
-  // written the export is refused: handing out the log without a trace of it
-  // would defeat the point of the log.
+  // Recorded BEFORE the file leaves; an export that cannot be recorded is refused.
   const recorded = await recordServerEvent(req, {
     type: 'audit.export',
     actorUserId: session.user.id,

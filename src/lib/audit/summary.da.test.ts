@@ -86,6 +86,64 @@ const CASES: Record<EventType, [SummarisableEvent, string]> = {
   'audit.prune': [ev('audit.prune', { source: 'system', actorUserId: null, actorName: null, details: { deletedCount: 1, olderThanDays: 365 } }), 'Systemet slettede 1 logpost ældre end 365 dage'],
 };
 
+const sys = { source: 'system', actorUserId: null, actorName: null } as const;
+const denied = (reason: string) => ev('authz.denied', { outcome: 'denied', details: { required: 'template.manage', reason } });
+const run = (details: Record<string, unknown>, over: Partial<SummarisableEvent> = {}) => ev('integration.sync_run', { ...sys, details, ...over });
+
+// Variants beyond the one sentence per type above: details, outcomes, unknown values and fallbacks.
+const VARIANTS: Array<[SummarisableEvent, string]> = [
+  [ev('auth.login', { details: { method: 'saml', provider: 'kommune' } }), `${NAME} loggede ind via single sign-on (SAML)`],
+  [ev('auth.login', { details: { method: 'oidc', provider: 'kommune' } }), `${NAME} loggede ind via single sign-on`],
+  [ev('auth.login', { details: { method: 'microsoft', provider: 'kommune' } }), `${NAME} loggede ind med Microsoft`],
+  [ev('auth.login', { actorName: null }), 'Ukendt bruger loggede ind'],
+  [ev('auth.login', { actorName: '  ', actorUserId: null, source: 'system' }), 'Systemet loggede ind'],
+  [ev('audit.prune', { ...sys, details: { deletedCount: 3, olderThanDays: 30 } }), 'Systemet slettede 3 logposter ældre end 30 dage'],
+  [ev('central_template.update', { details: {} }), `${NAME} ændrede en central skabelon`],
+  [ev('central_template.create', { templateName: null }), `${NAME} oprettede en central skabelon`],
+  [ev('minutes.generate', { outcome: 'error', details: {} }), `${NAME} kunne ikke generere et referat`],
+  [ev('export.download', { outcome: 'error', details: { format: 'docx' } }), `${NAME} kunne ikke hente en eksport (docx)`],
+  [ev('minutes.generate', { details: { templateSource: 'central', templateVersion: 2 } }), `${NAME} genererede et referat med en central skabelon (version 2)`],
+  [ev('minutes.generate', { details: { templateSource: 'none', userInstruction: true } }), `${NAME} genererede et referat og en ekstra instruktion`],
+  // A personal template is never named, even if a name is passed.
+  [ev('template.update', { templateName: 'Hemmeligt navn' }), `${NAME} ændrede en skabelon`],
+  [ev('audit.export', { details: { rowCount: 1, format: 'csv', truncated: true } }), `${NAME} eksporterede loggen (1 række, afkortet)`],
+  // Free text or unknown values in details are never repeated.
+  [ev('authz.denied', { details: { required: 'EVIL<script>', reason: 'x' } }), `${NAME} fik adgang nægtet`],
+  [ev('auth.login_failed', { details: { reason: 'free text here' } }), 'Mislykket login-forsøg'],
+  [ev('auth.login_failed', { ...sys, outcome: 'error', details: { reason: 'burst_summary', droppedCount: 140 } }), '140 yderligere mislykkede login-forsøg fra samme adresse blev ikke registreret enkeltvis'],
+  [ev('meeting.audio_delete', { source: 'client', details: { trigger: 'auto_generate' } }), `${NAME} slettede lyden fra et møde (automatisk efter referatet blev genereret)`],
+  [ev('meeting.delete', { source: 'client', details: { trigger: 'auto_pagehide' } }), `${NAME} slettede et møde med transskription, referatversioner og lyd (automatisk, da fanen blev lukket)`],
+  [ev('meeting.delete', { source: 'client', details: { trigger: 'user' } }), `${NAME} slettede et møde med transskription, referatversioner og lyd`],
+  [ev('meeting.recording_start', { source: 'client', outcome: 'error' }), `${NAME} startede en optagelse (handlingen mislykkedes)`],
+  [ev('legacy.thing'), `${NAME}: Ukendt hændelsestype (legacy.thing)`],
+  [ev('audio.upload', { details: { channel: 'live', bytes: 5 } }), `${NAME} uploadede lyd fra en live optagelse til transskribering`],
+  [ev('audio.upload', { details: { channel: 'batch', bytes: 5 } }), `${NAME} uploadede en optagelse til transskribering`],
+  [ev('audio.upload', { outcome: 'error', details: { channel: 'upload', bytes: 5 } }), `${NAME} kunne ikke uploade en lydfil til transskribering`],
+  [ev('meeting.metadata_edit', { details: { field: 'recorded_at' } }), `${NAME} ændrede datoen for et møde`],
+  [ev('meeting.metadata_edit', { details: { field: 'participants', count: 3 } }), `${NAME} ændrede deltagerne på et møde (3 deltagere)`],
+  [ev('meeting.metadata_edit', { details: { field: 'speakers', count: 1 } }), `${NAME} ændrede talerne på et møde (1 taler)`],
+  [ev('meeting.metadata_edit', { details: { field: 'speakers' } }), `${NAME} ændrede talerne på et møde`],
+  [ev('meeting.minutes_version', { details: { versionNumber: 2, action: 'restore' } }), `${NAME} gendannede version 2 af referatet`],
+  [ev('meeting.minutes_version', { details: { versionNumber: 2, action: 'generate' } }), `${NAME} genererede en ny version af referatet (version 2)`],
+  // A row with a removed action falls back to a generic sentence.
+  [ev('meeting.minutes_version', { details: { versionNumber: 2, action: 'activate' } }), `${NAME} ændrede en version af et referat (version 2)`],
+  [ev('teams.stash_delete', { details: { trigger: 'handoff' } }), 'Serveren slettede sin kopi af en Teams-transskription, efter at den var hentet'],
+  [ev('teams.stash_delete', { source: 'system', outcome: 'error', details: { trigger: 'ttl' } }), 'Serveren kunne ikke slette sin kopi af en Teams-transskription'],
+  [ev('teams.artifacts_fetch', { details: { trigger: 'manual', result: 'ready', transcript: true, recording: false } }), `${NAME} hentede transskription fra Teams`],
+  [ev('teams.artifacts_fetch', { ...sys, outcome: 'error', details: { trigger: 'poller', result: 'failed', transcript: false, recording: false, code: 'http_502' } }), 'Systemet kunne ikke hente transskription fra Teams'],
+  [ev('teams.meeting_register', { details: { armed: false, isOrganizer: false, armResult: 'not_organizer' } }), `${NAME} tilmeldte et Teams-møde til automatisk referat som deltager (mødets indstillinger er ikke ændret)`],
+  [ev('teams.meeting_register', { outcome: 'error', details: { code: 'forbidden' } }), `${NAME} kunne ikke tilmelde et Teams-møde til automatisk referat`],
+  [ev('teams.meeting_unregister', { outcome: 'error', details: { disarmed: false, code: 'unavailable' } }), `${NAME} afmeldte et Teams-møde, men mødets indstillinger i Teams kunne ikke føres tilbage`],
+  [ev('teams.recording_delete', { ...sys, details: { status: 'recycled' } }), 'Systemet flyttede en Teams-optagelse til papirkurven i OneDrive, fordi organisationen ikke tillader permanent sletning'],
+  [ev('teams.recording_delete', { ...sys, outcome: 'error', details: { status: 'failed' } }), 'Systemet kunne ikke slette en Teams-optagelse fra OneDrive'],
+  [run({ kind: 'role_catalogue', trigger: 'manual', status: 'success' }, { source: 'server', actorUserId: 'u1', actorName: NAME }), `${NAME} opdaterede rolle- og gruppekataloget fra Rollekatalog`],
+  [run({ kind: 'org_sync', trigger: 'cron', status: 'aborted', code: 'removal_threshold' }, { outcome: 'error' }), 'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men en sikkerhedsgrænse stoppede kørslen'],
+  [run({ kind: 'org_sync', trigger: 'cron', status: 'error', code: 'timeout' }, { outcome: 'error' }), 'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men kørslen fejlede'],
+  // Refused central template writes say what was refused, by closed reason.
+  [denied('out_of_scope'), `${NAME} fik afvist en ændring af en central skabelon uden for sit område`],
+  [denied('missing_capability'), `${NAME} fik adgang nægtet til »Administrere egne centrale skabeloner«`],
+];
+
 describe('summariseEvent', () => {
   it.each(EVENT_TYPES)('has a sentence for %s', (type) => {
     const [event, expected] = CASES[type];
@@ -96,164 +154,13 @@ describe('summariseEvent', () => {
     expect(Object.keys(CASES).sort()).toEqual([...EVENT_TYPES].sort());
   });
 
-  it('says how a person logged in, SAML included', () => {
-    const login = (method: string) => summariseEvent(ev('auth.login', { details: { method, provider: 'kommune' } }));
-    expect(login('saml')).toBe(`${NAME} loggede ind via single sign-on (SAML)`);
-    expect(login('oidc')).toBe(`${NAME} loggede ind via single sign-on`);
-    expect(login('microsoft')).toBe(`${NAME} loggede ind med Microsoft`);
+  it.each(VARIANTS.map(([e, s]) => [e.eventType, s, e] as const))('%s: %s', (_type, expected, event) => {
+    expect(summariseEvent(event)).toBe(expected);
   });
 
-  it('names an unknown actor and the system', () => {
-    expect(summariseEvent(ev('auth.login', { actorName: null }))).toBe('Ukendt bruger loggede ind');
-    expect(summariseEvent(ev('auth.login', { actorName: '  ', actorUserId: null, source: 'system' }))).toBe('Systemet loggede ind');
-    expect(summariseEvent(ev('audit.prune', { actorName: null, actorUserId: null, source: 'system', details: { deletedCount: 3, olderThanDays: 30 } }))).toBe(
-      'Systemet slettede 3 logposter ældre end 30 dage',
-    );
-  });
-
-  it('handles a central template without a known name or version', () => {
-    expect(summariseEvent(ev('central_template.update', { details: {} }))).toBe(`${NAME} ændrede en central skabelon`);
-    expect(summariseEvent(ev('central_template.create', { templateName: null }))).toBe(`${NAME} oprettede en central skabelon`);
-  });
-
-  it('shows a failed minutes generation or export as failed', () => {
-    expect(summariseEvent(ev('minutes.generate', { outcome: 'error', details: {} }))).toBe(`${NAME} kunne ikke generere et referat`);
-    expect(summariseEvent(ev('export.download', { outcome: 'error', details: { format: 'docx' } }))).toBe(`${NAME} kunne ikke hente en eksport (docx)`);
-  });
-
-  it('mentions the central template of generated minutes', () => {
-    expect(summariseEvent(ev('minutes.generate', { details: { templateSource: 'central', templateVersion: 2 } }))).toBe(
-      `${NAME} genererede et referat med en central skabelon (version 2)`,
-    );
-  });
-
-  it('does not name a template for non-central events, even if one is passed', () => {
-    expect(summariseEvent(ev('template.update', { templateName: 'Hemmeligt navn' }))).not.toContain('Hemmeligt');
-  });
-
-  it('shows a truncated export and singular counts', () => {
-    expect(summariseEvent(ev('audit.export', { details: { rowCount: 1, format: 'csv', truncated: true } }))).toBe(`${NAME} eksporterede loggen (1 række, afkortet)`);
-  });
-
-  it('never repeats free text or unknown values from details', () => {
-    const s = summariseEvent(ev('authz.denied', { details: { required: 'EVIL<script>', reason: 'x' } }));
-    expect(s).toBe(`${NAME} fik adgang nægtet`);
-    expect(summariseEvent(ev('auth.login_failed', { details: { reason: 'free text here' } }))).toBe('Mislykket login-forsøg');
-  });
-
-  it('says when the app deleted something on its own, and when a version was restored', () => {
-    expect(summariseEvent(ev('meeting.audio_delete', { source: 'client', details: { trigger: 'auto_generate' } }))).toBe(
-      `${NAME} slettede lyden fra et møde (automatisk efter referatet blev genereret)`,
-    );
-    expect(summariseEvent(ev('meeting.delete', { source: 'client', details: { trigger: 'auto_pagehide' } }))).toBe(
-      `${NAME} slettede et møde med transskription, referatversioner og lyd (automatisk, da fanen blev lukket)`,
-    );
-    expect(summariseEvent(ev('meeting.delete', { source: 'client', details: { trigger: 'user' } }))).not.toContain('automatisk');
-    expect(summariseEvent(ev('meeting.minutes_version', { details: { versionNumber: 2, action: 'restore' } }))).toBe(
-      `${NAME} gendannede version 2 af referatet`,
-    );
-    // A browser-reported action that failed says so (a local write or the microphone failed).
-    expect(summariseEvent(ev('meeting.recording_start', { source: 'client', outcome: 'error' }))).toBe(
-      `${NAME} startede en optagelse (handlingen mislykkedes)`,
-    );
-  });
-
-  it('mentions an extra instruction without ever quoting it, and a burst of failed logins', () => {
-    expect(summariseEvent(ev('minutes.generate', { details: { templateSource: 'none', userInstruction: true } }))).toBe(
-      `${NAME} genererede et referat og en ekstra instruktion`,
-    );
-    expect(
-      summariseEvent(ev('auth.login_failed', { outcome: 'error', actorUserId: null, actorName: null, details: { reason: 'burst_summary', droppedCount: 140 } })),
-    ).toBe('140 yderligere mislykkede login-forsøg fra samme adresse blev ikke registreret enkeltvis');
-  });
-
-  it('falls back to the stored label for a legacy type', () => {
-    expect(summariseEvent(ev('legacy.thing'))).toBe(`${NAME}: Ukendt hændelsestype (legacy.thing)`);
-  });
-
-  it('words each audio channel by what was sent and what for', () => {
-    const s = (channel: string, outcome = 'success') => summariseEvent(ev('audio.upload', { outcome, details: { channel, bytes: 5 } }));
-    expect(s('live')).toBe(`${NAME} uploadede lyd fra en live optagelse til transskribering`);
-    expect(s('batch')).toBe(`${NAME} uploadede en optagelse til transskribering`);
-    expect(s('upload', 'error')).toBe(`${NAME} kunne ikke uploade en lydfil til transskribering`);
-  });
-
-  it('words each metadata field, with a count for participants and speakers', () => {
-    const s = (details: Record<string, unknown>) => summariseEvent(ev('meeting.metadata_edit', { source: 'client', details }));
-    expect(s({ field: 'recorded_at' })).toBe(`${NAME} ændrede datoen for et møde`);
-    expect(s({ field: 'participants', count: 3 })).toBe(`${NAME} ændrede deltagerne på et møde (3 deltagere)`);
-    expect(s({ field: 'speakers', count: 1 })).toBe(`${NAME} ændrede talerne på et møde (1 taler)`);
-    expect(s({ field: 'speakers' })).toBe(`${NAME} ændrede talerne på et møde`);
-  });
-
-  it('words minutes_version actions, and a row with a removed action falls back to a generic sentence', () => {
-    const s = (action: string) => summariseEvent(ev('meeting.minutes_version', { source: 'client', details: { versionNumber: 2, action } }));
-    expect(s('restore')).toBe(`${NAME} gendannede version 2 af referatet`);
-    expect(s('generate')).toBe(`${NAME} genererede en ny version af referatet (version 2)`);
-    expect(s('activate')).toBe(`${NAME} ændrede en version af et referat (version 2)`);
-  });
-
-  it('words the Teams events by trigger, result and what the arm PATCH came to', () => {
-    const sys = { source: 'system', actorUserId: null, actorName: null };
-    expect(summariseEvent(ev('teams.stash_delete', { source: 'server', details: { trigger: 'handoff' } }))).toBe(
-      'Serveren slettede sin kopi af en Teams-transskription, efter at den var hentet',
-    );
-    expect(summariseEvent(ev('teams.artifacts_fetch', { source: 'server', details: { trigger: 'manual', result: 'ready', transcript: true, recording: false } }))).toBe(
-      `${NAME} hentede transskription fra Teams`,
-    );
-    expect(summariseEvent(ev('teams.artifacts_fetch', { ...sys, outcome: 'error', details: { trigger: 'poller', result: 'failed', transcript: false, recording: false, code: 'http_502' } }))).toBe(
-      'Systemet kunne ikke hente transskription fra Teams',
-    );
-    expect(summariseEvent(ev('teams.meeting_register', { details: { armed: false, isOrganizer: false, armResult: 'not_organizer' } }))).toBe(
-      `${NAME} tilmeldte et Teams-møde til automatisk referat som deltager (mødets indstillinger er ikke ændret)`,
-    );
-    expect(summariseEvent(ev('teams.meeting_register', { outcome: 'error', details: { code: 'forbidden' } }))).toBe(
-      `${NAME} kunne ikke tilmelde et Teams-møde til automatisk referat`,
-    );
-    expect(summariseEvent(ev('teams.meeting_unregister', { outcome: 'error', details: { disarmed: false, code: 'unavailable' } }))).toBe(
-      `${NAME} afmeldte et Teams-møde, men mødets indstillinger i Teams kunne ikke føres tilbage`,
-    );
-    expect(summariseEvent(ev('teams.recording_delete', { ...sys, details: { status: 'recycled' } }))).toContain('papirkurven');
+  it('words the other refused central template writes', () => {
+    expect(summariseEvent(denied('version_conflict'))).toContain('ændret af en anden');
+    expect(summariseEvent(denied('principal_targets_need_claims'))).toContain('rollerne ikke kommer fra login');
     expect(summariseEvent(ev('teams.recording_delete', { ...sys, details: { status: 'not_found' } }))).toContain('slettede intet');
-  });
-});
-
-describe('summariseEvent: integration.sync_run and failed Teams deletions', () => {
-  const run = (details: Record<string, unknown>, over: Partial<SummarisableEvent> = {}) =>
-    summariseEvent(ev('integration.sync_run', { source: 'system', actorUserId: null, actorName: null, details, ...over }));
-
-  it('names the administrator for a manual run and says when a guard stopped or the run failed', () => {
-    expect(run({ kind: 'role_catalogue', trigger: 'manual', status: 'success' }, { source: 'server', actorUserId: 'u1', actorName: NAME })).toBe(
-      `${NAME} opdaterede rolle- og gruppekataloget fra Rollekatalog`,
-    );
-    expect(run({ kind: 'org_sync', trigger: 'cron', status: 'aborted', code: 'removal_threshold' }, { outcome: 'error' })).toBe(
-      'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men en sikkerhedsgrænse stoppede kørslen',
-    );
-    expect(run({ kind: 'org_sync', trigger: 'cron', status: 'error', code: 'timeout' }, { outcome: 'error' })).toBe(
-      'Systemet forsøgte at opdatere brugere og organisation fra Rollekatalog, men kørslen fejlede',
-    );
-  });
-
-  it('a failed deletion of the server-held Teams transcript, or of the recording in OneDrive, says so', () => {
-    expect(summariseEvent(ev('teams.stash_delete', { source: 'system', outcome: 'error', details: { trigger: 'ttl' } }))).toBe(
-      'Serveren kunne ikke slette sin kopi af en Teams-transskription',
-    );
-    expect(summariseEvent(ev('teams.recording_delete', { source: 'system', outcome: 'error', details: { status: 'failed' } }))).toBe(
-      'Systemet kunne ikke slette en Teams-optagelse fra OneDrive',
-    );
-  });
-});
-
-describe('summariseEvent: refused central template writes', () => {
-  const denied = (reason: string) => summariseEvent(ev('authz.denied', { outcome: 'denied', details: { required: 'template.manage', reason } }));
-
-  it('says what was refused, by closed reason', () => {
-    expect(denied('out_of_scope')).toBe(`${NAME} fik afvist en ændring af en central skabelon uden for sit område`);
-    expect(denied('version_conflict')).toContain('ændret af en anden');
-    expect(denied('principal_targets_need_claims')).toContain('rollerne ikke kommer fra login');
-  });
-
-  it('falls back to the capability sentence for any other reason', () => {
-    expect(denied('missing_capability')).toMatch(/^Mette Eksempelsen fik adgang nægtet/);
   });
 });

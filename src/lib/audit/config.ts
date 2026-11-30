@@ -1,7 +1,4 @@
-// Audit settings. Read from process.env at CALL time (same idiom as
-// src/lib/authz/config.ts) so an operator can change .env and restart without an
-// image rebuild. Never NEXT_PUBLIC_*. Bad values fall back to the safe default
-// instead of throwing: a typo must not take the app (or the audit trail) down.
+// Audit settings, read at call time. A bad value falls back to the safe default instead of throwing.
 
 function clean(name: string): string {
   return (process.env[name] ?? '').trim();
@@ -28,11 +25,8 @@ const DEFAULT_AUDIT_RETENTION_DAYS = 365;
 const RETENTION_OPT_OUT = new Set(['0', 'off', 'false', 'never', 'forever']);
 
 /**
- * Retention in whole days. Unset or empty => 365 (the audit log holds IP, user agent and a
- * name snapshot, so it is not kept forever by default). A positive integer => that many days.
- * `0`, `off`, `false`, `never` or `forever` (any case) is the explicit opt-out => null (keep
- * forever). Any other value is treated as a typo and falls back to the default: an invalid
- * value must fail toward minimal retention, never toward keeping everything.
+ * Retention in whole days, default 365. Only the explicit opt-out (0, off, false, never, forever) keeps
+ * the log forever (null); a typo falls back to the default, never toward keeping everything.
  */
 export function auditRetentionDays(): number | null {
   const v = clean('AUDIT_RETENTION_DAYS').toLowerCase();
@@ -45,12 +39,7 @@ export function auditRetentionDays(): number | null {
 
 const DEFAULT_CLIENT_EVENTS_DAILY_CAP = 20000;
 
-/**
- * Most client-reported (source = 'client') events stored per user per rolling 24 h. Default 20000
- * (a runaway-client guard, well above normal use: views, edits and recording steps are all
- * reported); unset, 0 or invalid => default (the cap cannot be switched off by a typo).
- * Events refused by the cap are counted in the ingest response and warned about, never silent.
- */
+/** Client events stored per user per rolling 24 h; default 20000, and a typo or 0 cannot switch it off. */
 export function auditClientEventsDailyCap(): number {
   const v = clean('AUDIT_CLIENT_EVENTS_DAILY_CAP');
   if (!/^\d+$/.test(v)) return DEFAULT_CLIENT_EVENTS_DAILY_CAP;

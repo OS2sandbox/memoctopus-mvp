@@ -1,7 +1,4 @@
-// Shared building blocks for the closed event catalogue. A details schema may
-// only use these primitives (enums, numbers, booleans, uuids, short codes), so
-// free text cannot be expressed. record.ts enforces the same rules again on the
-// parsed value as defence in depth.
+// Building blocks of the catalogue: free text cannot be expressed (record.ts re-checks the parsed value).
 import { z } from 'zod';
 
 /** What every string in `details` must look like: no whitespace, so prose cannot pass. */

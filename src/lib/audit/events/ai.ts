@@ -1,10 +1,5 @@
-// What a person asked the server to do with a meeting: audio.upload (audio sent
-// for transcription by the browser), minutes.generate and
-// export.download. Pipeline steps (transcription, diarization, chapters,
-// clarifications) are NOT audited as such: the upload is the action, the steps
-// behind it are not. Counts, sizes, durations and booleans only; never the text that
-// went in or came out, the instruction a person typed, a file name or an error
-// message (use outcomeCode).
+// What a person asked the server to do with a meeting. Pipeline steps are not events: the upload is.
+// Counts, sizes, durations and booleans only; never text, the typed instruction or an error message.
 import { z } from 'zod';
 import { amount, code, count, defineEvent } from './types';
 
@@ -17,16 +12,9 @@ const meetingRef = {
 };
 
 export const aiEvents = {
-  // Audio received by the server for transcription or speaker detection. `channel`:
-  // batch = a recording transcribed in batches, upload = a file upload,
-  // live = the audio of a live recording sent utterance by
-  // utterance (logged at most once per person and meeting per 5 minutes, with the
-  // size of that one utterance). Sending the same recording on to speaker detection is a
-  // pipeline step, not an upload.
+  // live = utterances of a live recording, logged at most once per person and meeting per 5 minutes.
   'audio.upload': defineEvent({
-    sources: ['server'],
-    entityType: 'meeting',
-    entityIdRequired: false,
+    ...meetingRef,
     details: z
       .object({
         channel: z.enum(['batch', 'upload', 'live']),
@@ -38,14 +26,12 @@ export const aiEvents = {
   }),
   'minutes.generate': defineEvent({
     ...meetingRef,
-    // The first type is the default when a caller names none (personal templates).
     secondaryEntityTypes: ['template', 'central_template'],
     details: z
       .object({
         templateSource: z.enum(['personal', 'default', 'none', 'central']),
-        // Which version of a central template produced the minutes; absent for other sources.
         templateVersion: count().min(1).optional(),
-        // Whether the person supplied an extra instruction. The text is never logged.
+        // Whether there was an extra instruction; never its text.
         userInstruction: z.boolean(),
         durationMs: amount(),
         segmentCount: count(),

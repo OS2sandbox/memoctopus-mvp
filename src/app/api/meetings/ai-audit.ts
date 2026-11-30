@@ -1,7 +1,4 @@
-// Shared by the minutes and export routes (the only AI/export routes that are audited):
-// emits their audit events without ever letting the audit write (or a bad id) affect
-// the user's request. Metadata only: the helpers here never see transcript text,
-// titles or error messages.
+// Audit helpers of the minutes and export routes: metadata only, and never able to affect the request.
 import type { AuditEventOf, EventType } from '@/lib/audit/events';
 import { noteDroppedEvents } from '@/lib/audit/dropped';
 import { recordServerEvent } from '@/lib/audit/record';
@@ -17,11 +14,8 @@ const NETWORK_CODES = new Set([
 ]);
 
 /**
- * A short code describing why an AI/STT call failed, from a CLOSED set: `http_<status>`
- * (numeric 100-599), `timeout`, `network` or `unknown`. It is derived from the error's
- * numeric status, code and class name only, and never forwards a string the upstream
- * error carries (an upstream server or a proxy can choose `code` and the message, and
- * those can echo prompt or transcript text).
+ * Why an AI/STT call failed, from a CLOSED set (`http_<status>`, `timeout`, `network`, `unknown`):
+ * never a string the upstream chose, which could echo prompt or transcript text.
  */
 export function outcomeCodeOf(err: unknown): 'timeout' | 'network' | 'unknown' | `http_${number}` {
   const { name, status, code } = describeError(err);
@@ -31,23 +25,12 @@ export function outcomeCodeOf(err: unknown): 'timeout' | 'network' | 'unknown' |
   return 'unknown';
 }
 
-/**
- * The minutes/export routes' name for recordServerEvent, which is best-effort and never throws.
- * Server-emitted events have no volume guard of their own: the route's own work (an LLM call, an
- * export) is far slower than any limit would be. A refusal BEFORE that work is the exception: it
- * costs nothing, so it goes through a throttle (emitTemplateDenied below).
- */
+/** recordServerEvent (best-effort). No volume guard: the route's own work is slower than any limit. */
 export function emitAudit<T extends EventType>(req: HeaderSource, event: AuditEventOf<T>): ReturnType<typeof recordServerEvent> {
   return recordServerEvent(req, event);
 }
 
-// ─── refused central template ────────────────────────────────────────────────
-
-/**
- * A refused central generation returns before any LLM call, so nothing slows a loop of them down.
- * The log keeps the first rows per person and window; the excess is counted and reported as an
- * audit.events_dropped row (reason rate_limit), so a flood is never silent and never unbounded.
- */
+/** A refused central generation costs nothing, so it is capped per person and minute; the excess is counted. */
 const templateDeniedThrottle = createThrottle({
   limit: 10,
   windowMs: 60_000,
@@ -56,22 +39,16 @@ const templateDeniedThrottle = createThrottle({
   onSummary: (actorUserId, dropped) => noteDroppedEvents(actorUserId, 'rate_limit', dropped),
 });
 
-/** minutes.generate with outcome denied (template_unavailable), capped per person and minute and counted beyond that. */
 export function emitTemplateDenied(req: HeaderSource, event: AuditEventOf<'minutes.generate'>): void | ReturnType<typeof recordServerEvent> {
   if (!event.actorUserId || !templateDeniedThrottle.allow(event.actorUserId)) return;
   return emitAudit(req, event);
 }
 
-// ─── live audio ──────────────────────────────────────────────────────────────
-
-/** One utterance is sent every few seconds while recording; the log gets one row per person and meeting per window. */
 const liveAudioThrottle = createThrottle({ limit: 1, windowMs: 5 * 60_000, maxKeys: 5_000, now: () => Date.now() });
 
 /**
- * audio.upload for the live recording path (channel 'live'), at most once per (person, meeting,
- * outcome) per 5 minutes: a long recording sends hundreds of utterances and a row for each would
- * bury the log. The row carries the size of THAT utterance. By design this is coalescing, not a
- * loss, so the skipped ones are not reported as dropped (no onSummary). Bounded: the oldest key is evicted.
+ * Live audio.upload at most once per (person, meeting, outcome) per 5 minutes, with the size of that
+ * utterance. Coalescing by design, not a loss, so the skipped ones are not counted as dropped.
  */
 export function emitLiveAudioUpload(
   req: HeaderSource,

@@ -1,7 +1,4 @@
-// Closed event catalogue: the only event types record() accepts. One file per
-// domain; this file only aggregates. Adding a NEW event type name is a change to
-// this contract (ask the audit owner); refining the details of an existing one is
-// the domain owner's call.
+// The closed event catalogue: the only event types record() accepts, one file per domain.
 import type { z } from 'zod';
 import { aiEvents } from './ai';
 import { auditEvents } from './audit';

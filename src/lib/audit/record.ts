@@ -1,15 +1,7 @@
-// The only writer of public.audit_events. Every event goes through the closed
-// catalogue (events/index.ts) and the central content guard below, so the log
-// holds activity METADATA only: opaque ids and short codes, never content.
-//
-// Two write modes:
-//   recordEvent(event, { tx })  inserts ON that transaction and THROWS on any
-//                               failure, so an admin change rolls back with its
-//                               audit row (admin changes: access-admin, bootstrap,
-//                               directory-match).
-//   recordEvent(event)          best-effort: awaited, NEVER throws into the
-//                               request. A failure drops the event and prints a
-//                               content-free warning (event type + error code).
+// The only writer of public.audit_events. Every event passes the closed catalogue
+// (events/index.ts) and the content guard below: opaque ids and short codes, never content.
+// recordEvent(event, { tx }) inserts on that transaction and THROWS, so the change rolls back
+// with its row; recordEvent(event) is best-effort and never throws (a content-free warning).
 import { isIP } from 'node:net';
 import { eq } from 'drizzle-orm';
 import { defaultRunner, type SqlQueryable } from '@/lib/authz/pg-runner';
@@ -56,11 +48,9 @@ const isScalar = (v: unknown): v is string | number | boolean | null =>
   v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 
 /**
- * The central content guard, applied to the PARSED details on top of the strict
- * per-event schema. Every string must be a whitespace-free short code (so prose
- * and transcript text cannot pass), arrays hold at most 32 scalars, there is no
- * nesting beyond one array level, and the serialised size is capped at 2 KB.
- * Returns an error code, or null when the details are acceptable.
+ * The central content guard on the parsed details, on top of the per-event schema: strings are
+ * whitespace-free short codes, arrays hold at most 32 scalars, one level deep, 2 KB in all.
+ * Returns an error code, or null.
  */
 export function checkDetailsShape(details: unknown): string | null {
   if (details === null || typeof details !== 'object' || Array.isArray(details)) return 'details_not_object';
@@ -125,7 +115,6 @@ export function validateEvent(input: AuditEventInput): ValidationResult {
   // The unique (actor, client_event_id) index and the 'selvrapporteret' label both assume a known actor.
   if (source === 'client' && !actorUserId) return { ok: false, code: 'actor_required' };
 
-  // Primary entity.
   let entityType: string | null = null;
   let entityId: string | null = null;
   if (def.entityType === null && !def.anyEntityType) {
@@ -149,7 +138,6 @@ export function validateEvent(input: AuditEventInput): ValidationResult {
     }
   }
 
-  // Secondary entity.
   let secondaryEntityType: string | null = null;
   let secondaryEntityId: string | null = null;
   if (raw.secondaryEntityId !== undefined || raw.secondaryEntityType !== undefined) {
@@ -164,7 +152,6 @@ export function validateEvent(input: AuditEventInput): ValidationResult {
     secondaryEntityType = t;
   }
 
-  // Client delivery fields.
   let clientEventId: string | null = null;
   let clientOccurredAt: Date | null = null;
   if (raw.clientEventId !== undefined) {
@@ -206,8 +193,6 @@ export function validateEvent(input: AuditEventInput): ValidationResult {
   };
 }
 
-// ─── Actor snapshot ────────────────────────────────────────────────────────
-
 interface ActorSnapshot {
   name: string | null;
   orgUnitUuid: string | null;
@@ -215,11 +200,7 @@ interface ActorSnapshot {
 
 const NO_ACTOR: ActorSnapshot = { name: null, orgUnitUuid: null };
 
-/**
- * Name and primary org unit of the actor, copied into the row so the log still
- * reads correctly after the user or unit changes. Primary = the member row
- * flagged is_primary, else the only unit when there is exactly one, else NULL.
- */
+/** Name and primary org unit (flagged is_primary, else the only one, else NULL), copied into the row. */
 async function actorSnapshot(userId: string | null): Promise<ActorSnapshot> {
   if (!userId) return NO_ACTOR;
   const found = await db
@@ -241,9 +222,7 @@ async function actorSnapshot(userId: string | null): Promise<ActorSnapshot> {
   return { name: row.name, orgUnitUuid: chosen ? chosen.orgUnitUuid : null };
 }
 
-/**
- * actorSnapshot that never throws: a snapshot is metadata, so losing it must not lose the event.
- */
+/** actorSnapshot that never throws: losing the snapshot must not lose the event. */
 export async function resolveActorSnapshot(userId: string | null): Promise<ActorSnapshot> {
   try {
     return await actorSnapshot(userId);
@@ -253,21 +232,12 @@ export async function resolveActorSnapshot(userId: string | null): Promise<Actor
   }
 }
 
-// ─── Writing ───────────────────────────────────────────────────────────────
-
 interface RecordOptions {
-  /**
-   * Insert on this transaction handle and THROW on failure (admin changes).
-   * Without it the write is best-effort and never throws.
-   */
+  /** Insert on this transaction and THROW on failure; without it the write is best-effort. */
   tx?: SqlQueryable;
   /** ip / user agent / request id; recordServerEvent fills it from the request. */
   context?: Partial<RequestContext>;
-  /**
-   * The actor's snapshot, resolved once by a caller that records several events of the SAME actor
-   * (the client-event ingest). It must come from resolveActorSnapshot(<this event's actorUserId>);
-   * without it each write looks the actor up itself.
-   */
+  /** resolveActorSnapshot(<this event's actor>), for a caller writing several events of one actor. */
   actor?: ActorSnapshot;
   /** Test lane only: schema-qualified table, so the same code can run in a throwaway schema. */
   table?: string;
@@ -298,25 +268,6 @@ function storedIp(ip: string | null | undefined): string | null {
   return ip;
 }
 
-const INSERT_COLUMNS = [
-  'source',
-  'event_type',
-  'outcome',
-  'actor_user_id',
-  'actor_name',
-  'actor_org_unit_uuid',
-  'entity_type',
-  'entity_id',
-  'secondary_entity_type',
-  'secondary_entity_id',
-  'ip_address',
-  'user_agent',
-  'request_id',
-  'details',
-  'client_event_id',
-  'client_occurred_at',
-] as const;
-
 async function write(input: AuditEventInput, opts: RecordOptions): Promise<RecordResult> {
   const result = validateEvent(input);
   if (!result.ok) throw new AuditWriteError(result.code);
@@ -329,7 +280,7 @@ async function write(input: AuditEventInput, opts: RecordOptions): Promise<Recor
 
   const ctx = opts.context ?? {};
   const requestId = ctx.requestId && CODE_RE.test(ctx.requestId) ? ctx.requestId : null;
-  const row: Record<(typeof INSERT_COLUMNS)[number], unknown> = {
+  const row: Record<string, unknown> = {
     source: e.source,
     event_type: e.type,
     outcome: e.outcome,
@@ -348,21 +299,21 @@ async function write(input: AuditEventInput, opts: RecordOptions): Promise<Recor
     client_occurred_at: e.clientOccurredAt,
   };
 
-  const placeholders = INSERT_COLUMNS.map((c, i) => (c === 'details' ? `$${i + 1}::jsonb` : `$${i + 1}`));
+  const cols = Object.keys(row);
+  const placeholders = cols.map((c, i) => (c === 'details' ? `$${i + 1}::jsonb` : `$${i + 1}`));
   const q = opts.tx ?? defaultRunner();
   const res = await q.query<{ id: string; occurred_at: Date }>(
-    `INSERT INTO ${table} (${INSERT_COLUMNS.join(', ')})
+    `INSERT INTO ${table} (${cols.join(', ')})
      VALUES (${placeholders.join(', ')})
      ON CONFLICT (actor_user_id, client_event_id) WHERE client_event_id IS NOT NULL DO NOTHING
      RETURNING id, occurred_at`,
-    INSERT_COLUMNS.map((c) => row[c]),
+    Object.values(row),
   );
   const inserted = res.rows[0];
   if (!inserted) return { status: 'duplicate' };
 
   if (auditStdout()) {
-    // One JSON line, the same validated fields as the row and nothing else.
-    // With a tx the line is printed at insert time: the transaction may still roll back afterwards.
+    // The same validated fields as the row. With a tx it is printed before the commit.
     const line = {
       id: String(inserted.id),
       occurred_at: inserted.occurred_at instanceof Date ? inserted.occurred_at.toISOString() : inserted.occurred_at,
@@ -375,47 +326,26 @@ async function write(input: AuditEventInput, opts: RecordOptions): Promise<Recor
   return { status: 'stored' };
 }
 
-/**
- * Record one audit event.
- *
- *   await recordEvent({ type: 'export.download', actorUserId: userId, entityId: meetingId, details: { format: 'pdf' } });
- *
- * `details` is type-checked against the catalogue entry for `type`. Without
- * `opts.tx` this never throws: an invalid or unwritable event is dropped with a
- * content-free warning and the caller carries on. With `opts.tx` it inserts on
- * that transaction and throws AuditWriteError / the DB error so the surrounding
- * change rolls back.
- */
+/** Record one audit event; `details` is type-checked per `type`. Throws only with `opts.tx`. */
 export async function recordEvent<T extends EventType>(input: AuditEventOf<T>, opts: RecordOptions = {}): Promise<RecordResult> {
   const event = input as AuditEventInput;
-  // `tx` present but unusable (undefined / not a client) must fail closed: silently
-  // falling back to the best-effort pool write would let an admin change commit without its audit row.
+  // A `tx` that is not a client fails closed: a pool write would let the change commit without its row.
   if ('tx' in opts && typeof opts.tx?.query !== 'function') {
     const err = new AuditWriteError('invalid_tx');
     warnDropped(typeOf(event), err.code);
     throw err;
-  }
-  if (opts.tx) {
-    try {
-      return await write(event, opts);
-    } catch (err) {
-      warnDropped(typeOf(event), errorCode(err));
-      throw err;
-    }
   }
   try {
     return await write(event, opts);
   } catch (err) {
     const code = errorCode(err);
     warnDropped(typeOf(event), code);
+    if (opts.tx) throw err;
     return { status: 'dropped', code };
   }
 }
 
-/**
- * recordEvent with ip / user agent / request id taken from the request. Best-effort unless `opts.tx` is given.
- * Reading the request is guarded too: unusable headers lose the request metadata, never the event or the request.
- */
+/** recordEvent with ip / user agent / request id from the request; unusable headers lose only those. */
 export async function recordServerEvent<T extends EventType>(
   req: HeaderSource,
   input: AuditEventOf<T>,

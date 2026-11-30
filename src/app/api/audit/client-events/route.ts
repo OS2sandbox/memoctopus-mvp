@@ -13,11 +13,7 @@ import {
   UNKNOWN_EVENT_TYPE_BODY,
 } from '@/lib/audit/client-ingest';
 
-/**
- * Reads the body with a running byte count and gives up as soon as it passes `max`, so a
- * chunked body (no Content-Length) or a lying header cannot make the server buffer more
- * than `max` plus one chunk. null = too large.
- */
+/** The body, or null as soon as it passes `max` bytes (also chunked or with a lying Content-Length). */
 async function readBodyCapped(req: Request, max: number): Promise<string | null> {
   if (!req.body) return '';
   const reader = req.body.getReader();
@@ -36,11 +32,8 @@ async function readBodyCapped(req: Request, max: number): Promise<string | null>
   return Buffer.concat(chunks).toString('utf8');
 }
 
-// Receives events the browser reports about its own meetings (meeting.*). They are
-// SELF-REPORTED: this route can only record that the signed-in user's client said
-// so. Actor, IP, user agent and the server time come from the session and request,
-// never from the body (the body schema is strict and has no such fields). Nothing
-// from the request is echoed back.
+// Self-reported meeting.* events of the signed-in user. Actor, IP, user agent and server time come
+// from the session and request, never from the (strict) body; nothing is echoed back.
 export const POST = withAuthz('audit/client-events/POST', null, async (req, { session }) => {
   const declared = Number(req.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > MAX_CLIENT_BODY_BYTES) {
@@ -55,12 +48,10 @@ export const POST = withAuthz('audit/client-events/POST', null, async (req, { se
   } catch {
     return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
   }
-  // A type this server does not know is a rolling deploy (a newer browser, an older instance),
-  // not a bad event: say so, and the browser keeps the event for later instead of dropping it.
+  // A rolling deploy, not a bad event: the browser keeps the event for later.
   if (hasUnknownEventType(json)) return NextResponse.json(UNKNOWN_EVENT_TYPE_BODY, { status: 400 });
   const parsed = clientEventsBody.safeParse(json);
   if (!parsed.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
-  // A batch carries events, or at least the browser's report of what it lost.
   if (parsed.data.events.length === 0 && !parsed.data.droppedLocally) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
 
   const userId = session.user.id;
@@ -73,34 +64,28 @@ export const POST = withAuthz('audit/client-events/POST', null, async (req, { se
       actorUserId: userId,
       entityId: e.entityId,
       details: e.details,
-      // 'success' | 'error' only (the body schema); absent means success.
       ...(e.outcome ? { outcome: e.outcome } : {}),
       clientEventId: e.clientEventId,
       clientOccurredAt: clampClientTime(e.occurredAt, now),
     } as AuditEventInput;
-    // All-or-nothing on shape: a batch with an invalid event is refused as a whole,
-    // so the client can isolate the offender instead of silently losing it.
+    // All-or-nothing, so the client can isolate the offender instead of losing it silently.
     if (!validateEvent(input).ok) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
     inputs.push(input);
   }
-  // Oldest first by (clamped) event time, so when the daily cap cuts a batch short it keeps the
-  // events that happened first.
+  // Oldest first, so the daily cap keeps the events that happened first.
   inputs.sort((a, b) => (a.clientOccurredAt as Date).getTime() - (b.clientOccurredAt as Date).getTime());
 
-  // The browser's report of what it lost is one more row, so it costs one unit like any event:
-  // a request carrying only that report cannot be repeated without limit.
+  // The loss report is a row too and costs one unit, so it cannot be repeated without limit.
   const lost = parsed.data.droppedLocally;
   const cost = inputs.length + (lost ? 1 : 0);
   const wait = takeClientEventBudget(userId, cost);
   if (wait !== null) {
-    // Refused as a whole and retried by the browser (Retry-After), so nothing is lost; counted
-    // all the same, so a client that keeps hitting the limit is visible in the log.
+    // Retried by the browser; counted all the same, so a client that keeps hitting the limit shows.
     noteDroppedEvents(userId, 'rate_limit', cost, req);
     return NextResponse.json({ error: 'Too many requests' }, { status: 429, headers: { 'Retry-After': String(wait) } });
   }
 
-  // Daily cap per user, from the database. Self-reported telemetry: when the count
-  // cannot be read, store nothing and let the client retry (503), never guess.
+  // Daily cap from the database; when the count cannot be read, store nothing (503), never guess.
   let remaining = 0;
   if (cost > 0) {
     try {
@@ -111,13 +96,11 @@ export const POST = withAuthz('audit/client-events/POST', null, async (req, { se
     }
   }
 
-  // The same person for every event of the request: look the actor up once, not per event.
   const actor = inputs.length > 0 || lost ? await resolveActorSnapshot(userId) : undefined;
   let accepted = 0;
   let capped = 0;
   for (const input of inputs) {
-    // Beyond the cap: dropped but acknowledged, so the outbox does not retry forever.
-    // Counted and warned about (content-free), so it is never a silent loss.
+    // Beyond the cap: acknowledged (no endless retry), counted and warned about, never silent.
     if (accepted >= remaining) {
       capped = inputs.length - accepted;
       console.warn(`[audit] client event cap reached, refused=${capped}`);
@@ -125,16 +108,12 @@ export const POST = withAuthz('audit/client-events/POST', null, async (req, { se
       break;
     }
     const result = await recordServerEvent(req, input, { actor });
-    // Only a storage failure can drop a pre-validated event. Answer 503 so the
-    // client keeps the batch; redelivery is idempotent on (actor, clientEventId).
+    // A storage failure: 503 keeps the batch in the browser; redelivery is idempotent.
     if (result.status === 'dropped') return NextResponse.json({ error: 'Audit unavailable' }, { status: 503 });
     accepted += 1;
   }
 
-  // What the browser lost before it could deliver (self-reported). It counts as one event against
-  // the rate limit and the daily cap like the rest (it is client-controlled, so it cannot be
-  // exempt); beyond the cap it is dropped, counted and acknowledged. Idempotent on
-  // (actor, clientEventId), so a retry does not double it.
+  // The browser's loss report: under the same cap as the rest, idempotent on (actor, clientEventId).
   if (lost && accepted >= remaining) {
     console.warn('[audit] client event cap reached, refused=1');
     noteDroppedEvents(userId, 'daily_cap', 1, req);
@@ -150,7 +129,6 @@ export const POST = withAuthz('audit/client-events/POST', null, async (req, { se
     }, { actor });
     if (result.status === 'dropped') return NextResponse.json({ error: 'Audit unavailable' }, { status: 503 });
   }
-  // `capped`: refused by the daily cap (also counted in the log as audit.events_dropped).
   return NextResponse.json({
     accepted,
     ...(capped > 0 ? { capped: true, refused: capped } : {}),

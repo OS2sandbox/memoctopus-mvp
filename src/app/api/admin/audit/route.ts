@@ -15,8 +15,7 @@ const querySchema = z
   })
   .strict();
 
-// Explicit whitelist (never a spread of the row): a column added later does not
-// reach the browser by accident.
+// A whitelist, never a spread: a column added later must not reach the browser.
 function view(row: AuditEventRow, note?: ChangeNote) {
   return {
     id: row.id,
@@ -34,7 +33,6 @@ function view(row: AuditEventRow, note?: ChangeNote) {
     details: row.details,
     clientOccurredAt: row.clientOccurredAt ? row.clientOccurredAt.toISOString() : null,
     ipAddress: row.ipAddress,
-    // Looked up from the template changelog at read time; audit_events itself holds no note.
     ...(note ? { changeNote: note.changeNote, templateName: note.templateName } : {}),
   };
 }
@@ -46,7 +44,6 @@ export const GET = withAuthz('admin/audit GET', 'audit.read', async (req) => {
 
   const page = await listAuditEvents({ filters: toFilters(filters), cursor, limit });
   const notes = await changeNotesFor(page.rows).catch((err) => {
-    // The log must stay readable if the changelog lookup fails; the note is then simply absent.
     safeLogError('admin/audit change notes', err);
     return new Map<string, ChangeNote>();
   });

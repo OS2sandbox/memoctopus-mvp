@@ -1,20 +1,9 @@
-// Browser side of the client-reported audit events (meeting.* in the catalogue).
-//
-// Meetings, transcripts, minutes versions and audio live only in this browser's
-// IndexedDB, so the server cannot observe what happens to them. The storage layer
-// and the screens therefore report each ACTION (view, edit, version switch, playback,
-// recording step, delete) here, never its content; events are queued in a small per-user IndexedDB outbox (./outbox) and
-// delivered to POST /api/audit/client-events. They are SELF-REPORTED: the server
-// takes actor, IP and time from the session and request, never from this payload,
-// but it cannot know that the described action really happened: a user (or a script
-// in their browser) can omit, forge or replay them, so they are not proof.
-//
-// reportAuditEvent() is fire-and-forget: it returns synchronously, never throws
-// and never delays the storage operation. It does nothing on the server, in tests
-// without IndexedDB, or before the signed-in user is known.
-//
-// Nothing but opaque ids, counts and codes may be passed in `details` (the server
-// enforces the same catalogue). Never titles, names, text or file names.
+// Browser side of the client-reported audit events (meeting.*). Meetings live only in this
+// browser, so the storage layer and the screens report each ACTION here, never its content (only
+// opaque ids, counts and codes in `details`). Events go through a per-user IndexedDB outbox
+// (./outbox) to POST /api/audit/client-events. They are SELF-REPORTED: the server takes actor,
+// IP and time from the session, but cannot know the action happened, so they are not proof.
+// reportAuditEvent() is fire-and-forget: synchronous, never throws, never delays the caller.
 import type { EventDetails, EventType } from './events';
 import {
   addDroppedLocally,
@@ -33,11 +22,7 @@ import { withTimeout } from './with-timeout';
 
 type ClientEventType = Extract<EventType, `meeting.${string}`>;
 
-/**
- * How the action ended, as the browser saw it. 'error' = the action was attempted and FAILED (a local
- * write threw, the microphone would not start). Never 'denied': a local action cannot be refused, and
- * the server refuses that value. Default 'success'. Self-reported like the rest.
- */
+/** 'error' = the action was attempted and failed. Never 'denied' (the server refuses it). */
 interface ReportOptions {
   outcome?: 'success' | 'error';
 }
@@ -55,13 +40,8 @@ const FLUSH_INTERVAL_MS = 30_000;
 const MAX_ROUNDS_PER_FLUSH = 20;
 
 /**
- * Chatty event types are coalesced to ONE event per meeting+type per window. The event
- * is held in memory and sent when the window ends, carrying the LAST details of the
- * window and the time of the last occurrence. The held event is written to the outbox
- * early when the tab is hidden or closed; a crash inside the window loses at most that
- * one coalesced event. These are the edit-like events (autosave of the minutes and
- * transcript, changes of the metadata fields): "the minutes were edited" is all the log needs, not
- * one row per keystroke.
+ * The edit-like types are coalesced to ONE event per meeting+type (+field) per window, held in
+ * memory with the LAST details and written out when the window ends or the tab is hidden/closed.
  */
 export const COALESCE_WINDOW_MS = 30_000;
 export const COALESCED: Set<ClientEventType> = new Set([
@@ -70,12 +50,7 @@ export const COALESCED: Set<ClientEventType> = new Set([
   'meeting.metadata_edit',
 ]);
 
-/**
- * One user action can reach the same report twice (unmount cleanup and the pagehide
- * purge both call deleteAudio), and a screen can render
- * the same view again (switching tabs and back, pressing play twice). Events here are
- * queued at once but a repeat for the same meeting inside the window is swallowed.
- */
+/** Queued at once, but a repeat for the same meeting inside the window is swallowed (one action can report twice). */
 const VIEW_DEDUPE_MS = 60_000;
 const DEDUPE_WINDOW_MS: Partial<Record<ClientEventType, number>> = {
   'meeting.audio_delete': 60_000,
@@ -91,10 +66,8 @@ interface Pending {
 }
 
 /**
- * Deletes that could not be reported at all because no signed-in user was known (so there was no queue
- * to put them in). Counted here and handed to the next user the page learns (startAuditReporting), who
- * reports it as an audit.events_dropped row (reason client_outbox): a delete may be lost to the log but
- * never silently. In memory only: a reload before a user is known loses the count.
+ * User deletes reported before any signed-in user was known: counted and handed to the next user
+ * (startAuditReporting), who reports them as audit.events_dropped (client_outbox). In memory only.
  */
 const UNATTRIBUTED_COUNTED: ReadonlySet<ClientEventType> = new Set([
   'meeting.delete',
@@ -105,27 +78,26 @@ let unattributedLost = 0;
 
 function noteUnattributed(type: ClientEventType, details: unknown): void {
   if (!UNATTRIBUTED_COUNTED.has(type)) return;
-  // Only what the person did: an automatic delete that cannot be reported is not a user action.
   const trigger = (details as { trigger?: unknown } | undefined)?.trigger;
   if (trigger !== undefined && trigger !== 'user') return;
   unattributedLost = Math.min(unattributedLost + 1, 1_000_000);
 }
 
 const pending = new Map<string, Pending>();
-/** Key -> time of the last queued event, in insertion (= time) order, pruned by rememberSent. */
+/** Key -> time of the last queued event, oldest first. */
 const recentlySent = new Map<string, number>();
 const RECENTLY_SENT_MAX = 500;
 const MAX_DEDUPE_MS = Math.max(...Object.values(DEDUPE_WINDOW_MS));
 const flushing = new Set<string>();
 const rerun = new Set<string>();
-// One debounce timer per user: a single shared one would swallow the schedule of a second user.
+// One debounce timer per user: a shared one would swallow a second user's schedule.
 const flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let installed = false;
 let uninstall: (() => void) | null = null;
 
 const hasWindow = () => typeof window !== 'undefined' && typeof document !== 'undefined';
 
-/** Records a queued event for the repeat check and drops entries past their window, then the oldest beyond the cap. */
+/** Remembers a queued event for the repeat check; drops expired entries and the oldest beyond the cap. */
 function rememberSent(key: string, at: number): void {
   recentlySent.delete(key); // re-insert so the map stays oldest-first
   recentlySent.set(key, at);
@@ -135,13 +107,8 @@ function rememberSent(key: string, at: number): void {
   }
 }
 
-function newEventId(): string {
-  return crypto.randomUUID();
-}
-
 async function commit(userId: string, event: Pending['event']): Promise<void> {
   try {
-    // A queue that cannot be written loses the event; it is counted and reported later.
     if (!(await addToOutbox(userId, event))) addDroppedLocally(userId, 1);
   } catch {
     addDroppedLocally(userId, 1);
@@ -196,11 +163,8 @@ function install(): void {
   };
 }
 
-/**
- * ok = stored; transient = try again later; rejected = refused for good; unknown_type = the
- * server does not know an event type in the batch (a rolling deploy: this browser is newer
- * than the instance it reached), which is transient for THAT event only.
- */
+const RETRY_STATUSES = new Set([401, 403, 404, 405, 408, 429]);
+/** unknown_type: a rolling deploy reached an older instance; transient for THAT event only. */
 type PostResult = 'ok' | 'transient' | 'rejected' | 'unknown_type';
 
 async function post(
@@ -212,43 +176,21 @@ async function post(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ events, ...(droppedLocally ? { droppedLocally } : {}) }),
-      // Lets the request finish while the page is unloading.
       keepalive: true,
       credentials: 'same-origin',
     });
     if (res.ok) return 'ok';
-    // Not signed in / rate limited / server trouble: keep the events and retry later.
-    // 404 and 405 mean the endpoint is not there (yet): a rolling deploy, where the new
-    // client reaches an old instance. That says nothing about the events, so they wait.
-    if (
-      res.status === 401 ||
-      res.status === 403 ||
-      res.status === 404 ||
-      res.status === 405 ||
-      res.status === 408 ||
-      res.status === 429 ||
-      res.status >= 500
-    ) {
-      return 'transient';
-    }
-    if (res.status === 400 && (await isUnknownTypeBody(res))) return 'unknown_type';
-    return 'rejected';
+    // Not signed in, rate limited, server trouble, or no endpoint yet (404/405, a rolling deploy): retry later.
+    if (RETRY_STATUSES.has(res.status) || res.status >= 500) return 'transient';
+    if (res.status !== 400) return 'rejected';
+    const body = (await Promise.resolve().then(() => res.json()).catch(() => null)) as { code?: unknown } | null;
+    return body?.code === 'unknown_event_type' ? 'unknown_type' : 'rejected';
   } catch {
     return 'transient';
   }
 }
 
-async function isUnknownTypeBody(res: Response): Promise<boolean> {
-  try {
-    const body = (await res.json()) as { code?: unknown } | null;
-    return body?.code === 'unknown_event_type';
-  } catch {
-    return false;
-  }
-}
-
-// `outcome` is sent only when it is 'error' (success is the server's default), so a success event is
-// byte-identical to what an instance from before outcomes existed accepts.
+// `outcome` is sent only when it is 'error' (success is the server's default).
 const wire = ({ clientEventId, type, entityId, details, occurredAt, outcome }: OutboxEvent) => ({
   clientEventId,
   type,
@@ -264,11 +206,10 @@ async function sendBatch(userId: string, due: OutboxEvent[]): Promise<boolean> {
   while (batch.length > 1 && new TextEncoder().encode(JSON.stringify({ events: batch.map(wire) })).length > MAX_BODY_BYTES) {
     batch = batch.slice(0, Math.ceil(batch.length / 2));
   }
-  // The oldest report of events lost earlier rides along with the batch (one per request).
+  // The oldest loss report rides along (one per request); an older instance may refuse it.
   const lost = getDroppedLocally(userId)[0];
   let result = await post(batch.map(wire), lost);
   const reported = result === 'ok' && !!lost;
-  // The report itself may be what an older instance refused: send the events without it.
   if (lost && result === 'rejected') result = await post(batch.map(wire));
   if (result === 'ok') {
     await removeFromOutbox(userId, batch.map((e) => e.clientEventId));
@@ -279,10 +220,8 @@ async function sendBatch(userId: string, due: OutboxEvent[]): Promise<boolean> {
     await markFailed(userId, batch.map((e) => e.clientEventId));
     return false;
   }
-  // The server refused the batch (a 4xx other than "try later"), or does not know one of its
-  // event types. One bad event must not block the others, so retry them one by one: events the
-  // server refuses on their own are dropped (and counted), events of a type it does not know yet
-  // wait for the deploy to finish.
+  // Refused (or an unknown type): retry one by one so one bad event does not block the others.
+  // Refused alone = dropped and counted; an unknown type waits for the deploy.
   if (batch.length === 1) return settleSingle(userId, batch[0], result);
   let keepDraining = true;
   for (const ev of batch) {
@@ -317,9 +256,7 @@ async function reportDroppedOnly(userId: string): Promise<void> {
 /** Sends everything that is due for this user. Events leave the queue only after a 2xx. */
 export async function flush(userId: string): Promise<void> {
   if (!hasWindow() || !outboxAvailable()) return;
-  // The POST carries whatever session cookie the browser holds NOW and the server
-  // takes the actor from it. A queue is therefore only delivered while its owner is
-  // the signed-in user; after a sign-out/sign-in switch it waits for the owner's next login.
+  // The server takes the actor from the CURRENT session cookie: deliver only the signed-in owner's queue.
   if (getStorageUserId() !== userId) return;
   if (flushing.has(userId)) {
     rerun.add(userId);
@@ -349,10 +286,8 @@ export async function flush(userId: string): Promise<void> {
 const FLUSH_NOW_TIMEOUT_MS = 2_000;
 
 /**
- * Writes everything still held in memory to the outbox and delivers what is due, now. Await it
- * before the session ends: after a sign-out the queue can only be delivered at that person's next
- * login, so events still queued would be late by days. Never throws and never waits longer than
- * FLUSH_NOW_TIMEOUT_MS: signing out must not hang on a slow server.
+ * Writes held events out and delivers what is due, now; await it before sign-out (afterwards the
+ * queue waits for the next login). Never throws, never waits longer than FLUSH_NOW_TIMEOUT_MS.
  */
 export async function flushAuditNow(): Promise<void> {
   const userId = getStorageUserId();
@@ -368,16 +303,11 @@ export async function flushAuditNow(): Promise<void> {
   await withTimeout(work, FLUSH_NOW_TIMEOUT_MS);
 }
 
-/**
- * Call once the signed-in user is known (StorageScope): installs the flush
- * triggers (online, tab hidden/closed, timer) and delivers anything a previous
- * page load left in the queue.
- */
+/** Call once the signed-in user is known: installs the flush triggers and delivers what is queued. */
 export function startAuditReporting(userId: string): void {
   if (!hasWindow() || !outboxAvailable()) return;
   try {
     install();
-    // Deletes that happened before this page knew who was signed in (see unattributedLost).
     if (unattributedLost > 0) {
       addDroppedLocally(userId, unattributedLost);
       unattributedLost = 0;
@@ -389,23 +319,12 @@ export function startAuditReporting(userId: string): void {
 }
 
 /**
- * Report a meeting event. `entityId` is the meeting's opaque uuid.
+ * Report a meeting event: `reportAuditEvent('meeting.recording_start', meetingId)`.
  *
- *   reportAuditEvent('meeting.recording_start', meetingId);
- *
- * Returns a `retract` function for an event that is queued at once (not the coalesced ones), or
- * undefined when nothing was queued or the event was swallowed as a repeat. A caller that reports
- * BEFORE it knows the action succeeded (the automatic deletes, which must be reported in the same
- * tick as the delete request because the tab may be frozen right after) calls retract() when the
- * action turns out not to have happened. Retracting removes the event from the outbox; once it
- * has been delivered (about a second later at the earliest) it is too late and the event stays.
- *
- * The last argument reports a FAILED action: `{ outcome: 'error' }`. An error is its own event: it
- * never merges into a coalesced success and is not swallowed by the repeat check of a success (the
- * outcome is part of both keys).
- *
- * A delete that a person asked for and that cannot be queued because no signed-in user is known is not
- * silent: it is counted and reported as audit.events_dropped when the user becomes known.
+ * Returns `retract` for an event queued at once (not coalesced, not swallowed as a repeat). A caller
+ * that reports BEFORE it knows the action happened (the automatic deletes, reported in the same tick
+ * because the tab may freeze) calls it when the action did not happen; once delivered it is too late.
+ * `{ outcome: 'error' }` reports a failed action: its own event, never merged with a success.
  */
 export function reportAuditEvent<T extends ClientEventType>(
   type: T,
@@ -422,7 +341,7 @@ export function reportAuditEvent<T extends ClientEventType>(
     install();
     const outcome = options?.outcome === 'error' ? 'error' : 'success';
 
-    // metadata_edit is coalesced per field: renaming and re-dating inside one window are two edits.
+    // metadata_edit is coalesced per field.
     const field = type === 'meeting.metadata_edit' ? (details as { field?: unknown } | undefined)?.field : undefined;
     const key = `${userId}|${type}|${entityId}${typeof field === 'string' ? `|${field}` : ''}${outcome === 'error' ? '|error' : ''}`;
     const dedupeMs = DEDUPE_WINDOW_MS[type];
@@ -435,7 +354,7 @@ export function reportAuditEvent<T extends ClientEventType>(
     }
 
     const event = {
-      clientEventId: newEventId(),
+      clientEventId: crypto.randomUUID(),
       type,
       entityId,
       details: (details ?? {}) as Record<string, unknown>,
@@ -446,7 +365,6 @@ export function reportAuditEvent<T extends ClientEventType>(
     if (COALESCED.has(type)) {
       const held = pending.get(key);
       if (held) {
-        // Same window: keep the id, take the latest details and time.
         held.event = { ...held.event, details: event.details, occurredAt: event.occurredAt };
         return undefined;
       }
@@ -466,7 +384,7 @@ export function reportAuditEvent<T extends ClientEventType>(
         if (stamp !== undefined && recentlySent.get(key) === stamp) recentlySent.delete(key);
         void committed.then(() => removeFromOutbox(userId, [event.clientEventId]));
       } catch {
-        // A retract that fails leaves the event queued: accepted, see above.
+        // A failed retract leaves the event queued.
       }
     };
   } catch {

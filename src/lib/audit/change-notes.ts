@@ -1,22 +1,12 @@
-// Read-time join between the audit log and the template changelogs.
-//
-// audit_events never stores a change note (free text; see events/central-template.ts and
-// events/template.ts). The viewer and the CSV export still show it, because it is the documented
-// reason for a change. So the note is looked up here, at read time, by the (template id, version)
-// the event already carries: from central_template_versions for the central templates, and from the
-// acting person's own skabelon_versions for a personal template edit. Nothing is copied into audit_events.
-//
-// Who sees it: whoever may read the audit event (audit.read, admin only; the CSV
-// additionally needs audit.export). A change note describes a change, it is not the
-// prompt; the prompt itself is never part of this lookup. A personal note is text the person wrote
-// in their own template history: it reaches log readers only through this lookup.
+// Read-time join between the audit log and the template changelogs. audit_events never stores a
+// change note (free text); the viewer and the export look it up by the (template id, version) the
+// event carries: central_template_versions, or the acting person's own skabelon_versions. Never the prompt.
 import { pool } from '@/lib/db';
 import { getUserSchemaName } from '@/lib/db/user-schema';
 import { safeLogError } from './safe-log';
 import { UUID_RE } from '@/lib/ids';
 import type { AuditEventRow } from './query';
 
-/** The five write events of a central template; each carries the version whose note is shown. */
 const CHANGE_EVENTS = new Set([
   'central_template.create',
   'central_template.update',
@@ -53,9 +43,7 @@ async function personalNotes(userId: string, templateIds: string[], versions: nu
     );
     return res.rows as Array<Record<string, unknown>>;
   } catch (err) {
-    // A person without a schema or history table simply has no notes to show (3F000, 42P01). Any other
-    // failure is logged without content and rethrown: the viewer degrades to no notes, the export is
-    // refused, so a file never goes out with silent gaps.
+    // No schema or history table: no notes. Anything else is rethrown, so the export is refused.
     const code = (err as { code?: string } | null)?.code;
     if (code === '3F000' || code === '42P01') return [];
     safeLogError('audit personal change notes', err);

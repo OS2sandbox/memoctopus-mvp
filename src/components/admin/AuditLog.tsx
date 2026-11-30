@@ -68,16 +68,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Start of the period as an instant, or undefined for "all". */
 function periodStart(period: Period, now: Date): Date | undefined {
-  switch (period) {
-    case 'today':
-      return new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    case '7d':
-      return new Date(now.getTime() - 7 * DAY_MS);
-    case '30d':
-      return new Date(now.getTime() - 30 * DAY_MS);
-    default:
-      return undefined;
-  }
+  if (period === 'all') return undefined;
+  if (period === 'today') return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return new Date(now.getTime() - (period === '7d' ? 7 : 30) * DAY_MS);
 }
 
 /** Filters as a query string; dates are the user's local days, sent as instants. Custom dates override the period. */
@@ -229,7 +222,7 @@ export function AuditLog() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  // Only the newest request may write state, so a slow old response cannot overwrite a newer filter.
+  // Only the newest request may write state (a slow old response must not win).
   const requestSeq = useRef(0);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -280,7 +273,6 @@ export function AuditLog() {
     setExportTruncated(false);
     try {
       const res = await fetch(`/api/admin/audit/export?${filterQuery(applied).toString()}`, { credentials: 'same-origin' });
-      // Never save a non-2xx body: it is an error document, not the log.
       if (!res.ok) {
         setExportError(await exportErrorMessage(res));
         return;
@@ -412,22 +404,16 @@ export function AuditLog() {
             Flere filtre{advancedCount > 0 ? ` (${advancedCount} valgt)` : ''}
           </summary>
           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            <Select label="Resultat" value={applied.outcome} onChange={(e) => commit({ outcome: e.target.value })}>
-              <option value="">Alle</option>
-              {Object.entries(outcomeLabels).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </Select>
-            <Select label="Kilde" value={applied.source} onChange={(e) => commit({ source: e.target.value })}>
-              <option value="">Alle</option>
-              {Object.entries(sourceLabels).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </Select>
+            {([['Resultat', 'outcome', outcomeLabels], ['Kilde', 'source', sourceLabels]] as const).map(([label, key, labels]) => (
+              <Select key={key} label={label} value={applied[key]} onChange={(e) => commit({ [key]: e.target.value })}>
+                <option value="">Alle</option>
+                {Object.entries(labels).map(([value, text]) => (
+                  <option key={value} value={value}>
+                    {text}
+                  </option>
+                ))}
+              </Select>
+            ))}
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="audit-entity">Objekt-id</Label>
               <Input
@@ -438,32 +424,21 @@ export function AuditLog() {
                 placeholder="UUID (tryk Enter)"
               />
             </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="audit-from">Fra dato</Label>
-              <Input
-                id="audit-from"
-                type="date"
-                max="9999-12-31"
-                value={draft.from}
-                onChange={(e) => {
-                  setDraft((d) => ({ ...d, from: e.target.value }));
-                  commit({ from: e.target.value });
-                }}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="audit-to">Til dato</Label>
-              <Input
-                id="audit-to"
-                type="date"
-                max="9999-12-31"
-                value={draft.to}
-                onChange={(e) => {
-                  setDraft((d) => ({ ...d, to: e.target.value }));
-                  commit({ to: e.target.value });
-                }}
-              />
-            </div>
+            {([['from', 'Fra dato'], ['to', 'Til dato']] as const).map(([key, label]) => (
+              <div key={key} className="flex flex-col gap-1.5">
+                <Label htmlFor={`audit-${key}`}>{label}</Label>
+                <Input
+                  id={`audit-${key}`}
+                  type="date"
+                  max="9999-12-31"
+                  value={draft[key]}
+                  onChange={(e) => {
+                    setDraft((d) => ({ ...d, [key]: e.target.value }));
+                    commit({ [key]: e.target.value });
+                  }}
+                />
+              </div>
+            ))}
             <p className="self-end text-[13px] text-[var(--muted)]">Et valgt datointerval erstatter perioden ovenfor.</p>
           </div>
         </details>

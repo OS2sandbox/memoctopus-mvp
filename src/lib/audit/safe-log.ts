@@ -1,6 +1,5 @@
-// App-log helper for failures. LLM/STT/HTTP client errors can echo the prompt or
-// transcript in `message`, `body`, `cause` or `stack`, so none of those is ever
-// printed: only the error class name, a numeric HTTP status and a short code.
+// App-log helper for failures: only the error class, a numeric status and a short code, never
+// `message`, `body`, `cause` or `stack` (which can echo a prompt or transcript).
 import { CODE_RE } from './events/types';
 
 interface SafeErrorInfo {
@@ -24,7 +23,6 @@ function statusOf(err: unknown): number | undefined {
 
 function codeOf(err: unknown): string | undefined {
   const c = (err as { code?: unknown } | null)?.code;
-  // Whitespace-free short codes only (ECONNRESET, 23505, invalid_api_key); free text is dropped.
   return typeof c === 'string' && CODE_RE.test(c) ? c : undefined;
 }
 

@@ -1,11 +1,5 @@
-// One clear Danish sentence per audit event, for the log viewer. Pure and
-// client-safe. Only the actor's name snapshot, the event type, the outcome and a
-// few whitelisted detail fields (version, format, counts, enum codes) are used:
-// never free text from `details`. A template's name comes from the changelog
-// (templateName) and is shown only for central template events.
-//
-// `SENTENCES` is an exhaustive Record over EventType: a new event type without a
-// sentence is a compile error.
+// One Danish sentence per audit event for the viewer, from whitelisted detail fields only (never free
+// text); a template name only for central templates. SENTENCES is exhaustive over EventType.
 import type { EventType } from './events';
 import { isEventType } from './events';
 import { capabilityLabels } from '@/lib/authz/labels.da';
@@ -54,9 +48,7 @@ const METHOD_TEXT: Record<string, string> = {
   saml: ' via single sign-on (SAML)',
 };
 
-// Refusals of a central template write (central.ts): the reason is a closed code, never the template's content.
-// out_of_scope, principal_targets_need_global and org_wide_needs_global come from the earlier owner-unit
-// model and are kept so older log rows still read well.
+// Refused central template writes. out_of_scope and *_needs_global are kept for rows of the earlier model.
 const TEMPLATE_MANAGE_REFUSAL: Record<string, string> = {
   not_owner: 'fik afvist en ændring af en central skabelon, som en anden har oprettet',
   out_of_scope: 'fik afvist en ændring af en central skabelon uden for sit område',
@@ -82,15 +74,12 @@ const AUTO_TRIGGER_TEXT: Record<string, string> = {
 };
 const autoText = (d: Record<string, unknown>) => AUTO_TRIGGER_TEXT[String(d.trigger)] ?? '';
 
-// What was sent and what for. `live` is logged at most once per person and meeting per 5
-// minutes (the audio of a live recording goes up utterance by utterance).
 const AUDIO_CHANNEL_TEXT: Record<string, { what: string; purpose: string }> = {
   batch: { what: 'en optagelse', purpose: 'transskribering' },
   upload: { what: 'en lydfil', purpose: 'transskribering' },
   live: { what: 'lyd fra en live optagelse', purpose: 'transskribering' },
 };
 
-// What the one-shot arm PATCH came to (TeamsArmResult), appended to the registration sentence.
 const TEAMS_ARM_TEXT: Record<string, string> = {
   armed: ' og slog automatisk optagelse og transskription til i mødet',
   armed_in_progress: ' og slog optagelse og transskription til (hvis mødet allerede var i gang, skal den startes manuelt)',
@@ -108,8 +97,7 @@ function teamsArtifactsText(d: Record<string, unknown>): string {
   return 'transskription';
 }
 
-// `restore` is an earlier version made the current one (nothing is copied or recreated). A row with an
-// action that no longer exists (`view`, `activate`, from earlier builds) gets the generic sentence below.
+// A removed action (`view`, `activate`, from earlier builds) gets the generic sentence below.
 const VERSION_ACTION_TEXT: Record<string, (v: string, n: number | null) => string> = {
   snapshot: (v) => `gemte en ny version af referatet${v}`,
   generate: (v) => `genererede en ny version af referatet${v}`,
@@ -282,7 +270,6 @@ export function summariseEvent(e: SummarisableEvent): string {
     details: e.details ?? {},
     templateName: isCentral && e.templateName ? e.templateName : null,
   });
-  // A browser-reported action (meeting.*) that the browser saw FAIL (the local write threw, the microphone
-  // would not start): the sentence describes the attempt, this says how it ended.
+  // A browser-reported action that failed: the sentence describes the attempt, this how it ended.
   return failed && e.eventType.startsWith('meeting.') ? `${sentence} (handlingen mislykkedes)` : sentence;
 }

@@ -1,9 +1,7 @@
 // Runs the REAL recordServerEvent against a failing database: a broken audit
 // write must never turn a successful template change into an error response.
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// The access gate (requireAppAccess) resolves the live principal; a plain
-// bruger unless a test says otherwise.
 vi.mock('@/lib/authz/principal', async () => ({
   resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()),
 }));
@@ -41,23 +39,14 @@ beforeEach(() => {
 });
 afterEach(() => warn.mockRestore());
 
-describe('template routes with a failing audit store', () => {
-  it('POST still returns 201 and the warning carries no content', async () => {
-    vi.mocked(createSkabelon).mockResolvedValue({ id: SK_ID, name: 'Fortrolig', prompt: '' } as never);
-    const res = await POST(makeJsonReq('http://localhost/api/skabeloner', 'POST', { name: 'Fortrolig' }));
-    expect(res.status).toBe(201);
-    expect(h.poolQuery).toHaveBeenCalled();
-    const logged = warn.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
-    expect(logged).toContain('template.create');
-    expect(logged).not.toMatch(/Jensen|Fortrolig/);
-  });
-
-  it('DELETE still returns ok', async () => {
-    vi.mocked(deleteSkabelon).mockResolvedValue(true);
-    const res = await DELETE(makeJsonReq(`http://localhost/api/skabeloner/${SK_ID}`, 'DELETE'), {
-      params: Promise.resolve({ id: SK_ID }),
-    });
-    expect(res.status).toBe(200);
-    expect(h.poolQuery).toHaveBeenCalled();
-  });
+it('template POST and DELETE still succeed with a failing audit store, and the warning carries no content', async () => {
+  vi.mocked(createSkabelon).mockResolvedValue({ id: SK_ID, name: 'Fortrolig', prompt: '' } as never);
+  expect((await POST(makeJsonReq('http://localhost/api/skabeloner', 'POST', { name: 'Fortrolig' }))).status).toBe(201);
+  vi.mocked(deleteSkabelon).mockResolvedValue(true);
+  const del = await DELETE(makeJsonReq(`http://localhost/api/skabeloner/${SK_ID}`, 'DELETE'), { params: Promise.resolve({ id: SK_ID }) });
+  expect(del.status).toBe(200);
+  expect(h.poolQuery).toHaveBeenCalledTimes(2);
+  const logged = warn.mock.calls.map((c: unknown[]) => c.join(' ')).join('\n');
+  expect(logged).toContain('template.create');
+  expect(logged).not.toMatch(/Jensen|Fortrolig/);
 });

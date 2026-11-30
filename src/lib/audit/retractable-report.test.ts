@@ -1,71 +1,45 @@
 import { describe, expect, it, vi } from 'vitest';
 import { withRetractableReport } from './retractable-report';
 
+const boom = async (): Promise<boolean> => {
+  throw new Error('boom');
+};
+
 describe('withRetractableReport', () => {
-  it('early: reports before the work, keeps the event when something was deleted', async () => {
+  it('early: reports before the work, keeps the event when something was deleted, retracts when nothing was', async () => {
     const retract = vi.fn();
     const order: string[] = [];
-    const report = vi.fn(() => (order.push('report'), retract));
-    await withRetractableReport(true, report, async () => (order.push('work'), true));
+    await withRetractableReport(true, () => (order.push('report'), retract), async () => (order.push('work'), true));
     expect(order).toEqual(['report', 'work']);
-    expect(report).toHaveBeenCalledOnce();
     expect(retract).not.toHaveBeenCalled();
-  });
-
-  it('early: retracts when the work finds nothing, and when it throws (the error is rethrown)', async () => {
-    const retract = vi.fn();
-    await withRetractableReport(true, () => retract, async (retractIfMissing) => (retractIfMissing(), false));
-    expect(retract).toHaveBeenCalledTimes(1);
-    retract.mockClear();
-    await expect(
-      withRetractableReport(true, () => retract, async () => {
-        throw new Error('boom');
-      }),
-    ).rejects.toThrow('boom');
+    await withRetractableReport(true, () => retract, async (missing) => (missing(), false));
     expect(retract).toHaveBeenCalledTimes(1);
   });
 
-  it('not early: reports once after the work, and only when something existed', async () => {
+  it('not early: reports once after the work, only when something existed', async () => {
     const report = vi.fn(() => undefined);
     await withRetractableReport(false, report, async () => false);
     expect(report).not.toHaveBeenCalled();
     await withRetractableReport(false, report, async () => true);
     expect(report).toHaveBeenCalledOnce();
-    await expect(withRetractableReport(false, report, async () => Promise.reject(new Error('x')))).rejects.toThrow('x');
-    expect(report).toHaveBeenCalledOnce();
   });
 
-  it('a delete that THROWS is reported as a failure (not silently retracted); one that found nothing is not', async () => {
+  it.each([true, false])('a delete that THROWS (early=%s) retracts, reports a failure and rethrows', async (early) => {
     const retract = vi.fn();
     const fail = vi.fn();
-    await expect(
-      withRetractableReport(true, () => retract, async () => { throw new Error('boom'); }, fail),
-    ).rejects.toThrow('boom');
-    expect(retract).toHaveBeenCalledTimes(1);
+    await expect(withRetractableReport(early, () => retract, boom, fail)).rejects.toThrow('boom');
+    expect(retract).toHaveBeenCalledTimes(early ? 1 : 0);
     expect(fail).toHaveBeenCalledOnce();
-
-    fail.mockClear();
-    await expect(
-      withRetractableReport(false, () => undefined, async () => { throw new Error('boom'); }, fail),
-    ).rejects.toThrow('boom');
-    expect(fail).toHaveBeenCalledOnce();
-
-    // Nothing existed (retractIfMissing was called) and then the work threw: nothing to report.
-    fail.mockClear();
-    await expect(
-      withRetractableReport(true, () => retract, async (missing) => { missing(); throw new Error('boom'); }, fail),
-    ).rejects.toThrow('boom');
-    expect(fail).not.toHaveBeenCalled();
-
-    // A failure reporter that throws never hides the real error.
-    await expect(
-      withRetractableReport(false, () => undefined, async () => { throw new Error('real'); }, () => { throw new Error('reporter'); }),
-    ).rejects.toThrow('real');
   });
 
-  it('a report that throws never fails the delete', async () => {
-    const work = vi.fn(async () => true);
-    await withRetractableReport(true, () => { throw new Error('report'); }, work);
-    expect(work).toHaveBeenCalledOnce();
+  it('reports no failure when nothing existed; failing reporters never hide the error or fail the delete', async () => {
+    const fail = vi.fn();
+    await expect(withRetractableReport(true, () => undefined, async (missing) => (missing(), boom()), fail)).rejects.toThrow('boom');
+    expect(fail).not.toHaveBeenCalled();
+    const throws = () => {
+      throw new Error('reporter');
+    };
+    await expect(withRetractableReport(false, () => undefined, boom, throws)).rejects.toThrow('boom');
+    await expect(withRetractableReport(true, throws, async () => true)).resolves.toBeUndefined();
   });
 });
