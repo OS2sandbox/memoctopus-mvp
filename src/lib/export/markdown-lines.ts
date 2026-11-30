@@ -28,22 +28,27 @@ interface Style {
 }
 
 // Earliest-match tokenizer. Alternation order matters: *** before ** before *,
-// so bold+italic is not eaten as bold with stray asterisks. Non-greedy bodies
-// that must not be empty, so unmatched/lone markers fall through as literal
-// text — user characters are never swallowed.
-const INLINE_TOKEN = /\*\*\*([^*]+?)\*\*\*|\*\*(.+?)\*\*|\*([^*]+?)\*|`([^`]+?)`/;
+// so bold+italic is not eaten as bold with stray asterisks. The bold and italic
+// bodies are built from plain characters and *complete* spans of the other
+// marker, so a nested span flush against the closing marker closes both
+// (`**fed *og kursiv***`, `***fed kursiv** kun kursiv*`) instead of the outer
+// span closing early and leaking an asterisk. Non-greedy bodies that must not
+// be empty, so unmatched/lone markers fall through as literal text — user
+// characters are never swallowed.
+const INLINE_TOKEN =
+  /\*\*\*([^*]+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+?)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+?)\*|`([^`]+?)`/;
 
 // The editor backslash-escapes literal markdown punctuation in text (`\*`, `` \` ``…).
 // Those characters are data, not markers: hide each escape behind a private-use-area
 // sentinel before tokenizing, and restore the bare character in the finished runs.
 const ESCAPE = /\\([\\`*_{}[\]()#+\-.!>~])/g;
-const SENTINEL = /(\d+)/g;
+const SENTINEL = /\uE000(\d+)\uE001/g;
 
 export function parseInline(text: string): InlineRun[] {
   const escaped: string[] = [];
   const shielded = text.replace(ESCAPE, (_, ch: string) => {
     escaped.push(ch);
-    return `${escaped.length - 1}`;
+    return `\uE000${escaped.length - 1}\uE001`;
   });
   const runs = parseStyled(shielded, {});
   if (escaped.length === 0) return runs;
@@ -86,18 +91,16 @@ function makeRun(text: string, style: Style): InlineRun {
   return run;
 }
 
-export function runsToPlainText(runs: InlineRun[]): string {
-  return runs.map((r) => r.text).join('');
-}
-
 export function parseLines(markdown: string): Line[] {
   const lines: Line[] = [];
-  // Ordered-list grouping state: a new group starts when the previous rendered
-  // line was not part of the same list — i.e. anything non-ordered in between,
-  // or a numeral that restarts at 1 (two adjacent lists survive the blank-line
-  // filter as consecutive ordered lines; the restart is what separates them).
-  let group = -1;
-  let prevNumber: number | null = null;
+  // Ordered-list grouping state: a stack of the lists that are still open, one
+  // per indentation depth, so a nested list gets its own group and the outer
+  // list resumes its group when the indentation returns. Anything non-ordered
+  // closes every open list; on the same depth a numeral restarting at 1 starts
+  // a new list (two adjacent lists survive the blank-line filter as consecutive
+  // ordered lines; the restart is what separates them).
+  const open: Array<{ indent: number; group: number }> = [];
+  let nextGroup = 0;
 
   for (const raw of markdown.split('\n')) {
     const l = raw.trimEnd();
@@ -106,25 +109,34 @@ export function parseLines(markdown: string): Line[] {
     const heading = l.match(/^#{1,6}\s+(.*)$/);
     if (heading) {
       lines.push({ kind: 'heading', runs: parseInline(heading[1].trim()) });
-      prevNumber = null;
+      open.length = 0;
       continue;
     }
     const bullet = l.match(/^\s*[-*]\s+(.*)$/);
     if (bullet) {
       lines.push({ kind: 'bullet', runs: parseInline(bullet[1]) });
-      prevNumber = null;
+      open.length = 0;
       continue;
     }
-    const ordered = l.match(/^\s*(\d+)\.\s+(.*)$/);
+    const ordered = l.match(/^(\s*)(\d+)\.\s+(.*)$/);
     if (ordered) {
-      const number = Number(ordered[1]);
-      if (prevNumber === null || number === 1) group++;
-      lines.push({ kind: 'ordered', runs: parseInline(ordered[2]), number, group });
-      prevNumber = number;
+      const indent = ordered[1].length;
+      const number = Number(ordered[2]);
+      while (open.length > 0 && open[open.length - 1].indent > indent) open.pop();
+      const top = open.length > 0 ? open[open.length - 1] : null;
+      let group: number;
+      if (top && top.indent === indent && number !== 1) {
+        group = top.group;
+      } else {
+        group = nextGroup++;
+        if (top && top.indent === indent) top.group = group;
+        else open.push({ indent, group });
+      }
+      lines.push({ kind: 'ordered', runs: parseInline(ordered[3]), number, group });
       continue;
     }
     lines.push({ kind: 'text', runs: parseInline(l) });
-    prevNumber = null;
+    open.length = 0;
   }
   return lines;
 }

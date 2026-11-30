@@ -4,7 +4,7 @@ import { auth } from '@/lib/auth';
 import { MinutesContent } from '@/types';
 import { minutesToBody } from '@/lib/minutes-format';
 import { withHandler } from '@/lib/api-handler';
-import { parseLines, type InlineRun, type Line } from '@/lib/export/markdown-lines';
+import { parseLines, type InlineRun } from '@/lib/export/markdown-lines';
 
 async function postHandler(req: NextRequest): Promise<NextResponse> {
   const session = await auth.api.getSession({ headers: await headers() });
@@ -151,10 +151,37 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
         breakPageIfNeeded();
         x = x0;
       }
-      for (const frag of word) {
-        doc.setFont(frag.font, frag.style);
-        doc.text(frag.text, x, y);
-        x += doc.getTextWidth(frag.text);
+      if (wordWidth > width) {
+        // A single word wider than the line (a URL, an unbroken string) can't
+        // wrap between words: break it mid-word, largest fitting chunk per line.
+        for (const frag of word) {
+          doc.setFont(frag.font, frag.style);
+          let chunk = '';
+          let chunkWidth = 0;
+          for (const ch of frag.text) {
+            const chWidth = doc.getTextWidth(ch);
+            if (x + chunkWidth + chWidth > x0 + width && (chunkWidth > 0 || x > x0)) {
+              if (chunk.length > 0) doc.text(chunk, x, y);
+              y += lineHeight;
+              breakPageIfNeeded();
+              x = x0;
+              chunk = '';
+              chunkWidth = 0;
+            }
+            chunk += ch;
+            chunkWidth += chWidth;
+          }
+          if (chunk.length > 0) {
+            doc.text(chunk, x, y);
+            x += chunkWidth;
+          }
+        }
+      } else {
+        for (const frag of word) {
+          doc.setFont(frag.font, frag.style);
+          doc.text(frag.text, x, y);
+          x += doc.getTextWidth(frag.text);
+        }
       }
       x += spaceWidth;
     }
@@ -252,15 +279,20 @@ async function exportDocx(title: string, date: string | null, markdown: string):
   }
 
   // One numbering reference per source list, so a second list restarts at 1
-  // instead of continuing where the previous one stopped.
-  const orderedGroups = [...new Set(
-    lines.filter((l): l is Extract<Line, { kind: 'ordered' }> => l.kind === 'ordered').map((l) => l.group),
-  )];
+  // instead of continuing where the previous one stopped. Each reference starts
+  // at its group's first source numeral — what the editor shows and the PDF
+  // prints — so a list interrupted by a paragraph resumes at the right number
+  // in Word too.
+  const groupStart = new Map<number, number>();
+  for (const l of lines) {
+    if (l.kind === 'ordered' && !groupStart.has(l.group)) groupStart.set(l.group, l.number);
+  }
   const numbering = {
-    config: orderedGroups.map((group) => ({
+    config: [...groupStart].map(([group, start]) => ({
       reference: `ordered-${group}`,
       levels: [{
         level: 0,
+        start,
         format: LevelFormat.DECIMAL,
         text: '%1.',
         alignment: AlignmentType.START,
