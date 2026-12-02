@@ -69,13 +69,15 @@ describe('entraUserInfoOverrides', () => {
     expect(out.emailVerified).toBe(true);
   });
 
-  it('leaves emailVerified to the claim for a user who was never verified', async () => {
+  it('upgrades a stored unverified user on sign-in (an account from before the first-sign-in assertion)', async () => {
     const out = await entraUserInfoOverrides(
       { sub: 'sub-1', email: 'new@example.test' },
       lookups({ linked: { ...ME, emailVerified: false } }),
     );
 
-    expect(out).not.toHaveProperty('emailVerified');
+    // Nothing else ever rewrites emailVerified, so without this an Entra user created
+    // before the first-sign-in assertion existed would stay unverified forever.
+    expect(out.emailVerified).toBe(true);
   });
 
   it('asserts a verified email on a first sign-in, so the account can be linked', async () => {
