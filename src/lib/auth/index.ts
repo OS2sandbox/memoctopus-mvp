@@ -68,8 +68,9 @@ export const auth = betterAuth({
   //
   // mapProfileToUser vets the claims before better-auth writes them: an email another user
   // already holds is not taken over (it would break the UNIQUE constraint and lock this
-  // user out of Microsoft sign-in), and a verified user is not downgraded. See
-  // entra-user-info.ts.
+  // user out of Microsoft sign-in), and every Entra sign-in marks the user verified —
+  // first sign-ins included, so account linking works (see the accountLinking note
+  // below), and never a downgrade. See entra-user-info.ts.
   //
   // Only for one named tenant (MICROSOFT_TENANT_ID). There the tenant admin controls the
   // `email` claim. Under the multi-tenant authorities (blank, common, organizations,
@@ -116,6 +117,24 @@ export const auth = betterAuth({
   // victim's address could then link into that victim's account. Here user.id is
   // the per-user PostgreSQL schema key, so that is a data breach. The defaults
   // require both sides to be verified; leave them alone.
+  //
+  // One deliberate exception on the incoming side: with a single named tenant,
+  // entraUserInfoOverrides asserts emailVerified on every Entra sign-in, because
+  // Entra's standard claims include no email_verified — without the assertion no
+  // Entra sign-in could link, even into a verified user. (better-auth 1.6.11 does
+  // read the optional verified_primary_email / verified_secondary_email claims,
+  // so a tenant whose app registration emits them — Token configuration — and
+  // whose directory populates them would not need this; whether this tenant does
+  // is unverified.) The local-side guard is untouched: requireLocalEmailVerified
+  // (default true) still refuses to link into a user whose stored email is
+  // unverified, and this app never verifies email/password registrations, so a
+  // self-registered password account cannot be linked into. Linking is possible
+  // only into users created by a verified-asserting IdP — and with this
+  // assertion Entra is itself one of those: users it creates are stored
+  // verified, so the generic OIDC provider can link into Entra-created users
+  // just as Entra links into OIDC-created ones. Trust between the two IdPs runs
+  // both ways, which is acceptable only while one organisation operates both the
+  // named tenant and the OIDC realm. See entra-user-info.ts.
   plugins: [
     ...(oidc
       ? [

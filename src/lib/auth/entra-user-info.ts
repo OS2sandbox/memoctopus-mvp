@@ -50,10 +50,24 @@ const dbUserLookups: UserLookups = {
 /**
  * The Microsoft provider's mapProfileToUser: overrides for the claims better-auth is about
  * to write. The name always follows Entra. The email follows it only when no other user
- * holds the new address (logged when skipped). A verified user stays verified.
+ * holds the new address (logged when skipped). Every Entra sign-in marks the user
+ * verified: a verified user is never downgraded, and a user whose account predates the
+ * first-sign-in assertion below is upgraded on their next sign-in — nothing else ever
+ * rewrites that flag, so without this they would stay unverified forever.
  *
- * Returns {} — better-auth's own behaviour — on a first sign-in (nothing stored to protect)
- * and if the lookup fails.
+ * Returns { emailVerified: true } on a first sign-in: Entra issues no email_verified
+ * claim for its own accounts (and the optional verified_primary/secondary_email claims
+ * only when the app registration is configured to emit them), so better-auth maps the
+ * profile unverified and refuses to link it to the user holding that email
+ * (?error=account_not_linked) — even when that user is verified. This function only runs with one named tenant, where the mail
+ * attribute is directory-managed, so asserting it is safe for the incoming side. The
+ * local side keeps its own guard: better-auth's requireLocalEmailVerified default still
+ * refuses to link into a user whose stored email is unverified, so an unverified
+ * self-registered account can never be linked into (see the accountLinking note in
+ * index.ts). The override therefore enables linking only into verified users — e.g.
+ * ones a verified-asserting OIDC provider created.
+ *
+ * Returns {} — better-auth's own behaviour — if the lookup fails.
  */
 export async function entraUserInfoOverrides(
   profile: { sub?: unknown; email?: unknown },
@@ -62,7 +76,9 @@ export async function entraUserInfoOverrides(
   if (typeof profile.sub !== 'string' || !profile.sub) return {};
   try {
     const stored = await lookups.userForMicrosoftAccount(profile.sub);
-    if (!stored) return {};
+    // First sign-in: nothing stored to protect, but the account link is about to be
+    // judged on the profile's emailVerified — which Entra never asserts. See docstring.
+    if (!stored) return { emailVerified: true };
 
     const overrides: { email?: string; emailVerified?: boolean } = {};
     const claimed = typeof profile.email === 'string' ? profile.email.toLowerCase() : null;
@@ -76,7 +92,10 @@ export async function entraUserInfoOverrides(
         overrides.email = stored.email;
       }
     }
-    if (stored.emailVerified) overrides.emailVerified = true;
+    // Same assertion as on a first sign-in: Entra vouched for this account in the named
+    // tenant. This also upgrades users created before the first-sign-in assertion
+    // existed, who would otherwise stay unverified forever. See docstring.
+    overrides.emailVerified = true;
     return overrides;
   } catch (err) {
     console.error('[auth] could not check the Entra user info before sign-in:', err);
