@@ -53,6 +53,17 @@ function findExistingName(names: string[], name: string): string | undefined {
   return names.find((p) => p.toLowerCase() === lower);
 }
 
+// Incremental mounting of the segment list (upstream #142): mounting every
+// SpeakerRow of a long meeting at once blocks the main thread long enough that
+// the browser offers to kill the tab ("Siden svarer ikke"). Rows mount in
+// chunks, one chunk per animation frame; the not-yet-mounted remainder is held
+// by a fixed-height spacer so the scrollbar doesn't jump while chunks land.
+export const INITIAL_MOUNT_COUNT = 120;
+const MOUNT_CHUNK = 240;
+// Spacer estimate for an unmounted row. Only affects scrollbar size while
+// mounting is still catching up, so precision doesn't matter.
+const ESTIMATED_ROW_PX = 64;
+
 function applySelectedPiiReplacements(
   segs: TranscriptSegment[],
   replacements: PiiReplacement[],
@@ -800,10 +811,17 @@ export function TranscriptReview({
 
   function jumpToSegment(segmentIndex: number) {
     // Open the chapter containing this segment, close all others
+    let localIndex = segmentIndex;
     if (chapters) {
       const target = chapters.find((ch) => ch.segmentIndices.includes(segmentIndex));
-      if (target) setOpenChapters(new Set([target.id]));
+      if (target) {
+        setOpenChapters(new Set([target.id]));
+        localIndex = target.segmentIndices.indexOf(segmentIndex);
+      }
     }
+    // Rows mount incrementally; the target must be mounted before the delayed
+    // scroll below looks up its ref.
+    setMountLimit((l) => Math.max(l, localIndex + 1));
 
     if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     setHighlightedSegment(segmentIndex);
@@ -951,6 +969,25 @@ export function TranscriptReview({
   const [openChapters, setOpenChapters] = useState<Set<string>>(
     () => initialChapters && initialChapters.length > 0 ? new Set([initialChapters[0].id]) : new Set(),
   );
+
+  // How many rows of the active list (the flat transcript, or the open chapter)
+  // are mounted so far. See INITIAL_MOUNT_COUNT.
+  const [mountLimit, setMountLimit] = useState(INITIAL_MOUNT_COUNT);
+  const activeRowCount = useMemo(() => {
+    if (!chapters) return displaySegments.length;
+    let n = 0;
+    for (const ch of chapters) {
+      if (openChapters.has(ch.id)) n = Math.max(n, ch.segmentIndices.length);
+    }
+    return n;
+  }, [chapters, openChapters, displaySegments.length]);
+  useEffect(() => {
+    if (mountLimit >= activeRowCount) return;
+    const id = requestAnimationFrame(() => {
+      setMountLimit((l) => Math.min(l + MOUNT_CHUNK, activeRowCount));
+    });
+    return () => cancelAnimationFrame(id);
+  }, [mountLimit, activeRowCount]);
 
   const saveChapters = useCallback((updated: TranscriptChapter[]) => {
     saveTranscriptChapters(meetingId, updated).catch((err) => console.error('[chapters] save failed:', err));
@@ -1168,6 +1205,7 @@ export function TranscriptReview({
                     onClick={() => {
                       const isNowOpen = !openChapters.has(ch.id);
                       setOpenChapters((prev) => prev.has(ch.id) ? new Set() : new Set([ch.id]));
+                      setMountLimit(INITIAL_MOUNT_COUNT);
                       // If opening with an active search, jump to first match in this chapter
                       if (isNowOpen && search.trim() && matches.length > 0) {
                         const firstInChapter = ch.segmentIndices.find((si) => matches.includes(si));
@@ -1231,7 +1269,7 @@ export function TranscriptReview({
                   </div>
                   {isOpen && (
                     <div style={{ paddingBottom: 18 }}>
-                      {chSegs.map(({ seg, idx }, i) => {
+                      {chSegs.slice(0, mountLimit).map(({ seg, idx }, i) => {
                         const isCurrentMatch = matchIndex >= 0 && matches[matchIndex] === idx;
                         const isAnyMatch = search.trim() && matches.includes(idx);
                         // Runs are per chapter: the first line under a chapter
@@ -1244,6 +1282,8 @@ export function TranscriptReview({
                             ? 'var(--accent-wash)'
                             : isAnyMatch ? 'color-mix(in srgb, var(--accent) 6%, transparent)' : undefined,
                           transition: 'background 150ms',
+                          contentVisibility: 'auto',
+                          containIntrinsicSize: `auto ${ESTIMATED_ROW_PX}px`,
                         }}>
                           <SpeakerRow
                             segment={seg}
@@ -1261,6 +1301,9 @@ export function TranscriptReview({
                         </div>
                         );
                       })}
+                      {chSegs.length > mountLimit && (
+                        <div aria-hidden style={{ height: (chSegs.length - mountLimit) * ESTIMATED_ROW_PX }} />
+                      )}
                     </div>
                   )}
                 </div>
@@ -1274,23 +1317,32 @@ export function TranscriptReview({
                     Ingen transskription fundet.
                   </p>
                 ) : (
-                  displaySegments.map((seg, i) => (
-                    <div key={i} ref={(el) => { segmentRefs.current[i] = el; }}>
-                      <SpeakerRow
-                        segment={seg}
-                        index={i}
-                        onUpdate={handleSegmentUpdate}
-                        onAssign={assignSpeaker}
-                        speakerSegmentCount={speakerCounts[seg.speaker] ?? 1}
-                        participants={voicelessParticipants}
-                        onSeek={audioUrl ? seekTo : undefined}
-                        hasPii={piiSegmentIndices.has(i)}
-                        isHighlighted={highlightedSegment === i}
-                        diarizing={diarizing}
-                        continuesSpeaker={i > 0 && displaySegments[i - 1].speaker === seg.speaker}
-                      />
-                    </div>
-                  ))
+                  <>
+                    {displaySegments.slice(0, mountLimit).map((seg, i) => (
+                      <div
+                        key={i}
+                        ref={(el) => { segmentRefs.current[i] = el; }}
+                        style={{ contentVisibility: 'auto', containIntrinsicSize: `auto ${ESTIMATED_ROW_PX}px` }}
+                      >
+                        <SpeakerRow
+                          segment={seg}
+                          index={i}
+                          onUpdate={handleSegmentUpdate}
+                          onAssign={assignSpeaker}
+                          speakerSegmentCount={speakerCounts[seg.speaker] ?? 1}
+                          participants={voicelessParticipants}
+                          onSeek={audioUrl ? seekTo : undefined}
+                          hasPii={piiSegmentIndices.has(i)}
+                          isHighlighted={highlightedSegment === i}
+                          diarizing={diarizing}
+                          continuesSpeaker={i > 0 && displaySegments[i - 1].speaker === seg.speaker}
+                        />
+                      </div>
+                    ))}
+                    {displaySegments.length > mountLimit && (
+                      <div aria-hidden style={{ height: (displaySegments.length - mountLimit) * ESTIMATED_ROW_PX }} />
+                    )}
+                  </>
                 )}
               </div>
             )}
