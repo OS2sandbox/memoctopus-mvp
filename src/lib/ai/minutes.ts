@@ -76,9 +76,13 @@ export function buildSkabelonInstruction(
     categories.push('- En **Beslutningspunkter**-sektion der opsummerer de trufne beslutninger.');
   }
   if (categories.length > 0) {
+    // These are fixed sections IN ADDITION to the referat itself. Worded as "only these
+    // sections", a model wrote nothing but the list (e.g. just "## Deltagere").
     parts.push(
-      'Strukturér referatet med følgende afsnit, og medtag ikke yderligere faste afsnit (fx beslutninger eller resumé) medmindre instruktionen nedenfor beder om det:\n' +
-        categories.join('\n'),
+      'Referatet skal gengive mødets indhold: hvad der blev drøftet, aftalt og besluttet. ' +
+        'Medtag desuden disse faste afsnit:\n' +
+        categories.join('\n') +
+        '\nTilføj ikke andre faste afsnit (fx beslutninger eller resumé), medmindre instruktionen beder om det.',
     );
   } else if (participants && participants.length > 0) {
     parts.push(`Deltagere i mødet: ${participants.join(', ')}.`);
