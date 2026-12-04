@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { TranscriptReview } from './TranscriptReview';
+import { TranscriptReview, INITIAL_MOUNT_COUNT } from './TranscriptReview';
 import { renderWithOnboarding } from '@/test/onboarding';
 import type { TranscriptSegment, PiiReplacement } from '@/types';
 
@@ -1152,6 +1152,59 @@ describe('TranscriptReview', () => {
           expect.any(Error),
         );
       });
+    });
+  });
+
+  // ── Incremental segment mounting (upstream #142) ──────────────────────────
+
+  describe('incremental segment mounting', () => {
+    const manySegments: TranscriptSegment[] = Array.from({ length: 400 }, (_, i) => ({
+      speaker: `Taler ${(i % 3) + 1}`,
+      start: i * 5,
+      end: i * 5 + 4,
+      text: `Linje ${i}`,
+    }));
+
+    it('mounts only the first chunk of a long flat transcript, then the rest frame by frame', async () => {
+      // Queue animation frames instead of running them, so the pre-growth DOM
+      // can be asserted deterministically.
+      const rafQueue: FrameRequestCallback[] = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame')
+        .mockImplementation((cb) => { rafQueue.push(cb); return rafQueue.length; });
+      try {
+        setup({ initialSegments: manySegments });
+        // The first paint must not mount every row — that single synchronous
+        // mount is what freezes the tab on long meetings.
+        await waitFor(() => {
+          expect(screen.getByTestId('speaker-row-0')).toBeInTheDocument();
+        });
+        expect(screen.getAllByTestId(/^speaker-row-/)).toHaveLength(INITIAL_MOUNT_COUNT);
+        // The remaining rows arrive chunk by chunk, one chunk per frame.
+        while (rafQueue.length > 0) {
+          const cb = rafQueue.shift()!;
+          act(() => cb(0));
+        }
+        expect(screen.getAllByTestId(/^speaker-row-/)).toHaveLength(manySegments.length);
+      } finally {
+        rafSpy.mockRestore();
+      }
+    });
+
+    it('mounts a not-yet-mounted row immediately when a search match jumps to it', async () => {
+      // Freeze frame-driven growth so the jump itself must do the mounting.
+      vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0);
+      Element.prototype.scrollIntoView = vi.fn();
+      const user = userEvent.setup({ delay: null });
+      setup({ initialSegments: manySegments });
+      expect(screen.queryByTestId('speaker-row-350')).not.toBeInTheDocument();
+
+      await user.type(screen.getByPlaceholderText('søg i transskription'), 'Linje 350');
+      await user.keyboard('{Enter}');
+
+      await waitFor(() => {
+        expect(screen.getByTestId('speaker-row-350')).toBeInTheDocument();
+      });
+      vi.mocked(window.requestAnimationFrame).mockRestore();
     });
   });
 });
