@@ -7,6 +7,7 @@ vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   armMeeting: vi.fn(),
   disarmMeeting: vi.fn(),
+  checkReady: vi.fn(),
 }));
 vi.mock('./auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./auth')>()),
@@ -14,9 +15,9 @@ vi.mock('./auth', async (importOriginal) => ({
   getBearerToken: vi.fn(),
 }));
 
-import { ApiError, armMeeting, disarmMeeting, type ArmResponse } from './api';
+import { ApiError, armMeeting, checkReady, disarmMeeting, type ArmResponse } from './api';
 import { getBearerToken, loadConfig } from './auth';
-import type { AsyncResult, CustomProperties, OfficeApi, OrganizerItem } from './office';
+import type { AsyncResult, CustomProperties, EmailAddressDetails, OfficeApi, OrganizerItem } from './office';
 import { arm, disarm, start, type State } from './pane';
 
 const CLIENT = '33333333-3333-3333-3333-333333333333';
@@ -24,6 +25,8 @@ const TENANT = '11111111-1111-1111-1111-111111111111';
 const JOIN = 'https://teams.microsoft.com/meet/399000000000001?p=FaKeFaKeFaKe0001';
 const START = new Date('2026-11-03T09:00:00.000Z');
 const END = new Date('2026-11-03T10:00:00.000Z');
+const INVITE = 'os2taletiltekst@kommune.dk';
+const NO_LINK = '<p>Dagsorden</p>';
 
 /** The pane's markup, from the real taskpane.html, so a missing id fails here. */
 const html = readFileSync(path.join(__dirname, 'taskpane.html'), 'utf8');
@@ -41,9 +44,25 @@ function fakeOutlook({
   body = `<a href="${JOIN}">Deltag</a>`,
   props: initial = {} as Record<string, unknown>,
   series = 'none' as 'none' | 'series' | 'occurrence' | 'legacy',
+  required = [] as EmailAddressDetails[],
+  optional = [] as EmailAddressDetails[],
 } = {}) {
   const store: Record<string, unknown> = { ...initial };
   const ok = <T>(value: T): AsyncResult<T> => ({ status: 'succeeded', value });
+  const attendees = { required: [...required], optional: [...optional] };
+  const setCalls: string[] = [];
+  const recipients = (list: keyof typeof attendees) => ({
+    getAsync: (cb: (r: AsyncResult<EmailAddressDetails[]>) => void) => cb(ok([...attendees[list]])),
+    addAsync: (add: EmailAddressDetails[], cb: (r: AsyncResult<void>) => void) => {
+      attendees[list].push(...add);
+      cb(ok(undefined));
+    },
+    setAsync: (set: EmailAddressDetails[], cb: (r: AsyncResult<void>) => void) => {
+      setCalls.push(list);
+      attendees[list] = [...set];
+      cb(ok(undefined));
+    },
+  });
   const props: CustomProperties = {
     get: (k) => store[k],
     set: (k, v) => { store[k] = v; },
@@ -55,6 +74,8 @@ function fakeOutlook({
     end: { getAsync: (cb: (r: AsyncResult<Date>) => void) => cb(ok(END)) },
     body: { getAsync: (_coercion: string, cb: (r: AsyncResult<string>) => void) => cb(ok(body)) },
     loadCustomPropertiesAsync: (cb: (r: AsyncResult<CustomProperties>) => void) => cb(ok(props)),
+    requiredAttendees: recipients('required'),
+    optionalAttendees: recipients('optional'),
     ...(series === 'legacy'
       ? {}
       : {
@@ -69,12 +90,15 @@ function fakeOutlook({
     onReady: async () => ({ host: 'Outlook', platform: 'OfficeOnline' }),
     CoercionType: { Html: 'html', Text: 'text' },
     AsyncResultStatus: { Succeeded: 'succeeded', Failed: 'failed' },
-    context: { mailbox: { item }, requirements: { isSetSupported: () => true } },
+    context: { mailbox: { item, userProfile: { emailAddress: 'anna@syddjurs.dk' } }, requirements: { isSetSupported: () => true } },
   } as unknown as OfficeApi;
-  return { office, item, store };
+  return { office, item, store, attendees, setCalls };
 }
 
-const CONFIG = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const, deletesRecording: true };
+const CONFIG = {
+  clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const,
+  deletesRecording: true, inviteAddress: null as string | null,
+};
 
 function armResponse(overrides: Partial<ArmResponse> = {}): ArmResponse {
   return {
@@ -92,13 +116,14 @@ function armResponse(overrides: Partial<ArmResponse> = {}): ArmResponse {
 }
 
 function stateFor(o: ReturnType<typeof fakeOutlook>, overrides: Partial<State> = {}): State {
-  return { office: o.office, item: o.item, joinUrl: JOIN, armedId: null, config: null, ...overrides };
+  return { office: o.office, item: o.item, joinUrl: JOIN, armedId: null, invite: null, config: null, ...overrides };
 }
 
 beforeEach(() => {
   document.body.innerHTML = main;
   vi.mocked(loadConfig).mockResolvedValue(CONFIG);
   vi.mocked(getBearerToken).mockResolvedValue('token');
+  vi.mocked(checkReady).mockResolvedValue({ ready: true });
 });
 
 afterEach(() => {
@@ -316,5 +341,94 @@ describe('start', () => {
     expect(text('recording-note')).toBe('');
     expect(document.querySelector('.note')!.textContent).not.toMatch(/slet/);
     expect(visible('arm')).toBe(true);
+  });
+});
+
+describe('the invite address, on a meeting with no Teams link yet', () => {
+  const INVITED = 'OS2taletiltekst er tilføjet. Send invitationen, så slås mødet til.';
+  const click = (id: string) => document.getElementById(id)!.click();
+  const status = () => document.getElementById('status')!;
+
+  async function open(options: Parameters<typeof fakeOutlook>[0] = {}) {
+    vi.mocked(loadConfig).mockResolvedValue({ ...CONFIG, inviteAddress: INVITE });
+    const o = fakeOutlook({ body: NO_LINK, ...options });
+    (globalThis as { Office?: unknown }).Office = o.office;
+    await start();
+    return o;
+  }
+
+  it('offers "Tilføj OS2taletiltekst"', async () => {
+    await open();
+
+    expect(visible('invite')).toBe(true);
+    expect(text('invite')).toBe('Tilføj OS2taletiltekst');
+    expect(visible('uninvite')).toBe(false);
+    expect(visible('arm')).toBe(false);
+    expect(text('status')).toMatch(/Tilføj OS2taletiltekst som deltager/);
+  });
+
+  it('says it is added and offers "Fjern" when the address is already on the meeting', async () => {
+    await open({ required: [{ emailAddress: INVITE.toUpperCase(), displayName: 'OS2taletiltekst' }] });
+
+    expect(text('status')).toBe(INVITED);
+    expect(visible('uninvite')).toBe(true);
+    expect(text('uninvite')).toBe('Fjern OS2taletiltekst');
+    expect(visible('invite')).toBe(false);
+  });
+
+  it('adds the address after checking the user can be switched on', async () => {
+    const o = await open();
+
+    click('invite');
+
+    await vi.waitFor(() => expect(text('status')).toBe(INVITED));
+    expect(checkReady).toHaveBeenCalledWith('token', 'anna@syddjurs.dk');
+    expect(o.attendees.optional).toEqual([{ emailAddress: INVITE, displayName: 'OS2taletiltekst' }]);
+    expect(visible('uninvite')).toBe(true);
+    expect(visible('invite')).toBe(false);
+  });
+
+  it('shows the server\'s reason and adds nothing when the user cannot be switched on', async () => {
+    vi.mocked(checkReady).mockRejectedValue(
+      new ApiError('Outlook-tilføjelsesprogrammet er ikke slået til for dig endnu. Kontakt jeres IT-administrator.', 'not_allowed', 403),
+    );
+    const o = await open();
+
+    click('invite');
+
+    await vi.waitFor(() => expect(status().dataset.tone).toBe('error'));
+    expect(text('status')).toMatch(/ikke slået til for dig endnu/);
+    expect(o.attendees.optional).toEqual([]);
+    expect(visible('invite')).toBe(true);
+  });
+
+  it.each(['required', 'optional'] as const)('"Fjern" takes the address off the %s attendees', async (list) => {
+    const others = [{ emailAddress: 'a@kommune.dk', displayName: 'A' }];
+    const o = await open({ [list]: [...others, { emailAddress: INVITE, displayName: 'OS2taletiltekst' }] });
+
+    click('uninvite');
+
+    await vi.waitFor(() => expect(visible('invite')).toBe(true));
+    expect(o.attendees[list]).toEqual(others);
+    expect(o.setCalls).toEqual([list]);
+    expect(visible('uninvite')).toBe(false);
+    expect(text('status')).toMatch(/fjernet/);
+  });
+
+  it('keeps "Slå til" for a meeting that has a Teams link', async () => {
+    await open({ body: `<a href="${JOIN}">Deltag</a>` });
+
+    expect(visible('arm')).toBe(true);
+    expect(visible('invite')).toBe(false);
+    expect(visible('uninvite')).toBe(false);
+  });
+
+  it('offers nothing to add when the server has no invite address', async () => {
+    (globalThis as { Office?: unknown }).Office = fakeOutlook({ body: NO_LINK }).office;
+
+    await start();
+
+    expect(visible('invite')).toBe(false);
+    expect(text('status')).toMatch(/send invitationen/);
   });
 });

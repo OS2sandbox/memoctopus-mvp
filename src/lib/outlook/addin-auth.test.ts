@@ -31,7 +31,8 @@ import {
   assertAddinAllowed,
   authenticateAddinRequest,
   bearerToken,
-  userIdForClaims,
+  userIdForObjectId,
+  userIdForSub,
   verifyAddinIdToken,
   verifyAddinToken,
 } from './addin-auth';
@@ -223,11 +224,7 @@ describe('verifyAddinIdToken (OUTLOOK_ADDIN_CLIENT_ID)', () => {
   }
 
   it('accepts an ID token for the add-in app from our tenant, and lowercases the oid', async () => {
-    await expect(verifyAddinIdToken(await idToken(), ID_CONFIG, keys)).resolves.toEqual({
-      sub: 'pairwise-sub-of-the-addin-app',
-      oid: OID,
-      tid: TENANT,
-    });
+    await expect(verifyAddinIdToken(await idToken(), ID_CONFIG, keys)).resolves.toEqual({ oid: OID });
   });
 
   const refused: [string, JWTPayload][] = [
@@ -269,12 +266,12 @@ describe('bearerToken', () => {
   });
 });
 
-describe('userIdForClaims', () => {
+describe('userIdForSub', () => {
   beforeEach(() => mockQuery.mockReset());
 
   it('finds the user by the Microsoft account id (sub)', async () => {
     mockQuery.mockResolvedValue({ rows: [{ user_id: 'user-1' }] });
-    await expect(userIdForClaims({ sub: 'pairwise-sub-1' })).resolves.toBe('user-1');
+    await expect(userIdForSub('pairwise-sub-1')).resolves.toBe('user-1');
     const [sql, params] = mockQuery.mock.calls[0];
     expect(sql).toMatch(/provider_id = 'microsoft' AND account_id = \$1/);
     expect(params).toEqual(['pairwise-sub-1']);
@@ -282,18 +279,18 @@ describe('userIdForClaims', () => {
 
   it('refuses someone who never signed in to the dashboard with Microsoft', async () => {
     mockQuery.mockResolvedValue({ rows: [] });
-    const err = await refusal(userIdForClaims({ sub: 'x' }));
+    const err = await refusal(userIdForSub('x'));
     expect(err.code).toBe('no_account');
     expect(err.status).toBe(403);
   });
 
   it('refuses to guess when two users share an account id', async () => {
     mockQuery.mockResolvedValue({ rows: [{ user_id: 'a' }, { user_id: 'b' }] });
-    expect((await refusal(userIdForClaims({ sub: 'x' }))).code).toBe('no_account');
+    expect((await refusal(userIdForSub('x'))).code).toBe('no_account');
   });
 });
 
-describe('userIdForClaims in id mode (by object id)', () => {
+describe('userIdForObjectId (id mode)', () => {
   const OID = '22222222-2222-2222-2222-222222222222';
   /** An ID token as better-auth stored it at dashboard sign-in; unsigned is fine, it is only read. */
   const stored = (claims: Record<string, unknown>) =>
@@ -314,13 +311,13 @@ describe('userIdForClaims in id mode (by object id)', () => {
         { user_id: 'user-1', id_token: stored({ sub: 'dashboard-sub', oid: OID.toUpperCase(), tid: TENANT.toUpperCase() }) },
         { user_id: 'user-junk', id_token: 'not-a-jwt' },
       ]);
-    await expect(userIdForClaims(claims, 'id')).resolves.toBe('user-1');
+    await expect(userIdForObjectId(claims.oid, claims.tid)).resolves.toBe('user-1');
     expect(mockQuery.mock.calls.some(([sql]) => /provider_id = 'microsoft' AND id_token IS NOT NULL/.test(sql))).toBe(true);
   });
 
   it('finds the user by the oid copied to external_identities once the stored ID token is scrubbed', async () => {
     answer([], [{ user_id: 'user-1' }]);
-    await expect(userIdForClaims(claims, 'id')).resolves.toBe('user-1');
+    await expect(userIdForObjectId(claims.oid, claims.tid)).resolves.toBe('user-1');
     const [sql, params] = mockQuery.mock.calls.find(([q]) => q.includes('external_identities'))!;
     expect(sql).toMatch(/provider_id = 'microsoft'/);
     expect(params).toEqual([OID, TENANT]);
@@ -328,18 +325,18 @@ describe('userIdForClaims in id mode (by object id)', () => {
 
   it('does not match the same oid in another tenant', async () => {
     answer([{ user_id: 'user-1', id_token: stored({ oid: OID, tid: OTHER_TENANT }) }]);
-    expect((await refusal(userIdForClaims(claims, 'id'))).code).toBe('no_account');
+    expect((await refusal(userIdForObjectId(claims.oid, claims.tid))).code).toBe('no_account');
   });
 
   it('refuses when nobody matches, and when two users do', async () => {
     answer([]);
-    expect((await refusal(userIdForClaims(claims, 'id'))).code).toBe('no_account');
+    expect((await refusal(userIdForObjectId(claims.oid, claims.tid))).code).toBe('no_account');
 
     answer([
         { user_id: 'a', id_token: stored({ oid: OID, tid: TENANT }) },
         { user_id: 'b', id_token: stored({ oid: OID, tid: TENANT }) },
       ]);
-    expect((await refusal(userIdForClaims(claims, 'id'))).code).toBe('no_account');
+    expect((await refusal(userIdForObjectId(claims.oid, claims.tid))).code).toBe('no_account');
   });
 
   it('accepts one user with two account rows for the same oid', async () => {
@@ -347,12 +344,7 @@ describe('userIdForClaims in id mode (by object id)', () => {
         { user_id: 'user-1', id_token: stored({ oid: OID, tid: TENANT }) },
         { user_id: 'user-1', id_token: stored({ oid: OID, tid: TENANT }) },
       ]);
-    await expect(userIdForClaims(claims, 'id')).resolves.toBe('user-1');
-  });
-
-  it('never matches without an oid', async () => {
-    expect((await refusal(userIdForClaims({ ...claims, oid: undefined }, 'id'))).code).toBe('no_account');
-    expect(mockQuery).not.toHaveBeenCalled();
+    await expect(userIdForObjectId(claims.oid, claims.tid)).resolves.toBe('user-1');
   });
 });
 

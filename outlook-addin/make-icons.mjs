@@ -39,5 +39,5 @@ function tile(size) {
 for (const size of SIZES) {
   const out = join(here, 'assets', `icon-${size}.png`);
   await sharp(Buffer.from(tile(size)), { density: 72 * 4 }).resize(size, size).png().toFile(out);
-  console.log(`wrote ${out}`);
+  console.info(`wrote ${out}`);
 }

@@ -1,4 +1,8 @@
-import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
+
+vi.mock('./provider', () => ({ insertMeeting: vi.fn() }));
+
+import { insertMeeting, type ProviderOutcome } from './provider';
 import { getBearerToken, needsInteraction, parseConfig, pickToken, secondsLeft, signInErrorCode } from './auth';
 import { armedMessage, noLinkMessage, readArmedId, writeArmedId } from './meeting';
 import type { AsyncResult, CustomProperties, OfficeApi, OrganizerItem } from './office';
@@ -7,24 +11,38 @@ const CLIENT = '33333333-3333-3333-3333-333333333333';
 const TENANT = '11111111-1111-1111-1111-111111111111';
 
 describe('parseConfig', () => {
-  it('accepts the server config, defaulting to the access token', () => {
-    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`] }))
-      .toEqual({ clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: false });
+  it('accepts the server config with the access token', () => {
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' }))
+      .toEqual({
+        clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api',
+        deletesRecording: false, inviteAddress: null,
+      });
   });
   it('accepts the ID-token mode', () => {
     expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['openid', 'profile'], token: 'id' }))
       .toMatchObject({ token: 'id', scopes: ['openid', 'profile'] });
   });
-  it('refuses a token mode it does not know', () => {
-    expect(() => parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'saml' }))
+  it.each([['saml'], [undefined]])('refuses a token mode it does not know (%s)', (token) => {
+    expect(() => parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token }))
       .toThrow(/ufuldstændig/);
   });
   it('accepts the server config', () => {
-    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true }))
-      .toEqual({ clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: true });
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: true }))
+      .toEqual({
+        clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api',
+        deletesRecording: true, inviteAddress: null,
+      });
+  });
+  it('takes the invite address the server names, and nothing that is not an address', () => {
+    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'api' };
+    expect(parseConfig({ ...base, inviteAddress: 'os2taletiltekst@kommune.dk' }).inviteAddress)
+      .toBe('os2taletiltekst@kommune.dk');
+    for (const inviteAddress of [null, undefined, '', 'kommune.dk', 42]) {
+      expect(parseConfig({ ...base, inviteAddress }).inviteAddress).toBeNull();
+    }
   });
   it('promises no deletion unless the server says it deletes the recording', () => {
-    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'] };
+    const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'api' };
     expect(parseConfig({ ...base, deletesRecording: false }).deletesRecording).toBe(false);
     expect(parseConfig(base).deletesRecording).toBe(false);
     expect(parseConfig({ ...base, deletesRecording: 'true' }).deletesRecording).toBe(false);
@@ -40,7 +58,7 @@ describe('parseConfig', () => {
 });
 
 describe('pickToken and secondsLeft', () => {
-  const base = { clientId: CLIENT, tenantId: TENANT, scopes: ['x'], deletesRecording: false };
+  const base = { clientId: CLIENT, tenantId: TENANT, scopes: ['x'], deletesRecording: false, inviteAddress: null };
   const res = { accessToken: 'the-access-token', idToken: 'the-id-token' };
 
   it('sends the token the server asked for', () => {
@@ -95,7 +113,10 @@ describe('getBearerToken', () => {
     acquireTokenPopup: vi.fn(),
   };
   const createApp = vi.fn(async () => app);
-  const config = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const, deletesRecording: true };
+  const config = {
+    clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const,
+    deletesRecording: true, inviteAddress: null,
+  };
   const interactionRequired = Object.assign(new Error('AADSTS65001'), { name: 'InteractionRequiredAuthError' });
 
   beforeEach(() => {
@@ -279,5 +300,39 @@ describe('the note on the appointment', () => {
     } as unknown as OrganizerItem;
     expect(await readArmedId(office, item, here)).toBeNull();
     await expect(writeArmedId(office, item, { id: 'ol-1', ...here })).resolves.toBeUndefined();
+  });
+});
+
+describe('the menu command (commands.ts)', () => {
+  type Handler = (event: { completed(options?: { allowEvent?: boolean }): void }) => void;
+  let handler: Handler | undefined;
+
+  beforeAll(async () => {
+    (globalThis as { Office?: unknown }).Office = {
+      onReady: async () => ({}),
+      context: { mailbox: { item: {} } },
+      actions: { associate: (_name: string, h: Handler) => { handler = h; } },
+    };
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    await import('./commands');
+  });
+  afterAll(() => {
+    delete (globalThis as { Office?: unknown }).Office;
+  });
+
+  // Outlook's allowEvent: true means the command did its job.
+  it.each([
+    ['armed', true],
+    ['already_ours', true],
+    ['invited', true],
+    ['no_link', false],
+    ['failed', false],
+  ] as const)('completes a %s outcome with allowEvent %s', async (outcome: ProviderOutcome, allowEvent) => {
+    vi.mocked(insertMeeting).mockResolvedValue(outcome);
+    const completed = vi.fn();
+
+    handler!({ completed });
+
+    await vi.waitFor(() => expect(completed).toHaveBeenCalledWith({ allowEvent }));
   });
 });

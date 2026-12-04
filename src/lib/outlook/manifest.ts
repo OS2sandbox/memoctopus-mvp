@@ -9,12 +9,16 @@
  * ADDIN_VERSION whenever the output changes (manifest.test.ts pins the output's
  * hash to the version, so a change without a bump fails the tests).
  *
- * 1.1: the add-in is also an online-meeting provider (outlook-addin/src/provider.ts).
- * Its one function command creates and arms the Teams meeting itself, and Outlook
- * offers it in place of its own Teams toggle on a new meeting when the add-in is
- * admin-installed. That writes the join link into the invitation, hence
- * ReadWriteItem (1.0 was ReadItem). To roll back, upload a 1.0 manifest again:
- * buildManifest() as of commit 98fd3ab.
+ * 1.1: the add-in declares itself an online-meeting provider, which gives it one
+ * function command, "Teams-møde med referat" (outlook-addin/src/provider.ts). The
+ * command arms the Teams meeting Outlook's own toggle made, or, before send, adds
+ * the invite address as a participant; it never creates a meeting, and on the web
+ * it does not replace Outlook's toggle (docs/outlook-addin.md). Adding a
+ * participant writes to the item, hence ReadWriteItem (1.0 was ReadItem). The
+ * manifest's own XML comment and the command's tooltip still describe the dropped
+ * "own meeting" idea. shortcut: they are manifest output, so they wait for the
+ * next ADDIN_VERSION bump, which needs a re-upload. To roll back, upload a 1.0
+ * manifest again: buildManifest() as of commit 98fd3ab.
  */
 
 /** The add-in's id unless OUTLOOK_ADDIN_ID says otherwise: the one it first shipped with. */

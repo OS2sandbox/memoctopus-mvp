@@ -9,6 +9,7 @@ import { teamsFailureCode } from './failure-code';
 import { classifyGraphError, GraphError } from './graph-client';
 import { parseGraphDate } from './graph-dates';
 import { getMeeting } from './meeting-resolver';
+import { pollerDisabled } from './poller-switch';
 import { processTeamsMeeting, type PipelineOutcome } from './pipeline';
 import { deleteRecordingFromDrive, type RecordingCleanupResult } from './recording-cleanup';
 import {
@@ -612,12 +613,6 @@ function pollIntervalMs(): number {
   const raw = process.env.TEAMS_POLL_INTERVAL_MS?.trim() || undefined;
   const parsed = raw ? Number(raw) : NaN;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_POLL_INTERVAL_MS;
-}
-
-function pollerDisabled(): boolean {
-  if (process.env.TEAMS_POLLER_DISABLED?.trim() === 'true') return true;
-  if (process.env.NODE_ENV === 'test') return true;
-  return Boolean(process.env.VITEST);
 }
 
 let stopCurrent: (() => void) | null = null;

@@ -1,13 +1,16 @@
 /**
  * The task pane's behaviour: reads the meeting's Teams link from the invitation,
  * signs in with NAA, and asks OS2taletiltekst to switch the meeting on (or off
- * again). Everything after that is the server's Graph pipeline. Nothing from the
- * meeting body is ever written into the page as HTML: only the extracted link
+ * again). On a meeting with no link yet it adds or removes the server's invite
+ * address instead (invite.ts), and the server arms the meeting once the
+ * invitation is sent. Everything after that is the server's Graph pipeline.
+ * Nothing from the meeting body is ever written into the page as HTML: only the extracted link
  * leaves this pane. taskpane.ts starts it; the tests drive it directly.
  */
 
-import { ApiError, armMeeting, disarmMeeting } from './api';
+import { ApiError, armMeeting, checkReady, disarmMeeting } from './api';
 import { getBearerToken, loadConfig, type AddinConfig } from './auth';
+import { addInvite, isInvited, removeInvite } from './invite';
 import {
   armedMessage,
   noLinkMessage,
@@ -38,7 +41,7 @@ function show(id: string, visible: boolean): void {
 }
 
 function busy(on: boolean): void {
-  for (const id of ['arm', 'disarm']) ($(id) as HTMLButtonElement).disabled = on;
+  for (const id of ['arm', 'disarm', 'invite', 'uninvite']) ($(id) as HTMLButtonElement).disabled = on;
 }
 
 function errorText(err: unknown): string {
@@ -53,12 +56,18 @@ export interface State {
   item: OrganizerItem;
   joinUrl: string | null;
   armedId: string | null;
+  /** The invite address, on a meeting with no Teams link yet; null where it is not offered. */
+  invite: { address: string; added: boolean } | null;
   config: AddinConfig | null;
 }
+
+const INVITED = 'OS2taletiltekst er tilføjet. Send invitationen, så slås mødet til.';
 
 function render(state: State): void {
   show('arm', state.joinUrl != null && state.armedId == null);
   show('disarm', state.armedId != null);
+  show('invite', state.invite?.added === false);
+  show('uninvite', state.invite?.added === true);
 }
 
 /** What happens to the recording, as this server is set up. Nothing until it is known. */
@@ -131,6 +140,41 @@ export async function disarm(state: State): Promise<void> {
   }
 }
 
+/** Adds the invite address, once the server has said it could arm this user's meeting. */
+async function invite(state: State): Promise<void> {
+  if (!state.invite) return;
+  busy(true);
+  say('Tilføjer OS2taletiltekst …', 'info');
+  try {
+    state.config ??= await loadConfig();
+    await checkReady(await getBearerToken(state.config), state.office.context.mailbox.userProfile.emailAddress);
+    await addInvite(state.office, state.item, state.invite.address);
+    state.invite.added = true;
+    say(INVITED, 'ok');
+  } catch (err) {
+    say(errorText(err), 'error');
+  } finally {
+    busy(false);
+    render(state);
+  }
+}
+
+async function uninvite(state: State): Promise<void> {
+  if (!state.invite) return;
+  busy(true);
+  say('Fjerner OS2taletiltekst …', 'info');
+  try {
+    await removeInvite(state.office, state.item, state.invite.address);
+    state.invite.added = false;
+    say('OS2taletiltekst er fjernet fra mødets deltagere.', 'ok');
+  } catch (err) {
+    say(errorText(err), 'error');
+  } finally {
+    busy(false);
+    render(state);
+  }
+}
+
 export async function start(): Promise<void> {
   const office = getOffice();
   if (!office) {
@@ -152,9 +196,11 @@ export async function start(): Promise<void> {
     return;
   }
 
-  const state: State = { office, item, joinUrl: null, armedId: null, config: null };
+  const state: State = { office, item, joinUrl: null, armedId: null, invite: null, config: null };
   $('arm').addEventListener('click', () => void arm(state));
   $('disarm').addEventListener('click', () => void disarm(state));
+  $('invite').addEventListener('click', () => void invite(state));
+  $('uninvite').addEventListener('click', () => void uninvite(state));
 
   try {
     const [link, times, recurring, config] = await Promise.all([
@@ -179,6 +225,15 @@ export async function start(): Promise<void> {
           ? 'OS2taletiltekst er slået til for mødet.'
           : 'Mødet har et Teams-link. Slå OS2taletiltekst til, så bliver mødet optaget og transskriberet.',
         armedId ? 'ok' : 'info',
+      );
+    } else if (link.reason === 'none' && config?.inviteAddress) {
+      const added = await isInvited(office, item, config.inviteAddress);
+      state.invite = { address: config.inviteAddress, added };
+      say(
+        added
+          ? INVITED
+          : 'Mødet har endnu intet Teams-link. Tilføj OS2taletiltekst som deltager, slå "Teams-møde" til, og send invitationen. Så bliver mødet optaget og transskriberet.',
+        added ? 'ok' : 'info',
       );
     } else {
       say(noLinkMessage(link), link.reason === 'none' ? 'warn' : 'error');

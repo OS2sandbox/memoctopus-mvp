@@ -1,4 +1,4 @@
-import { resolveJoinUrl, type ResolvedMeeting } from '@/lib/teams/meeting-resolver';
+import { resolveJoinUrl } from '@/lib/teams/meeting-resolver';
 import { registerTeamsMeeting, type RegisterProgress } from '@/lib/teams/register';
 import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/store';
 
@@ -7,7 +7,7 @@ import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/st
  * as the dashboard's "Mødelink" box, marked `origin = 'outlook'` so the storage
  * rule applies (the recording stays in Teams until the user opens the meeting in
  * OS2taletiltekst). Shared by POST /api/outlook/meetings (the link read from the
- * invitation) and POST /api/outlook/online-meetings (a meeting the add-in created).
+ * invitation) and the invite mailbox (src/lib/teams/invite-mailbox.ts).
  *
  * There is no browser meeting yet, so the id is minted here, and the dashboard
  * imports the meeting from GET /api/teams/meetings the next time it loads.
@@ -20,13 +20,11 @@ import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/st
  * Throws GraphError / ResolveError for the caller's error mapping.
  */
 
-export interface ArmFromOutlookInput {
+interface ArmFromOutlookInput {
   joinUrl: string;
   /** The appointment's own times; null when unknown or not a window. */
   occurrenceStart: Date | null;
   occurrenceEnd: Date | null;
-  /** Already resolved by the caller, to save a Graph call. */
-  resolved?: ResolvedMeeting;
 }
 
 export interface ArmFromOutlookResult {
@@ -43,20 +41,6 @@ export interface ArmFromOutlookResult {
 
 const ACTIVE = (row: TeamsMeetingRow) => row.state !== 'ready' && row.state !== 'failed';
 
-/** An ISO instant from the pane, or null. Anything unparseable is ignored. */
-export function parseInstant(value: unknown): Date | null {
-  if (typeof value !== 'string' || value.length > 40) return null;
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-/** The appointment's start and end from the pane, both or neither: a window or nothing. */
-export function parseWindow(start: unknown, end: unknown): { start: Date | null; end: Date | null } {
-  const s = parseInstant(start);
-  const e = parseInstant(end);
-  return s && e && e > s ? { start: s, end: e } : { start: null, end: null };
-}
-
 function sameInstant(a: Date | null, b: Date | null): boolean {
   return a == null || b == null ? a === b : a.getTime() === b.getTime();
 }
@@ -72,7 +56,7 @@ export async function armFromOutlook(
   progress: ArmProgress = {},
 ): Promise<ArmFromOutlookResult> {
   const { joinUrl, occurrenceStart, occurrenceEnd } = input;
-  const resolved = input.resolved ?? (await resolveJoinUrl(userId, joinUrl));
+  const resolved = await resolveJoinUrl(userId, joinUrl);
   const rows = (await listTeamsMeetingsByGraphId(userId, resolved.graphMeetingId)).filter(ACTIVE);
 
   const fromDashboard = rows.find((r) => r.origin !== 'outlook');
@@ -108,7 +92,7 @@ export async function armFromOutlook(
     keepState: reuse != null,
   }, progress);
 
-  console.log(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
+  console.info(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
 
   return {
     id: row.id,

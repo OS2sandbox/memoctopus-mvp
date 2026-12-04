@@ -1,24 +1,29 @@
 /**
  * The add-in's menu command, "Teams-møde med referat" (manifest 1.1, the one
  * function command a meeting-provider add-in may have). It switches OS2taletiltekst
- * on for the Teams meeting Outlook's own toggle made, without opening the pane:
+ * on without opening the pane:
  *
- *   1. reads the invitation's Teams link,
- *   2. arms that meeting, exactly as the pane's "Slå til" does,
- *   3. notes the meeting on the appointment, so the pane can switch it off.
+ *   - on a meeting with a Teams link (a sent invitation), it arms that meeting,
+ *     exactly as the pane's "Slå til" does, and notes it on the appointment so the
+ *     pane can switch it off;
+ *   - on a meeting with no link yet, it adds the server's invite address as a
+ *     participant (invite.ts), once the server has said it could arm this user's
+ *     meeting. The server arms it when the sent invitation reaches that mailbox.
  *
  * On the web and in new Outlook the link is only there once the invitation has
- * been sent, so before that it says to send and reopen. Saving the appointment
- * from the add-in does not help: Outlook on the web then creates no Teams meeting
- * and switches its own toggle off (tried 2026-11-06).
+ * been sent, after any add-in's last chance to act. Saving the appointment from
+ * the add-in does not help: Outlook on the web then creates no Teams meeting and
+ * switches its own toggle off (tried 2026-11-06). Without an invite address the
+ * command says to send and reopen.
  *
  * It never makes a Teams meeting of its own: Outlook shows its Join button only
  * for meetings made by its own toggle, so those are the ones worth arming.
  * Outcomes are shown in the form's notification bar (at most 150 characters).
  */
 
-import { ApiError, armMeeting } from './api';
+import { ApiError, armMeeting, checkReady } from './api';
 import { getBearerToken, loadConfig } from './auth';
+import { addInvite } from './invite';
 import { armedMessage, noLinkMessage, readArmedId, readJoinLink, readTimes, writeArmedId } from './meeting';
 import type { OfficeApi, ProviderItem } from './office';
 
@@ -56,12 +61,34 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-export type ProviderOutcome = 'armed' | 'already_ours' | 'no_link' | 'failed';
+export type ProviderOutcome = 'armed' | 'already_ours' | 'invited' | 'no_link' | 'failed';
+
+/**
+ * Adds the invite address, after the server has said it could arm this user's
+ * meeting: nobody hears it when that fails later. A refusal shows the server's
+ * own message alone, which says what to do; behind a prefix it would not fit.
+ */
+async function invite(office: OfficeApi, item: ProviderItem, address: string, token: string): Promise<ProviderOutcome> {
+  try {
+    await checkReady(token, office.context.mailbox.userProfile.emailAddress);
+    await addInvite(office, item, address);
+  } catch (err) {
+    console.warn('[os2taletiltekst] menu command: invite failed:', err);
+    await notify(item, 'error', errorText(err));
+    return 'failed';
+  }
+  await notify(item, 'ok', 'OS2taletiltekst er tilføjet. Husk Teams-møde, og send.');
+  return 'invited';
+}
 
 export async function insertMeeting(office: OfficeApi, item: ProviderItem): Promise<ProviderOutcome> {
   await notify(item, 'progress', 'Slår OS2taletiltekst til …');
   try {
     const link = await readJoinLink(office, item);
+    if (!link.ok && link.reason === 'none') {
+      const config = await loadConfig();
+      if (config.inviteAddress) return await invite(office, item, config.inviteAddress, await getBearerToken(config));
+    }
     if (!link.ok) {
       const message = link.reason === 'none' ? NO_LINK_NOTICE : noLinkMessage(link);
       await notify(item, 'error', message);

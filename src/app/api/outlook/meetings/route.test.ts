@@ -109,6 +109,12 @@ describe('POST /api/outlook/meetings', () => {
     expect((await post({ joinUrl: JOIN })).status).toBe(403);
   });
 
+  it.each([[null], ['text'], [[]], [{}], [{ joinUrl: 42 }]])('answers 400, not a crash, to the body %j', async (body) => {
+    const res = await post(body);
+    expect(res.status).toBe(400);
+    expect(mockResolve).not.toHaveBeenCalled();
+  });
+
   it('refuses a link that is not a Teams link, before touching Graph', async () => {
     const res = await post({ joinUrl: 'https://evil.example/l/meetup-join/x' });
     expect(res.status).toBe(400);

@@ -82,12 +82,9 @@ export class AddinAuthError extends Error {
   }
 }
 
-/** What a verified token says about its user: the Microsoft account id. */
+/** What a verified access token (`api` mode) says about its user: the Microsoft account id. */
 export interface AddinClaims {
   sub: string;
-  /** Entra object id and tenant: set by the ID-token check (`id` mode) only. */
-  oid?: string;
-  tid?: string;
 }
 
 /** One key set per tenant; jose caches the keys and refetches on an unknown `kid`. */
@@ -190,7 +187,7 @@ export async function verifyAddinIdToken(
   token: string,
   config: { clientId: string; tenantId: string },
   keys: JWTVerifyGetKey = tenantKeys(config.tenantId),
-): Promise<AddinClaims> {
+): Promise<{ oid: string }> {
   let payload: JWTPayload;
   try {
     ({ payload } = await jwtVerify(token, keys, {
@@ -214,7 +211,8 @@ export async function verifyAddinIdToken(
   if (!oid || !GUID_RE.test(oid)) throw new AddinAuthError('invalid_token', 'no object id');
   const sub = claimString(payload, 'sub');
   if (!sub) throw new AddinAuthError('invalid_token', 'no sub');
-  return { sub, oid, tid };
+  // The tenant is ours (checked above), so the object id alone names the user.
+  return { oid };
 }
 
 /** `oid` and `tid` from an ID token better-auth stored at sign-in; null if unreadable. */
@@ -238,7 +236,7 @@ function storedIdTokenClaims(idToken: string): { oid: string; tid: string } | nu
  * are scrubbed; the stored ID token is read as well, for a person whose last
  * sign-in predates that table and whose token has not been scrubbed yet.
  */
-async function userIdForObjectId(oid: string, tid: string): Promise<string> {
+export async function userIdForObjectId(oid: string, tid: string): Promise<string> {
   const users = new Set<string>();
   const identities = await pool.query<{ user_id: string }>(
     `SELECT user_id FROM public.external_identities
@@ -259,18 +257,13 @@ async function userIdForObjectId(oid: string, tid: string): Promise<string> {
 }
 
 /**
- * The better-auth user behind a verified token, by its Microsoft account: by
- * `sub` for an access token from the dashboard's own app (`api`), by object id
- * for an ID token from the add-in's app (`id`).
+ * The better-auth user behind a verified access token (`api` mode), by its
+ * Microsoft account id (`sub`).
  */
-export async function userIdForClaims(claims: AddinClaims, mode: 'api' | 'id' = 'api'): Promise<string> {
-  if (mode === 'id') {
-    if (!claims.oid || !claims.tid) throw new AddinAuthError('no_account', 'no object id');
-    return userIdForObjectId(claims.oid, claims.tid);
-  }
+export async function userIdForSub(sub: string): Promise<string> {
   const result = await pool.query<{ user_id: string }>(
     `SELECT user_id FROM accounts WHERE provider_id = 'microsoft' AND account_id = $1 LIMIT 2`,
-    [claims.sub],
+    [sub],
   );
   // Exactly one: an account id shared by two users would be a better-auth bug,
   // and guessing between them would act on the wrong person's meetings.
@@ -301,10 +294,13 @@ export async function authenticateAddinRequest(headers: Headers): Promise<string
   if (!config) throw new AddinAuthError('disabled');
   const token = bearerToken(headers.get('authorization'));
   if (!token) throw new AddinAuthError('missing_token');
-  const claims = config.token === 'id'
-    ? await verifyAddinIdToken(token, config)
-    : await verifyAddinToken(token, config);
-  const userId = await userIdForClaims(claims, config.token);
+  let userId: string;
+  if (config.token === 'id') {
+    const { oid } = await verifyAddinIdToken(token, config);
+    userId = await userIdForObjectId(oid, config.tenantId);
+  } else {
+    userId = await userIdForSub((await verifyAddinToken(token, config)).sub);
+  }
   await assertAddinAllowed(userId);
   return userId;
 }

@@ -25,9 +25,24 @@ export interface ComposeTime {
   getAsync(callback: (result: AsyncResult<Date>) => void): void;
 }
 
+/** One attendee as Outlook reports it (Mailbox 1.1); passed back as is to setAsync. */
+export interface EmailAddressDetails {
+  emailAddress: string;
+  displayName: string;
+}
+
+/** AppointmentCompose.requiredAttendees / .optionalAttendees (Mailbox 1.1). */
+export interface Recipients {
+  getAsync(callback: (result: AsyncResult<EmailAddressDetails[]>) => void): void;
+  addAsync(recipients: EmailAddressDetails[], callback: (result: AsyncResult<void>) => void): void;
+  setAsync(recipients: EmailAddressDetails[], callback: (result: AsyncResult<void>) => void): void;
+}
+
 export interface OrganizerItem {
   start: ComposeTime;
   end: ComposeTime;
+  requiredAttendees: Recipients;
+  optionalAttendees: Recipients;
   /** Mailbox 1.7: the series an occurrence belongs to; null for a single appointment or a series itself. */
   seriesId?: string | null;
   /** Mailbox 1.7: the series' pattern; the value is null for a single appointment. */
@@ -56,7 +71,11 @@ export interface OfficeApi {
   CoercionType: { Html: string; Text: string };
   AsyncResultStatus: { Succeeded: string; Failed: string };
   context: {
-    mailbox: { item: OrganizerItem | null };
+    mailbox: {
+      item: OrganizerItem | null;
+      /** Mailbox 1.0: the signed-in user, which on the organizer's form is the organizer. */
+      userProfile: { emailAddress: string };
+    };
     requirements: { isSetSupported(name: string, minVersion?: string): boolean };
   };
 }

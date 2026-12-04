@@ -25,9 +25,12 @@ export interface AddinConfig {
   token: 'api' | 'id';
   /** Whether the server deletes the recording from Teams once the transcript is saved. */
   deletesRecording: boolean;
+  /** The invite mailbox to add to a meeting with no Teams link yet; null while the server has none. */
+  inviteAddress: string | null;
 }
 
 const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ADDRESS_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Validates /api/outlook/config. Throws a Danish message for the pane. */
 export function parseConfig(raw: unknown): AddinConfig {
@@ -35,9 +38,7 @@ export function parseConfig(raw: unknown): AddinConfig {
   if (value.enabled !== true) {
     throw new Error('OS2taletiltekst er ikke slået til for Outlook endnu. Kontakt jeres IT-administrator.');
   }
-  const { clientId, tenantId, scopes } = value;
-  // A server from before the `id` mode sends no `token`; it means `api`.
-  const token = value.token ?? 'api';
+  const { clientId, tenantId, scopes, token } = value;
   if (
     typeof clientId !== 'string' || !GUID_RE.test(clientId)
     || typeof tenantId !== 'string' || !GUID_RE.test(tenantId)
@@ -46,8 +47,14 @@ export function parseConfig(raw: unknown): AddinConfig {
   ) {
     throw new Error('Serverens opsætning af Outlook-tilføjelsesprogrammet er ufuldstændig.');
   }
-  // Anything but an explicit true promises no deletion.
-  return { clientId, tenantId, scopes: scopes as string[], token, deletesRecording: value.deletesRecording === true };
+  // Anything but an explicit true promises no deletion, and anything but an
+  // address offers no invite: the add-in then works as it did without one.
+  const inviteAddress = typeof value.inviteAddress === 'string' && ADDRESS_RE.test(value.inviteAddress)
+    ? value.inviteAddress
+    : null;
+  return {
+    clientId, tenantId, scopes: scopes as string[], token, deletesRecording: value.deletesRecording === true, inviteAddress,
+  };
 }
 
 export async function loadConfig(): Promise<AddinConfig> {

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { outlookAddinConfig } from '@/lib/auth/providers';
+import { outlookAddinConfig, teamsInviteConfig } from '@/lib/auth/providers';
 import { ADDIN_SCOPE } from '@/lib/outlook/addin-auth';
 import { deleteRecordingEnabled } from '@/lib/teams/artifact-mode';
 
@@ -14,6 +14,10 @@ import { deleteRecordingEnabled } from '@/lib/teams/artifact-mode';
  * `deletesRecording` is for the pane's note on what happens to the recording:
  * it is deleted from OneDrive only while TEAMS_DELETE_RECORDING is on and not in
  * transcript-only mode, and the pane must not promise more than that.
+ *
+ * `inviteAddress` is the invite mailbox (TEAMS_INVITE_MAILBOX), which the add-in
+ * adds as a participant to a meeting that has no Teams link yet; null while the
+ * mailbox is off, and the add-in then works as before.
  */
 export async function GET() {
   const config = outlookAddinConfig();
@@ -25,5 +29,6 @@ export async function GET() {
     token: config.token,
     scopes: config.token === 'id' ? ['openid', 'profile'] : [`api://${config.clientId}/${ADDIN_SCOPE}`],
     deletesRecording: deleteRecordingEnabled(),
+    inviteAddress: teamsInviteConfig()?.mailbox ?? null,
   });
 }

@@ -19,7 +19,7 @@ await mkdir(out, { recursive: true });
 await build({
   entryPoints: {
     taskpane: join(here, 'src', 'taskpane.ts'),
-    // The test add-in's send event (manifest-test.xml) only.
+    // The menu command "Teams-møde med referat" (the manifest's FunctionFile).
     commands: join(here, 'src', 'commands.ts'),
   },
   outdir: out,

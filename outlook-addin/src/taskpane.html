@@ -24,8 +24,8 @@
   [data-tone="error"] { color: var(--error); }
   button { font: inherit; padding: 8px 14px; border-radius: 4px; cursor: pointer; }
   button[hidden] { display: none; }
-  #arm { border: 1px solid var(--accent); background: var(--accent); color: var(--bg); }
-  #disarm { border: 1px solid var(--muted); background: transparent; color: var(--fg); }
+  #arm, #invite { border: 1px solid var(--accent); background: var(--accent); color: var(--bg); }
+  #disarm, #uninvite { border: 1px solid var(--muted); background: transparent; color: var(--fg); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button:disabled { opacity: .5; cursor: default; }
   .note { margin-top: 24px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
@@ -41,6 +41,8 @@
   </p>
   <button id="arm" type="button" hidden>Slå OS2taletiltekst til</button>
   <button id="disarm" type="button" hidden>Slå OS2taletiltekst fra</button>
+  <button id="invite" type="button" hidden>Tilføj OS2taletiltekst</button>
+  <button id="uninvite" type="button" hidden>Fjern OS2taletiltekst</button>
   <p class="note">
     Når mødet er slut, åbner du det i OS2taletiltekst for at få referatet. Indtil da bliver optagelsen i Teams.
     Åbner du ikke mødet inden for 30 dage, henter OS2taletiltekst det ikke.
