@@ -37,6 +37,17 @@ function openaiResponse(content: string) {
 // ─── buildSkabelonInstruction ─────────────────────────────────────────────────
 
 describe('buildSkabelonInstruction', () => {
+  // Worded as "structure the referat with these sections", the bundled model wrote only the
+  // checked sections, e.g. a referat that was nothing but "## Deltagere". The sections are
+  // fixed parts IN ADDITION to the meeting's content.
+  it('asks for the meeting content in addition to the checked sections, not only the sections', () => {
+    const out = buildSkabelonInstruction({ ...baseSpec, includeDeltagere: true }, ['Nikolaj']);
+    expect(out).toMatch(/Referatet skal gengive mødets indhold/);
+    expect(out).toMatch(/Medtag desuden disse faste afsnit/);
+    expect(out).not.toMatch(/Strukturér referatet med følgende afsnit/);
+    expect(out).toMatch(/Deltagere.*Nikolaj/);
+  });
+
   it('includes the base prompt', () => {
     const out = buildSkabelonInstruction(baseSpec);
     expect(out).toContain('Lav et kortfattet referat.');
