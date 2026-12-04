@@ -385,7 +385,7 @@ docker compose -f docker-compose.yml -f docker-compose.ai.yml down
 
 1. `docker compose ps` → all services `healthy` (`migrate` shows `Exited (0)`).
 2. `docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi` → GPU visible (everything mode).
-3. App health: `curl http://localhost:${APP_PORT:-8080}/api/health` → `{"status":"ok"}`.
+3. App health: `curl http://localhost:${APP_PORT:-8080}/api/health` → `{"status":"ok","signIn":"ok"}`. `"signIn":"none"` means nobody can sign in: no provider is usable (an `AUTH_CONFIG_FILE` that is missing, unreadable or without a valid provider; see the `[auth]` warnings in the log) and password sign-in is off.
 4. From inside the app container, the AI services resolve:
    `docker compose exec app wget -qO- http://hviske:8000/v1/models`
    `docker compose exec app wget -qO- http://diarization-service:5000/health`
