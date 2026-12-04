@@ -8,8 +8,9 @@ dashboard. Everything after the button is the existing Graph pipeline
 There are two ways in. With the **invite mailbox** on (`TEAMS_INVITE_MAILBOX`, see
 [The invite mailbox](#the-invite-mailbox)), the button adds OS2taletiltekst as a
 participant before the invitation is sent, and the server switches the meeting on
-when the invitation arrives. Without it, the pane switches on a meeting that has
-already been sent, as described next.
+when the invitation arrives. Without it, the button switches on a meeting that has
+already been sent, as described next (in manifest 1.0 and 1.1 through the pane;
+from 1.2 the button does it directly, see [Manifest 1.2](#manifest-12-one-button)).
 
 ## How it works
 
@@ -167,6 +168,17 @@ Tried and dropped (2026-11-06), so nobody tries them again:
 - **Outlook putting the add-in in place of its Teams toggle**, as Microsoft documents
   for online-meeting providers: on the web it shows up as a menu beside the pane button.
 
+### Manifest 1.2: one button
+
+Manifest 1.2.0.0 drops the pane button for current clients (`VersionOverridesV1_1`),
+so **Teams-møde med referat** is the add-in's only button. Next to the pane button,
+Outlook showed the two as a menu under the add-in's name, and users had to guess
+which one to press. Clients without `VersionOverridesV1_1` keep the pane button, the
+only command they have. Nothing is lost: a meeting is switched off by removing
+OS2taletiltekst as a participant (the invite mailbox), or with **Slå fra** in the
+dashboard. The admin must upload the new manifest, and Outlook can take up to 24 hours
+to show the change; the 1.1 manifest keeps working until then.
+
 Arming before send without the reopen would take `Calendars.Read` on the users'
 calendars, which is ruled out. The invite mailbox below gets the same result by
 reading one shared mailbox's calendar instead.
@@ -182,8 +194,8 @@ attendees can see that the meeting is recorded.
 
 ### What the user does
 
-1. On the new-meeting form: switch **Teams-møde** on, then **OS2taletiltekst →
-   Teams-møde med referat** (or the pane's **Tilføj OS2taletiltekst**). The add-in
+1. On the new-meeting form: switch **Teams-møde** on, then press **Teams-møde med
+   referat** (manifest 1.1 has it under **OS2taletiltekst**). The add-in
    first checks with `GET /api/outlook/ready` that this user can be switched on (a
    Microsoft sign-in with the Graph scopes, on the allow-list, and known to
    OS2taletiltekst under the address they use in Outlook) and says why not if they
@@ -224,7 +236,8 @@ own invitation lists the mailbox among the attendees; a forwarded copy does not.
 verdict is kept for good per meeting (`iCalUId`, or the series for an occurrence),
 because Exchange afterwards adds a forwardee to the organizer's attendee list, and
 the organizer's next update would otherwise pass. An organizer whose meeting was
-refused this way can still use **Slå til** in the pane after sending.
+refused this way can still press **Teams-møde med referat** on the sent meeting, which
+switches it on directly from the Teams link.
 
 ### Setting it up (Exchange admin, about 15 minutes)
 
