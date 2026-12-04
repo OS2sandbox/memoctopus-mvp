@@ -28,18 +28,21 @@ describe('buildManifest', () => {
     expect(DEFAULT_ADDIN_ID).toBe('3b8720fe-bdc3-4a89-ab8b-f35412c768bd');
     expect(xml).toContain(`<Id>${DEFAULT_ADDIN_ID}</Id>`);
     expect(xml).toContain(`<Version>${ADDIN_VERSION}</Version>`);
-    expect(ADDIN_VERSION).toBe('1.1.0.0');
+    expect(ADDIN_VERSION).toBe('1.2.0.0');
     expect(xml).toContain('<DisplayName DefaultValue="OS2taletiltekst"/>');
   });
 
-  it('is an online-meeting provider: one function command on the organizer form, beside the pane button', () => {
-    expect(xml).toContain('xsi:type="VersionOverridesV1_1"');
-    expect(xml.match(/xsi:type="ExecuteFunction"/g)).toHaveLength(1);
-    expect(xml).toContain('<FunctionName>insertOs2Meeting</FunctionName>');
-    expect(xml).toContain('<FunctionFile resid="Commands.Url"/>');
-    expect(xml).toContain('DefaultValue="https://taletiltekst.example.dk/outlook-addin/commands.html"');
-    // The pane button in both overrides: older clients get it alone.
-    expect(xml.match(/id="os2taletiltekst.armButton"/g)).toHaveLength(2);
+  it('gives current clients the one function command alone, and older clients the pane button', () => {
+    const [older, current] = xml.split('xsi:type="VersionOverridesV1_1"');
+    expect(current).toBeDefined();
+    // One control, so Outlook shows one button rather than a menu of two.
+    expect(current.match(/<Control /g)).toHaveLength(1);
+    expect(current).toContain('<FunctionName>insertOs2Meeting</FunctionName>');
+    expect(current).toContain('<FunctionFile resid="Commands.Url"/>');
+    expect(current).toContain('DefaultValue="https://taletiltekst.example.dk/outlook-addin/commands.html"');
+    expect(current).not.toContain('os2taletiltekst.armButton');
+    expect(older.match(/<Control /g)).toHaveLength(1);
+    expect(older).toContain('id="os2taletiltekst.armButton"');
     expect(xml).toContain('AppointmentOrganizerCommandSurface');
     expect(xml).not.toContain('LaunchEvent');
   });
@@ -62,8 +65,8 @@ describe('buildManifest', () => {
   // ADDIN_VERSION in manifest.ts, then set both values below to the new ones.
   // Never update the hash alone.
   const PINNED = {
-    version: '1.1.0.0',
-    sha256: '86ef7e051401b43acae45cf3b52511110adaf0456dc9954afdc90c11db0b3e7e',
+    version: '1.2.0.0',
+    sha256: '1d13097fd0cdfae415cd8742d15714796997894b53a1e971be51c0f5701819f1',
   };
 
   it('changes only together with ADDIN_VERSION', () => {
