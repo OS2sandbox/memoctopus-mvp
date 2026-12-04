@@ -11,11 +11,11 @@ vi.mock('./api', async (importOriginal) => ({
 vi.mock('./auth', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./auth')>()),
   loadConfig: vi.fn(),
-  getAccessToken: vi.fn(),
+  getBearerToken: vi.fn(),
 }));
 
 import { ApiError, armMeeting, disarmMeeting, type ArmResponse } from './api';
-import { getAccessToken, loadConfig } from './auth';
+import { getBearerToken, loadConfig } from './auth';
 import type { AsyncResult, CustomProperties, OfficeApi, OrganizerItem } from './office';
 import { arm, disarm, start, type State } from './pane';
 
@@ -74,7 +74,7 @@ function fakeOutlook({
   return { office, item, store };
 }
 
-const CONFIG = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true };
+const CONFIG = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const, deletesRecording: true };
 
 function armResponse(overrides: Partial<ArmResponse> = {}): ArmResponse {
   return {
@@ -98,7 +98,7 @@ function stateFor(o: ReturnType<typeof fakeOutlook>, overrides: Partial<State> =
 beforeEach(() => {
   document.body.innerHTML = main;
   vi.mocked(loadConfig).mockResolvedValue(CONFIG);
-  vi.mocked(getAccessToken).mockResolvedValue('token');
+  vi.mocked(getBearerToken).mockResolvedValue('token');
 });
 
 afterEach(() => {

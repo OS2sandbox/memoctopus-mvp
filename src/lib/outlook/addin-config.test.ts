@@ -34,7 +34,18 @@ afterEach(() => {
 describe('outlookAddinConfig', () => {
   it('is on, quietly, with a tenant id and a client id', async () => {
     const outlookAddinConfig = await load();
-    expect(outlookAddinConfig()).toEqual({ clientId: CLIENT, tenantId: TENANT });
+    expect(outlookAddinConfig()).toEqual({ clientId: CLIENT, tenantId: TENANT, token: 'api' });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('signs the add-in in with its own app, quietly, when OUTLOOK_ADDIN_CLIENT_ID is set', async () => {
+    process.env.OUTLOOK_ADDIN_CLIENT_ID = 'DBDBDBDB-5555-4444-A121-FB0D3041449E';
+    const outlookAddinConfig = await load();
+    expect(outlookAddinConfig()).toEqual({
+      clientId: 'dbdbdbdb-5555-4444-a121-fb0d3041449e',
+      tenantId: TENANT,
+      token: 'id',
+    });
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -52,6 +63,7 @@ describe('outlookAddinConfig', () => {
     ['the client id is not a GUID', () => { process.env.MICROSOFT_CLIENT_ID = 'my-app'; }, /MICROSOFT_CLIENT_ID/],
     ['the Graph integration is off', () => { delete process.env.TEAMS_GRAPH_ENABLED; }, /TEAMS_GRAPH_ENABLED/],
     ['Microsoft sign-in is off', () => { process.env.MICROSOFT_ENABLED = 'false'; }, /Microsoft/],
+    ['the add-in\'s own client id is not a GUID', () => { process.env.OUTLOOK_ADDIN_CLIENT_ID = 'addin-app'; }, /OUTLOOK_ADDIN_CLIENT_ID.*addin-app/],
   ];
 
   it.each(rejected)('logs why it stays off when %s, once', async (_name, configure, reason) => {

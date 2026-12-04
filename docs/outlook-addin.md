@@ -55,15 +55,38 @@ On the **existing** app registration the dashboard signs in with (the one in
 
 | Where | What |
 |---|---|
-| Authentication → Add a platform → Single-page application | Redirect URI `brk-multihub://<this host>`, e.g. `brk-multihub://taletiltekst.example.dk` |
+| Authentication → Add a platform → Single-page application | Two redirect URIs, both under *Single-page application* (not *Web*): `brk-multihub://<this host>` and `brk-9199bf20-a13f-4107-85dc-02114787ef48://<this host>`, e.g. `brk-multihub://taletiltekst.example.dk`. The host only: no `https://`, no path. The second is Outlook on the web's own broker; without it sign-in there fails with AADSTS700046 |
 | Expose an API | Application ID URI `api://<client-id>`; add scope `access_as_user` (who can consent: admins and users; enabled) |
 | API permissions → Add → My APIs → this app | Delegated `access_as_user`, then **Grant admin consent** |
 | Manifest | `"requestedAccessTokenVersion": 2` (v2 tokens; v1 is accepted too) |
+
+#### Alternative: the add-in's own app registration (`OUTLOOK_ADDIN_CLIENT_ID`)
+
+When the Microsoft 365 admin center deploys the add-in, it creates a second app
+registration of its own, usually with the add-in's name (created by "Office 365
+Portal", with the add-in listed under `addIns` in its manifest). If the dashboard's
+registration cannot be changed, the add-in can sign in with that one instead:
+
+| Where (on the add-in's registration) | What |
+|---|---|
+| Authentication → Single-page application | The same two `brk-…://<this host>` redirect URIs as above. If the page refuses them, the *Microsoft Graph App Manifest* tab takes them under `"spa"` → `"redirectUris"` |
+| API permissions | Nothing to add. If the tenant does not let users consent, **Grant admin consent** for sign-in (`openid`, `profile`) when the pop-up asks for approval |
+
+Then set `OUTLOOK_ADDIN_CLIENT_ID=<that app's client id>` on the server. The add-in
+asks for that app's **ID token** instead of an access token, and the server
+(`verifyAddinIdToken()`) checks its signature, issuer and `tid` (our tenant), audience
+(that app), that it is an ID token, and that it carries an `oid`. `sub` differs per
+app registration, so the user is found by **object id** instead: the `oid` in the ID
+token better-auth stored at their dashboard sign-in. Nothing about Graph changes;
+every Graph call still uses the user's dashboard grant. Leave the variable empty to go
+back to the dashboard's registration.
 
 ### 2. The server
 
 ```bash
 OUTLOOK_ADDIN_ENABLED=true   # needs TEAMS_GRAPH_ENABLED=true and a tenant-id MICROSOFT_TENANT_ID
+OUTLOOK_ADDIN_ALLOWED_USERS=someone@example.dk   # optional: only these users; empty = everyone
+OUTLOOK_ADDIN_CLIENT_ID=     # optional: the add-in's own app registration (see above)
 docker compose … up -d app   # a restart is enough; the add-in is built into the image
 ```
 
@@ -100,6 +123,70 @@ to the pane itself (`outlook-addin/src/`) need only a deploy.
 but `npm run dev` does not build it at all. Run `npm run build:addin` once before
 `npm run dev`, and again after every change under `outlook-addin/src/`, then
 reload the pane. `public/outlook-addin/` is build output, not checked in.
+
+## Why not just use the Teams toggle?
+
+With Outlook's own **Teams-møde** toggle, the join link only exists once the meeting
+is saved or sent. The add-in reads the invitation, so it has to be reopened after
+that: save, reopen, press the button. Two ways round that were tried:
+
+- **Arming on Send** (`OnAppointmentSend`, tested 2026-11-02 in Outlook on the web,
+  Syddjurs tenant): Outlook does run the send event from the ordinary meeting form,
+  but the Teams link is **not** in the body at Send, nor 1.5 s later. Outlook adds it
+  after the send, to the stored item; the form the add-in reads never gets it. Dead
+  end without reading the calendar (`Calendars.Read`), which we do not want.
+- **Detecting the toggle**: Office.js has no API for it.
+
+## Manifest 1.1: the menu command, and what does not work
+
+Manifest 1.1.0.0 (same id) adds a menu command, **Teams-møde med referat**
+(`insertOs2Meeting`, `outlook-addin/src/provider.ts`), beside the pane button, and
+`ReadWriteItem` (1.0 had `ReadItem`). The command does what the pane's "Slå til" does,
+without opening the pane: it reads the Teams link Outlook's own toggle put in the
+invitation, arms that meeting, and reports in the form's notification bar. On the
+web and in new Outlook that link is only there once the invitation has been sent, so
+the flow stays **send, reopen, Slå til** (or the menu command).
+
+Tried and dropped (2026-11-06), so nobody tries them again:
+
+- **Our own Teams meeting** (`POST /me/onlineMeetings`, `POST /api/outlook/online-meetings`,
+  still on the server): it records fine, but Outlook shows its **Join** button only for
+  meetings its own toggle made, or for provider add-ins published in Microsoft's
+  Marketplace, so attendees got a bare link in the text.
+- **Saving the meeting from the add-in** (`item.saveAsync`) so Outlook makes its link
+  before send: Outlook on the web made no Teams meeting on the add-in's save, and
+  switched its own Teams toggle **off**. A user who did not notice would send a
+  meeting without Teams.
+- **Outlook putting the add-in in place of its Teams toggle**, as Microsoft documents
+  for online-meeting providers: on the web it shows up as a menu beside the pane button.
+
+Arming before send without the reopen would take `Calendars.Read`, which is ruled out.
+
+**It must be admin-installed.** Moving from 1.0: Integrated Apps → *OS2taletiltekst*
+→ update it with the new `manifest.xml`; it took about a day to reach Outlook.
+**Rolling back** to 1.0 = updating it with a 1.0 manifest again: `buildManifest()` as
+of commit `98fd3ab`, for this host.
+
+## When it does not work
+
+**"Mødet har endnu intet Teams-link."** In new Outlook and Outlook on the web the
+Teams link only lands in the meeting text once the invitation is sent. Send it, open
+the meeting again from the calendar, and press the button.
+
+**"Microsoft-login mislykkedes … Fejlkode: …"** The pane shows the code Entra or
+MSAL gave. The full error is in the browser console (F12), on the line starting
+`[os2taletiltekst]`; its Correlation ID finds the attempt in Entra's sign-in logs.
+
+| Code | Cause | Fix (app registration) |
+|---|---|---|
+| `AADSTS700046` "Reply Address must have scheme brk-…://" | The redirect URI for that Outlook's broker is missing, or registered as *Web* | Add the URI the message names, `brk-<id>://<this host>`, under *Single-page application* |
+| `AADSTS50011` | Redirect URI does not match the host | Check the host in both `brk-…://` URIs is exactly the one the add-in loads from |
+| `AADSTS500011` "resource principal … not found" | Application ID URI is not `api://<client-id>` | Expose an API → set it to `api://<client-id>` |
+| `AADSTS65001` | No consent for `access_as_user` | API permissions → Grant admin consent |
+| `AADSTS53003` | Conditional Access blocks the sign-in | An exception for the app, or for NAA |
+
+Lines in the console from Outlook itself (`owa.*.js`, `[Violation] … unload is not
+allowed`) are Outlook's own and unrelated.
 
 ## Limits
 

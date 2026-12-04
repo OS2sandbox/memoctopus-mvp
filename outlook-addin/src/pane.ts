@@ -7,7 +7,7 @@
  */
 
 import { ApiError, armMeeting, disarmMeeting } from './api';
-import { getAccessToken, loadConfig, type AddinConfig } from './auth';
+import { getBearerToken, loadConfig, type AddinConfig } from './auth';
 import {
   armedMessage,
   noLinkMessage,
@@ -76,7 +76,7 @@ export async function arm(state: State): Promise<void> {
   say('Slår OS2taletiltekst til …', 'info');
   try {
     state.config ??= await loadConfig();
-    const token = await getAccessToken(state.config);
+    const token = await getBearerToken(state.config);
     const joinUrl = state.joinUrl;
     const times = await readTimes(state.office, state.item);
     const result = await armMeeting(joinUrl, times, token);
@@ -107,7 +107,7 @@ export async function disarm(state: State): Promise<void> {
   say('Slår OS2taletiltekst fra …', 'info');
   try {
     state.config ??= await loadConfig();
-    const token = await getAccessToken(state.config);
+    const token = await getBearerToken(state.config);
     try {
       const result = await disarmMeeting(state.armedId, token);
       say(

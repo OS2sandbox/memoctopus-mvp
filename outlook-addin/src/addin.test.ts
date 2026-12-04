@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
-import { getAccessToken, needsInteraction, parseConfig } from './auth';
+import { getBearerToken, needsInteraction, parseConfig, pickToken, secondsLeft, signInErrorCode } from './auth';
 import { armedMessage, noLinkMessage, readArmedId, writeArmedId } from './meeting';
 import type { AsyncResult, CustomProperties, OfficeApi, OrganizerItem } from './office';
 
@@ -7,9 +7,21 @@ const CLIENT = '33333333-3333-3333-3333-333333333333';
 const TENANT = '11111111-1111-1111-1111-111111111111';
 
 describe('parseConfig', () => {
+  it('accepts the server config, defaulting to the access token', () => {
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`] }))
+      .toEqual({ clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: false });
+  });
+  it('accepts the ID-token mode', () => {
+    expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['openid', 'profile'], token: 'id' }))
+      .toMatchObject({ token: 'id', scopes: ['openid', 'profile'] });
+  });
+  it('refuses a token mode it does not know', () => {
+    expect(() => parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'], token: 'saml' }))
+      .toThrow(/ufuldstændig/);
+  });
   it('accepts the server config', () => {
     expect(parseConfig({ enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true }))
-      .toEqual({ clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true });
+      .toEqual({ clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api', deletesRecording: true });
   });
   it('promises no deletion unless the server says it deletes the recording', () => {
     const base = { enabled: true, clientId: CLIENT, tenantId: TENANT, scopes: ['x'] };
@@ -27,6 +39,25 @@ describe('parseConfig', () => {
   });
 });
 
+describe('pickToken and secondsLeft', () => {
+  const base = { clientId: CLIENT, tenantId: TENANT, scopes: ['x'], deletesRecording: false };
+  const res = { accessToken: 'the-access-token', idToken: 'the-id-token' };
+
+  it('sends the token the server asked for', () => {
+    expect(pickToken(res, { ...base, token: 'api' })).toBe('the-access-token');
+    expect(pickToken(res, { ...base, token: 'id' })).toBe('the-id-token');
+  });
+  it('fails plainly when MSAL gave none back', () => {
+    expect(() => pickToken({ accessToken: 'a', idToken: '' }, { ...base, token: 'id' })).toThrow(/Microsoft-login/);
+  });
+  it('reads how long a token has left', () => {
+    const jwt = (claims: object) => `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+    expect(secondsLeft(jwt({ exp: 1_000_600 }), 1_000_000_000)).toBe(600);
+    expect(secondsLeft(jwt({}), 0)).toBe(0);
+    expect(secondsLeft('garbage')).toBe(0);
+  });
+});
+
 describe('needsInteraction', () => {
   it('knows the MSAL errors a pop-up can fix', () => {
     expect(needsInteraction({ name: 'InteractionRequiredAuthError' })).toBe(true);
@@ -39,7 +70,23 @@ describe('needsInteraction', () => {
   });
 });
 
-describe('getAccessToken', () => {
+describe('signInErrorCode', () => {
+  const msg = 'invalid_client: Error(s): 700046 - Description: AADSTS700046: Invalid Reply Address. Trace ID: 4094';
+  it('names the AADSTS code an admin can look up', () => {
+    expect(signInErrorCode({ errorCode: 'invalid_client', errorMessage: msg })).toBe('AADSTS700046');
+    expect(signInErrorCode({ message: msg })).toBe('AADSTS700046');
+  });
+  it('falls back to the MSAL error code', () => {
+    expect(signInErrorCode({ errorCode: 'user_cancelled', errorMessage: 'User cancelled the flow.' })).toBe('user_cancelled');
+  });
+  it('gives nothing it cannot vouch for', () => {
+    expect(signInErrorCode(null)).toBeNull();
+    expect(signInErrorCode({ errorCode: '<img src=x>' })).toBeNull();
+    expect(signInErrorCode(new Error('boom'))).toBeNull();
+  });
+});
+
+describe('getBearerToken', () => {
   // MSAL as the pinned CDN build exposes it; already "loaded", so no script tag.
   const app = {
     getActiveAccount: vi.fn(),
@@ -48,7 +95,7 @@ describe('getAccessToken', () => {
     acquireTokenPopup: vi.fn(),
   };
   const createApp = vi.fn(async () => app);
-  const config = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], deletesRecording: true };
+  const config = { clientId: CLIENT, tenantId: TENANT, scopes: [`api://${CLIENT}/access_as_user`], token: 'api' as const, deletesRecording: true };
   const interactionRequired = Object.assign(new Error('AADSTS65001'), { name: 'InteractionRequiredAuthError' });
 
   beforeEach(() => {
@@ -68,7 +115,7 @@ describe('getAccessToken', () => {
     app.getAllAccounts.mockReturnValue([account]);
     app.acquireTokenSilent.mockResolvedValue({ accessToken: 'silent-token' });
 
-    await expect(getAccessToken(config)).resolves.toBe('silent-token');
+    await expect(getBearerToken(config)).resolves.toBe('silent-token');
 
     expect(app.acquireTokenSilent).toHaveBeenCalledWith({ scopes: config.scopes, account });
     expect(app.acquireTokenPopup).not.toHaveBeenCalled();
@@ -81,14 +128,14 @@ describe('getAccessToken', () => {
     app.acquireTokenSilent.mockRejectedValue(interactionRequired);
     app.acquireTokenPopup.mockResolvedValue({ accessToken: 'popup-token' });
 
-    await expect(getAccessToken(config)).resolves.toBe('popup-token');
+    await expect(getBearerToken(config)).resolves.toBe('popup-token');
     expect(app.acquireTokenPopup).toHaveBeenCalledWith({ scopes: config.scopes });
   });
 
   it('does not pop up for a failure a pop-up cannot fix', async () => {
     app.acquireTokenSilent.mockRejectedValue(Object.assign(new Error('offline'), { errorCode: 'network_error' }));
 
-    await expect(getAccessToken(config)).rejects.toThrow(/Microsoft-login mislykkedes/);
+    await expect(getBearerToken(config)).rejects.toThrow(/Microsoft-login mislykkedes/);
     expect(app.acquireTokenPopup).not.toHaveBeenCalled();
   });
 
@@ -96,7 +143,36 @@ describe('getAccessToken', () => {
     app.acquireTokenSilent.mockRejectedValue(interactionRequired);
     app.acquireTokenPopup.mockRejectedValue(Object.assign(new Error('popup_window_error'), { errorCode: 'popup_window_error' }));
 
-    await expect(getAccessToken(config)).rejects.toThrow(/Tillad pop-up-vinduet/);
+    await expect(getBearerToken(config)).rejects.toThrow(/Tillad pop-up-vinduet/);
+  });
+
+  describe('with the add-in\'s own app (ID token)', () => {
+    const idConfig = { ...config, scopes: ['openid', 'profile'], token: 'id' as const };
+    const jwt = (exp: number) => `e30.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.sig`;
+    const inAnHour = () => jwt(Math.floor(Date.now() / 1000) + 3600);
+
+    it('sends the ID token, not the access token', async () => {
+      const idToken = inAnHour();
+      app.acquireTokenSilent.mockResolvedValue({ accessToken: 'graph-token', idToken });
+      await expect(getBearerToken(idConfig)).resolves.toBe(idToken);
+      expect(app.acquireTokenSilent).toHaveBeenCalledTimes(1);
+    });
+
+    it('renews a cached ID token that is about to expire', async () => {
+      const fresh = inAnHour();
+      app.acquireTokenSilent
+        .mockResolvedValueOnce({ accessToken: 'graph-token', idToken: jwt(Math.floor(Date.now() / 1000) + 60) })
+        .mockResolvedValueOnce({ accessToken: 'graph-token', idToken: fresh });
+      await expect(getBearerToken(idConfig)).resolves.toBe(fresh);
+      expect(app.acquireTokenSilent).toHaveBeenLastCalledWith({ scopes: idConfig.scopes, forceRefresh: true });
+    });
+
+    it('takes the ID token from the pop-up too', async () => {
+      const idToken = inAnHour();
+      app.acquireTokenSilent.mockRejectedValue(interactionRequired);
+      app.acquireTokenPopup.mockResolvedValue({ accessToken: 'graph-token', idToken });
+      await expect(getBearerToken(idConfig)).resolves.toBe(idToken);
+    });
   });
 });
 

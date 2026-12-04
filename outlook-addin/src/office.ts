@@ -38,6 +38,19 @@ export interface OrganizerItem {
   loadCustomPropertiesAsync(callback: (result: AsyncResult<CustomProperties>) => void): void;
 }
 
+/** What the menu command uses besides the pane's reads: the form's notification bar. */
+export interface ProviderItem extends OrganizerItem {
+  notificationMessages: {
+    replaceAsync(
+      key: string,
+      message:
+        | { type: 'progressIndicator' | 'errorMessage'; message: string }
+        | { type: 'informationalMessage'; message: string; icon: string; persistent: boolean },
+      callback?: (result: AsyncResult<void>) => void,
+    ): void;
+  };
+}
+
 export interface OfficeApi {
   onReady(): Promise<{ host: string | null; platform: string | null }>;
   CoercionType: { Html: string; Text: string };
@@ -59,11 +72,13 @@ export type MsalAccount = Record<string, unknown>;
 
 export interface MsalAuthResult {
   accessToken: string;
+  idToken: string;
 }
 
 export interface MsalTokenRequest {
   scopes: string[];
   account?: MsalAccount;
+  forceRefresh?: boolean;
 }
 
 export interface MsalNestablePca {

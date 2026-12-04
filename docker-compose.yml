@@ -139,6 +139,8 @@ services:
       # and only together with TEAMS_GRAPH_ENABLED and a tenant-specific
       # MICROSOFT_TENANT_ID. Read per request: a restart is enough.
       - OUTLOOK_ADDIN_ENABLED=${OUTLOOK_ADDIN_ENABLED:-}
+      - OUTLOOK_ADDIN_ALLOWED_USERS=${OUTLOOK_ADDIN_ALLOWED_USERS:-}
+      - OUTLOOK_ADDIN_CLIENT_ID=${OUTLOOK_ADDIN_CLIENT_ID:-}
       # The add-in's manifest id (a GUID). Only for a second deployment in the same
       # tenant, which needs an id of its own; see docs/outlook-addin.md.
       - OUTLOOK_ADDIN_ID=${OUTLOOK_ADDIN_ID:-}
