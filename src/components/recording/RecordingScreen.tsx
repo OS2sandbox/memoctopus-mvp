@@ -742,6 +742,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   async function startRecording() {
     setError(null);
     resetLiveState();
+    sessionExpiredRef.current = false;
     // Tracked outside try so the catch can release it if setup fails after getUserMedia
     let stream: MediaStream | null = null;
     // Whether the start was reported as done: a later setup error must not turn it into a failed start.
@@ -948,6 +949,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   // ── Batch transcription, dispatched while still recording ────────────────────
 
+  // Set when a transcription request answered 401, so the stop path can say why it failed.
+  const sessionExpiredRef = useRef(false);
+
   async function postBatch(batch: ReadyBatch): Promise<TranscriptSegment[] | null> {
     try {
       const fd = new FormData();
@@ -957,7 +961,12 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         body: fd,
         signal: AbortSignal.timeout(60_000),
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        // 401: the session ran out during the recording (in claims mode it lasts a fixed
+        // ROLE_CLAIMS_MAX_SECONDS from sign-in and is never extended).
+        if (res.status === 401) sessionExpiredRef.current = true;
+        return null;
+      }
       const { text } = await res.json() as { text: string };
       return text?.trim() ? splitTextWithIntervals(text, batch.intervals, batch.totalWavDuration) : [];
     } catch (err) {
@@ -1110,8 +1119,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     const liveBatches = liveBatchesRef.current;
 
     // The recording is archived to IndexedDB only AFTER a transcript is produced
-    // (see below). A failed or empty transcription must not leave a saved meeting
-    // sitting in Arkiv with no referat and no way to act on it.
+    // (see below), or when a transcription request FAILED: then the audio is kept
+    // and the meeting goes to 'processing', where ProcessingTranscription
+    // transcribes the saved file (also after a new sign-in). Only a recording that
+    // was transcribed and held no speech is discarded.
 
     try {
       // Await the in-flight batch requests (most resolved during recording) and
@@ -1132,6 +1143,13 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       const segments = segmentArrays.flat().sort((a, b) => a.start - b.start);
       if (failedBatches > 0) {
         console.error(`[transcribe] ${failedBatches}/${liveBatches.length} batches failed (speech service unreachable?)`);
+      }
+
+      // A failed batch would leave a hole in the transcript (or no transcript at all):
+      // keep the recording and transcribe the whole file again instead of losing it.
+      if (failedBatches > 0 && blob.size > 0) {
+        await keepRecordingForRetranscription(blob, mimeType, durationSeconds, diarizationPromise);
+        return;
       }
 
       if (segments.length === 0) {
@@ -1183,6 +1201,49 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       console.error('[archive] save failed:', err);
       setError('Transskriptionen er gemt, men lydfilen kunne ikke gemmes lokalt (muligvis fuld lageropbevaring). Gennemgang er stadig tilgængelig.');
       setIsUploading(false);
+      return;
+    }
+    onRecordingComplete?.();
+    router.push(`/meeting/${meetingId}/review`);
+  }
+
+  /**
+   * Transcription failed (speech service unreachable, or the session expired):
+   * save the audio and leave the meeting in 'processing', so the meeting page
+   * transcribes the saved file (ProcessingTranscription) instead of the
+   * recording being lost. After a 401 the user has to sign in first, so the
+   * screen says that instead of navigating into a login redirect.
+   */
+  async function keepRecordingForRetranscription(
+    blob: Blob,
+    mimeType: string,
+    durationSeconds: number,
+    diarizationPromise: Promise<unknown>,
+  ) {
+    void diarizationPromise.catch(() => {});
+    vadBatchStateRef.current = newVadBatchState();
+    liveBatchesRef.current = [];
+    try {
+      await saveAudio(meetingId, blob, mimeType);
+      await updateMeeting(meetingId, {
+        status: 'processing',
+        audioSizeBytes: blob.size,
+        audioDurationSeconds: durationSeconds,
+      });
+    } catch (err) {
+      console.error('[archive] save failed:', err);
+      setError('Transskriptionen fejlede, og optagelsen kunne heller ikke gemmes lokalt (muligvis fuld lageropbevaring).');
+      setIsUploading(false);
+      setBatchProgress(null);
+      return;
+    }
+    setIsUploading(false);
+    setBatchProgress(null);
+    if (sessionExpiredRef.current) {
+      setError(
+        'Du er blevet logget ud, så optagelsen kunne ikke transskriberes. Den er gemt på denne computer. ' +
+          'Log ind igen, og åbn mødet for at transskribere den.',
+      );
       return;
     }
     onRecordingComplete?.();

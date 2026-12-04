@@ -819,6 +819,33 @@ describe('RecordingScreen — stopAndSave', () => {
     expect(mockSaveAudio).not.toHaveBeenCalled();
   });
 
+  it('keeps the recording and sends the meeting to processing when the speech service fails', async () => {
+    mockSaveAudio.mockClear();
+    mockSaveTranscript.mockClear();
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: false, status: 503, json: async () => ({}) });
+    await startAndStop();
+    await waitFor(() => {
+      expect(mockUpdateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ status: 'processing' }));
+    }, { timeout: 5000 });
+    expect(mockSaveAudio).toHaveBeenCalledWith('meeting-abc', expect.any(Blob), expect.any(String));
+    expect(mockSaveTranscript).not.toHaveBeenCalled();
+    expect(mockPush).toHaveBeenCalledWith('/meeting/meeting-abc/review');
+  });
+
+  it('keeps the recording when the session expired mid-recording (401) and asks the user to sign in again', async () => {
+    mockSaveAudio.mockClear();
+    mockPush.mockClear();
+    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+    await startAndStop();
+    await waitFor(() => {
+      expect(screen.getByText(/logget ud.*gemt på denne computer/i)).toBeInTheDocument();
+    }, { timeout: 5000 });
+    expect(mockSaveAudio).toHaveBeenCalledWith('meeting-abc', expect.any(Blob), expect.any(String));
+    expect(mockUpdateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ status: 'processing' }));
+    // No navigation: the page would only bounce to the login screen and lose the message.
+    expect(mockPush).not.toHaveBeenCalledWith('/meeting/meeting-abc/review');
+  });
+
   it('calls onRecordingComplete after successful save', async () => {
     const onRecordingComplete = vi.fn();
     (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({

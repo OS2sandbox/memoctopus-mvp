@@ -55,6 +55,9 @@ export async function transcribeBatchesOnServer(
     // long recordings. Individual batches have their own server-side timeouts.
     signal: AbortSignal.timeout(600_000),
   });
+  if (res.status === 401) {
+    throw new Error('Du er blevet logget ud. Log ind igen, og prøv igen. Optagelsen er stadig gemt på denne computer.');
+  }
   if (!res.ok || !res.body) {
     throw new Error(`Transskriptionsserveren svarede ${res.status}`);
   }
