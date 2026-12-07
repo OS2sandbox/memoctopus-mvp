@@ -61,7 +61,25 @@ describe('POST /api/internal/rollekatalog/sync', () => {
     const res = await POST(post(SECRET, { force: true }));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: 'success', counts, errorCode: null });
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'cron' });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'cron', orgOnly: false });
+  });
+
+  it('claims mode runs the organisation-only sync, which needs only the URL and the org key', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+    const res = await POST(post());
+    expect(res.status).toBe(200);
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'cron', orgOnly: true });
+    expect(audit).toHaveBeenCalledWith({ kind: 'org_sync', trigger: 'cron', result: result() });
+  });
+
+  it('claims mode without the org key: 409 not_configured, nothing runs', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', '');
+    const res = await POST(post());
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'not_configured', code: 'not_configured' });
+    expect(mockRun).not.toHaveBeenCalled();
   });
 
   it('audits the run as a cron org_sync with its result', async () => {

@@ -18,7 +18,8 @@ type FormState = { open: false } | { open: true; unit: OrgUnit | null };
 
 const READ_ONLY_TEXT: Record<MeResponse['source'], string> = {
   rollekatalog: 'Organisationen hentes fra Rollekatalog og kan ikke ændres her.',
-  claims: 'Organisationen kan ikke ændres her.',
+  // Claims mode has no local organisation administration; units come from the organisation-only Rollekatalog sync.
+  claims: 'Organisationen hentes fra Rollekatalog og kan ikke ændres her.',
   local: 'Den lokale organisationsadministration er slået fra.',
 };
 

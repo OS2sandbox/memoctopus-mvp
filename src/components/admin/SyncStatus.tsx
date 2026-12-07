@@ -23,6 +23,8 @@ export interface SyncRunView {
 
 interface SyncResponse {
   run: SyncRunView | null;
+  /** 'full' (Rollekatalog mode), 'org_only' (claims mode: the organisation only) or null. */
+  syncKind?: 'full' | 'org_only' | null;
   configIssue: string | null;
   /** The Rollekatalog IT system the roles are assigned under; null outside Rollekatalog mode. */
   itSystem?: string | null;
@@ -30,9 +32,12 @@ interface SyncResponse {
 
 const formatSyncTime = (iso: string | null) => formatDateTime(iso, { dateStyle: 'medium', timeStyle: 'short' }, '–');
 
+/** Rollekatalog owns users, roles and organisation; in claims mode it supplies the organisation only. */
+const syncsFromRollekatalog = (me: MeResponse) => me.source === 'rollekatalog' || me.source === 'claims';
+
 // Advisory: the routes re-check sync.run / access.manage on every request.
 export const canSeeSyncRun = (me: MeResponse) =>
-  me.source === 'rollekatalog' && (me.capabilities.includes('sync.run') || me.capabilities.includes('access.manage'));
+  syncsFromRollekatalog(me) && (me.capabilities.includes('sync.run') || me.capabilities.includes('access.manage'));
 
 interface SyncRunState {
   data: SyncResponse | null;
@@ -65,7 +70,9 @@ export function LastSyncLine({ me, sync }: { me: MeResponse | null; sync?: SyncR
   // A page that already holds the run passes it in, so the route is read once per page.
   const own = useSyncRun(showTime && !sync);
   const { data, loading } = sync ?? own;
-  if (!me || me.source !== 'rollekatalog') return null;
+  if (!me || !syncsFromRollekatalog(me)) return null;
+  // Claims mode reads only the organisation, and only once it is configured (no run, no issue = nothing to say).
+  if (me.source === 'claims' && (!data || (!data.run && data.configIssue))) return null;
 
   let freshness: string | null = null;
   if (showTime && !loading && data) {
@@ -79,12 +86,15 @@ export function LastSyncLine({ me, sync }: { me: MeResponse | null; sync?: SyncR
   return (
     <p className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--muted)]">
       <Badge variant="outline">Rollekatalog</Badge>
-      <span>Data hentes fra Rollekatalog.{freshness ? ` ${freshness}` : ''}</span>
+      <span>
+        {me.source === 'claims' ? 'Organisationen hentes fra Rollekatalog.' : 'Data hentes fra Rollekatalog.'}
+        {freshness ? ` ${freshness}` : ''}
+      </span>
     </p>
   );
 }
 
-function SyncPanel({ sync }: { sync?: SyncRunState }) {
+function SyncPanel({ sync, orgOnly }: { sync?: SyncRunState; orgOnly: boolean }) {
   const own = useSyncRun(!sync);
   const { data, loading, error, reload } = sync ?? own;
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -125,6 +135,8 @@ function SyncPanel({ sync }: { sync?: SyncRunState }) {
   }
 
   const counts = run?.counts ?? null;
+  // Claims mode works without Rollekatalog; the panel appears once its URL and org key are set (or a run exists).
+  if (orgOnly && (loading || (!error && !run && configIssue === 'not_configured'))) return null;
 
   return (
     <section aria-labelledby="sync-heading" className="flex flex-col gap-3">
@@ -183,8 +195,9 @@ function SyncPanel({ sync }: { sync?: SyncRunState }) {
           <DialogHeader>
             <DialogTitle>Synkroniser nu</DialogTitle>
             <DialogDescription>
-              Henter organisation, brugere og roller fra Rollekatalog og opdaterer løsningen. Roller, der ikke længere findes i
-              Rollekatalog, fjernes.
+              {orgOnly
+                ? 'Henter organisationen fra Rollekatalog: enhederne og hvem der sidder i dem. Rollerne kommer fra login og ændres ikke.'
+                : 'Henter organisation, brugere og roller fra Rollekatalog og opdaterer løsningen. Roller, der ikke længere findes i Rollekatalog, fjernes.'}
             </DialogDescription>
           </DialogHeader>
           {needsForce && (
@@ -221,10 +234,11 @@ function SyncPanel({ sync }: { sync?: SyncRunState }) {
 }
 
 /**
- * Sync status and "Synkroniser nu" for a viewer with sync.run, only while Rollekatalog
- * owns the data (in local mode there is nothing to sync). The server enforces both on every call.
+ * Sync status and "Synkroniser nu" for a viewer with sync.run, while Rollekatalog supplies data: everything
+ * in Rollekatalog mode, the organisation only in claims mode (local mode has nothing to sync). The server
+ * enforces both on every call.
  */
 export function SyncStatus({ me, sync }: { me: MeResponse; sync?: SyncRunState }) {
-  if (me.source !== 'rollekatalog' || !me.capabilities.includes('sync.run')) return null;
-  return <SyncPanel sync={sync} />;
+  if (!syncsFromRollekatalog(me) || !me.capabilities.includes('sync.run')) return null;
+  return <SyncPanel sync={sync} orgOnly={me.source === 'claims'} />;
 }

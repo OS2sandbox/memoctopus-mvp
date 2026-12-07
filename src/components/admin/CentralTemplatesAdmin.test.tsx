@@ -84,14 +84,30 @@ describe('CentralTemplatesAdmin — list', () => {
     expect(screen.queryByRole('button', { name: 'Opdatér rollekatalog' })).toBeNull();
   });
 
-  it('a bygger sees their own templates and gets the same editor, with any unit and the roles', async () => {
-    setup(READER_ME);
+  it('a bygger sees their own templates and gets the same editor, with their own units and no roles or groups', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+    });
     render();
     expect(await screen.findByText(/Du ser og ændrer de skabeloner, du selv har oprettet/)).toBeInTheDocument();
+    expect(await screen.findByText('Du kan gøre skabeloner tilgængelige for din egen enhed og enhederne under den.')).toBeInTheDocument();
     await openNew();
     expect(screen.getByLabelText('Navn')).toHaveValue('');
-    expect(screen.getByLabelText('Til rådighed for rolle: Sagsbehandler')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Til rådighed for rolle: Sagsbehandler')).toBeNull();
+    expect(screen.queryByLabelText('Søg i roller og grupper')).toBeNull();
     expect(screen.getByLabelText('Til rådighed for: Kommune')).toBeInTheDocument();
+  });
+
+  it('a bygger outside every unit is told why they cannot share yet', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/scope': () => json({ orgUnits: [] }),
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+    });
+    render();
+    expect(await screen.findByText(/Du er ikke placeret i en enhed i Rollekatalog/)).toBeInTheDocument();
+    await openNew();
+    expect(screen.getByRole('status', { name: '' })).toHaveTextContent(/ikke placeret i en enhed/);
+    expect(screen.queryByLabelText('Søg i roller og grupper')).toBeNull();
   });
 
   it('filters by status through the server, offers restore instead of edit, and fetches the catalogue only on mount and when the editor opens', async () => {
@@ -256,7 +272,8 @@ describe('CentralTemplatesAdmin — audience by role, group and unit', () => {
     expect(await screen.findByText(/Vælg mindst én enhed i skabelonen/)).toBeInTheDocument();
     rk.view.unmount();
     await rowOf(empty, { ...ROLES, source: 'claims' } as typeof ROLES);
-    expect(await screen.findByText('Vælg mindst én rolle eller gruppe i skabelonen.')).toBeInTheDocument();
+    // Claims mode with units (from the organisation-only Rollekatalog sync): units, roles and groups.
+    expect(await screen.findByText('Vælg mindst én enhed, rolle eller gruppe i skabelonen.')).toBeInTheDocument();
   });
 
   it('in Rollekatalog mode the screen and the locked picker say units are the route and what roles need; units stay available', async () => {

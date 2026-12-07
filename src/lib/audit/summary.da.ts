@@ -52,6 +52,8 @@ const METHOD_TEXT: Record<string, string> = {
 const TEMPLATE_MANAGE_REFUSAL: Record<string, string> = {
   not_owner: 'fik afvist en ændring af en central skabelon, som en anden har oprettet',
   principal_targets_need_claims: 'fik afvist at gøre en central skabelon tilgængelig for roller eller grupper, fordi rollerne ikke kommer fra login',
+  principal_targets_admin_only: 'fik afvist at gøre en central skabelon tilgængelig for roller eller grupper, fordi kun en administrator må det',
+  target_outside_own_units: 'fik afvist at gøre en central skabelon tilgængelig for en enhed uden for sin egen del af organisationen',
   version_conflict: 'fik afvist en ændring af en central skabelon, fordi den var ændret af en anden',
 };
 

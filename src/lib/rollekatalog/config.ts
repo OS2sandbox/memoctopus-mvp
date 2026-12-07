@@ -1,6 +1,7 @@
 // Rollekatalog integration settings, read from process.env at CALL time (a restart is enough,
 // never NEXT_PUBLIC_*). Nothing here throws: an invalid value falls back to the safe default.
 // (ACCESS_SOURCE, the mode switch itself, does throw: src/lib/authz/config.ts.)
+import type { AccessSource } from '@/lib/authz/config';
 import { ROLE_KEYS, type RoleKey } from '@/lib/authz/types';
 import { isLoopbackHost } from '@/lib/net/url-policy';
 
@@ -77,6 +78,31 @@ export function rollekatalogConfigIssue(): RollekatalogConfigIssue | null {
   const u = rollekatalogUrl();
   if (u.issue) return u.issue;
   return readKey() && orgKey() ? null : 'not_configured';
+}
+
+/** Why the organisation-only sync (claims mode) cannot run: it needs a usable URL and the ORG key only. */
+export function orgSyncConfigIssue(): RollekatalogConfigIssue | null {
+  const u = rollekatalogUrl();
+  if (u.issue) return u.issue;
+  return orgKey() ? null : 'not_configured';
+}
+
+/**
+ * Which Rollekatalog sync an access mode runs: the full one (users, units, roles) in rollekatalog mode,
+ * the organisation only (units and who sits where, for the template audience) in claims mode, where
+ * the roles come from the login. Local mode has none.
+ */
+export type SyncKind = 'full' | 'org_only';
+
+export function syncKindFor(source: AccessSource): SyncKind | null {
+  if (source === 'rollekatalog') return 'full';
+  if (source === 'claims') return 'org_only';
+  return null;
+}
+
+/** Why the sync of this kind cannot run, or null. */
+export function syncConfigIssue(kind: SyncKind): RollekatalogConfigIssue | null {
+  return kind === 'org_only' ? orgSyncConfigIssue() : rollekatalogConfigIssue();
 }
 
 /** Why the role catalogue refresh cannot run (it needs a usable URL and the READ key only), or null when it can. */

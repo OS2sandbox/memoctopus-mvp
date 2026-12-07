@@ -17,7 +17,7 @@ const mockResolve = vi.mocked(resolvePrincipal);
 const mockCatalogue = vi.mocked(listCatalogue);
 const get = async () => GET(makeJsonReq('http://localhost/api/admin/central-templates/roles', 'GET'), NO_PARAMS);
 const body = async () => (await get()).json();
-const syncAdmin = makePrincipal({ roles: ['bruger', 'admin'], capabilities: ['template.use', 'template.manage', 'sync.run'] });
+const syncAdmin = makePrincipal({ roles: ['bruger', 'admin'], capabilities: ['template.use', 'template.manage', 'template.manage_all', 'sync.run'] });
 const ENTRIES = [
   { kind: 'role' as const, identifier: 'sagsbehandler', name: 'Sagsbehandler', source: 'rollekatalog' as const, active: true, holders: 3 },
   { kind: 'group' as const, identifier: 'social', name: 'Socialforvaltningen', source: 'config' as const, active: false, holders: 0 },
@@ -40,17 +40,24 @@ describe('GET /api/admin/central-templates/roles (template.manage)', () => {
     expect(mockCatalogue).not.toHaveBeenCalled();
   });
 
-  it('returns the whitelisted catalogue (withdrawn entries too), uncached; every bygger may target in claims mode', async () => {
+  it('returns the whitelisted catalogue (withdrawn entries too), uncached; an administrator may target in claims mode', async () => {
+    mockResolve.mockResolvedValue(syncAdmin);
     mockCatalogue.mockResolvedValueOnce({ entries: [{ ...ENTRIES[0], cpr: '0101010000' } as never, { ...ENTRIES[1], holders: undefined } as never], lastRefreshedAt: '2026-06-02T08:00:00.000Z' });
     const res = await get();
     expect(res.headers.get('Cache-Control')).toBe('no-store');
-    expect(await res.json()).toEqual({ roles: ENTRIES, canTarget: true, reason: null, source: 'claims', canRefresh: false, lastRefreshedAt: '2026-06-02T08:00:00.000Z' });
+    expect(await res.json()).toEqual({ roles: ENTRIES, canTarget: true, reason: null, source: 'claims', canRefresh: true, lastRefreshedAt: '2026-06-02T08:00:00.000Z' });
+  });
+
+  it('a bygger sees the catalogue but may not target roles or groups (admin_only), in any mode', async () => {
+    expect(await body()).toMatchObject({ roles: ENTRIES, canTarget: false, reason: 'admin_only', canRefresh: false });
+    vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
+    expect(await body()).toMatchObject({ canTarget: false, reason: 'admin_only' });
   });
 
   it('outside claims mode roles cannot be targeted (needs_claims); refresh needs sync.run AND a configured Rollekatalog', async () => {
     vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
-    expect(await body()).toMatchObject({ source: 'rollekatalog', reason: 'needs_claims', canTarget: false });
     mockResolve.mockResolvedValue(syncAdmin);
+    expect(await body()).toMatchObject({ source: 'rollekatalog', reason: 'needs_claims', canTarget: false });
     expect((await body()).canRefresh).toBe(true);
     vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
     expect((await body()).canRefresh).toBe(false);

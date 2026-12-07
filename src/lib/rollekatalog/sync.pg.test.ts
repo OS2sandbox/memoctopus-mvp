@@ -196,6 +196,34 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
       expect([await disabled(h.c, 9), await roleRows(h.c, 9)]).toEqual([false, ['admin']]);
     }));
 
+  describe('organisation only (claims mode)', () => {
+    it('writes units and memberships but no role rows, disables nobody and ends no session; claims roles stay', () =>
+      withHarness(async (h) => {
+        vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+        const r = await h.run({ orgOnly: true });
+        expect(r).toMatchObject({ status: 'success', counts: { usersUpserted: 9, orgUnitsUpserted: 5, assignmentsUpserted: 0, usersDisabled: 0 } });
+        expect(mock.requests.map((q) => q.path)).toEqual(['/api/organisation/v3']);
+        expect(await count(h.c, 'role_assignments')).toBe(0);
+        // sofie.s (U(5)) is disabled upstream: written enabled, in no unit.
+        expect([await disabled(h.c, 5), await count(h.c, 'org_unit_members', `directory_user_uuid = '${U(5)}'`)]).toEqual([false, 0]);
+        expect(await count(h.c, 'directory_users', 'disabled')).toBe(0);
+        expect(await count(h.c, 'org_unit_members')).toBeGreaterThan(0);
+
+        // A linked person holding claims roles is removed and another disabled upstream: both keep login, link, sessions and roles; only memberships go.
+        await linkWithSessions(h.c, [['app-rune', 9], ['app-ida', 7]]);
+        await h.c.query(`INSERT INTO role_assignments (directory_user_uuid, role_key, source, synced_at) VALUES ($1, 'bygger', 'claims', now())`, [U(9)]);
+        without('rune.a');
+        mock.setData({ users: mock.getData().users.map((u) => (u.userId === 'ida.l' ? { ...u, disabled: true } : u)) });
+        const second = await h.run({ orgOnly: true });
+        expect(second.counts).toMatchObject({ usersDisabled: 0, sessionsRevoked: 0, assignmentsRemoved: 0 });
+        expect([await disabled(h.c, 9), await disabled(h.c, 7)]).toEqual([false, false]);
+        expect([await sessionCount(h.c, 'app-rune'), await sessionCount(h.c, 'app-ida')]).toEqual([2, 2]);
+        expect(await roleRows(h.c, 9)).toEqual(['bygger']);
+        expect(await count(h.c, 'org_unit_members', `directory_user_uuid IN ('${U(9)}', '${U(7)}')`)).toBe(0);
+        expect((await rows(h.c, 'SELECT app_user_id FROM directory_users WHERE uuid = $1', [U(9)]))[0].app_user_id).toBe('app-rune');
+      }));
+  });
+
   describe('session revocation of disabled linked users', () => {
     it('removed or disabled upstream: the user loses their sessions in that sync, colleagues keep theirs, account and link stay', () =>
       withHarness(async (h) => {
