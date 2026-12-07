@@ -184,7 +184,7 @@ The role/group **catalogue**: the only values the app will remember for a person
 
 At **every login** (OIDC, Entra and SAML alike), in one database transaction:
 
-1. The person's directory row is found, or created on the first login with source `claims`. A disabled person gets nothing.
+1. The person's directory row is found, or created on the first login with source `claims`. A disabled person gets nothing. When the organisation-only Rollekatalog sync is configured (`rollekatalog.md` section 14), the login is linked to the person's Rollekatalog row just before this transaction, so that row is the one found and the person keeps their units.
 2. Their previous claims-sourced role rows are **deleted and replaced** by the roles the claims say now. A role that left the claims is gone; nothing accumulates.
 3. Their stored role/group values are replaced too, but only values that are in the catalogue are kept.
 
@@ -198,7 +198,7 @@ What this means for offboarding: a role removed in the IdP is removed here at th
 
 **Break-glass.** There is no administrator in the app to lock out, and no bootstrap or last-administrator rule in this mode. Keep an administrator path on the IdP side (a named, controlled account that carries the administrator claim) and document who may use it.
 
-**The admin page** Brugere og roller is read-only: it shows who holds which role as of their last login and explains where roles are assigned (there are no org units in this mode, so it has no Organisation section). The in-app grant/revoke endpoints, the org-unit and member endpoints and the first-administrator bootstrap answer 409 / do nothing (kill switch `ACCESS_LOCAL_ADMIN`; it is always off outside local mode). `ACCESS_SOURCE=local` and the local admin stay available for development and demos.
+**The admin page** Brugere og roller is read-only: it shows who holds which role as of their last login and explains where roles are assigned (its Organisation section appears only when the organisation-only Rollekatalog sync supplies units, `rollekatalog.md` section 14). The in-app grant/revoke endpoints, the org-unit and member endpoints and the first-administrator bootstrap answer 409 / do nothing (kill switch `ACCESS_LOCAL_ADMIN`; it is always off outside local mode). `ACCESS_SOURCE=local` and the local admin stay available for development and demos.
 
 ## 5. OIDC
 

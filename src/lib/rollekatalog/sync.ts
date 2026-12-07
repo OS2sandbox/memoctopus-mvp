@@ -10,9 +10,14 @@
 // ('removal_threshold'), judged on enabled users, all assignments and, apart (bruger rows
 // dominate the total), ELEVATED assignments. Every run leaves a sync_runs row; failures are short
 // codes, never messages.
+//
+// Claims mode runs the same pipeline with `orgOnly` (orgOnlyMirror): units and memberships only, with
+// the ORG key. The roles come from the login there, so no role assignment is fetched or written, no
+// user is disabled and no session is deleted; a person missing upstream (or disabled there) keeps
+// their login and only loses their unit memberships.
 import { createRunner, errorLabel, type SqlQueryable } from '@/lib/authz/pg-runner';
 import { createRollekatalogClient, type RollekatalogClient } from './client';
-import { rollekatalogConfigIssue, globalRoles, syncMaxRemovalPercent } from './config';
+import { globalRoles, syncConfigIssue, syncMaxRemovalPercent } from './config';
 import { errorCodeOf } from './errors';
 import { mapToMirror, type MapperInput, type MirrorAssignment, type MirrorOrgUnit, type MirrorSet, type MirrorMember, type MirrorUser } from './mapper';
 import {
@@ -60,7 +65,22 @@ export function exceedsRemovalThreshold(removed: number, base: number, percent: 
   return base > 0 && removed * 100 > percent * base;
 }
 
-export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorPlan {
+/**
+ * The organisation-only view of a fetch (claims mode): no role assignments, every user enabled, and a
+ * user Rollekatalog marks disabled keeps no unit membership. Pure.
+ */
+export function orgOnlyMirror(mirror: MirrorSet): MirrorSet {
+  const disabledUpstream = new Set(mirror.users.filter((u) => u.disabled).map((u) => u.uuid));
+  return {
+    ...mirror,
+    users: mirror.users.map((u) => (u.disabled ? { ...u, disabled: false } : u)),
+    members: mirror.members.filter((m) => !disabledUpstream.has(m.directoryUserUuid)),
+    assignments: [],
+  };
+}
+
+export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { orgOnly?: boolean } = {}): MirrorPlan {
+  const orgOnly = opts.orgOnly === true;
   const counts: SyncCounts = { ...emptySyncCounts(), ...mirror.stats };
 
   // ── users ──
@@ -100,7 +120,9 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorP
     }
   }
   // 'Removed from Rollekatalog' and 'disabled in Rollekatalog' are deliberately not told apart.
-  const disable = existing.users.filter((u) => !u.disabled && !fetchedUsers.has(u.uuid)).map((u) => u.uuid);
+  // Organisation only: a user missing upstream stays enabled (the login decides access) and just loses
+  // their memberships below.
+  const disable = orgOnly ? [] : existing.users.filter((u) => !u.disabled && !fetchedUsers.has(u.uuid)).map((u) => u.uuid);
   counts.usersDisabled += disable.length;
   counts.usersUpserted = userInsert.length + userUpdate.length;
 
@@ -124,8 +146,9 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorP
   const aKey = (a: { directoryUserUuid: string; roleKey: string }) => pairKey(a.directoryUserUuid, a.roleKey);
   const existingKeys = new Set(existing.assignments.map(aKey));
   const newKeys = new Set(mirror.assignments.map(aKey));
-  const aInsert = mirror.assignments.filter((a) => !existingKeys.has(aKey(a)));
-  const aRemove = existing.assignments.filter((a) => !newKeys.has(aKey(a))).map((a) => a.id);
+  // Organisation only: role rows of an earlier rollekatalog-mode run are left alone (claims mode never counts them).
+  const aInsert = orgOnly ? [] : mirror.assignments.filter((a) => !existingKeys.has(aKey(a)));
+  const aRemove = orgOnly ? [] : existing.assignments.filter((a) => !newKeys.has(aKey(a))).map((a) => a.id);
   const removeIds = new Set(aRemove);
   counts.assignmentsUpserted = aInsert.length;
   counts.assignmentsRemoved = aRemove.length;
@@ -146,11 +169,11 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet): MirrorP
         // Only enabled users can be taken away, so only they are the base (stricter than counting already disabled ones).
         base: existing.users.filter((u) => !u.disabled).length,
       },
-      assignments: { removed: aRemove.length, base: existing.assignments.length },
+      assignments: { removed: aRemove.length, base: orgOnly ? 0 : existing.assignments.length },
       elevatedAssignments: {
         // Rows skipped as invalid are never in the fetch, so they already count as removals here.
         removed: existing.assignments.filter((a) => isElevated(a.roleKey) && removeIds.has(a.id)).length,
-        base: existing.assignments.filter((a) => isElevated(a.roleKey)).length,
+        base: orgOnly ? 0 : existing.assignments.filter((a) => isElevated(a.roleKey)).length,
       },
     },
   };
@@ -204,7 +227,7 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
 }
 
 /** Returns how many sessions were deleted. */
-async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirror: MirrorSet, now: Date): Promise<number> {
+async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirror: MirrorSet, now: Date, orgOnly: boolean): Promise<number> {
   const t = (name: string) => tbl(env, name);
   const userCols = (rows: MirrorUser[]) => [
     rows.map((u) => u.uuid),
@@ -321,6 +344,9 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
       [plan.assignments.insert.map((a) => a.directoryUserUuid), plan.assignments.insert.map((a) => a.roleKey), now],
     );
   }
+  // Organisation only: no role rows were read, so none may look fresh, and nobody is logged out.
+  if (orgOnly) return 0;
+
   // Every rollekatalog row left now is in this fetch, so all of them are fresh. The
   // staleness rule (ROLE_STALE_MAX_SECONDS) reads this column, so it must advance on
   // every successful run even when nothing changed.
@@ -338,12 +364,16 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
 }
 
 /** Reads, plans, applies the guards and writes, all in one transaction. Throws SyncAbort (nothing written) or SyncFailure. */
-async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: { force: boolean; maxRemovalPercent: number; now: Date }): Promise<SyncCounts> {
+async function applyMirror(
+  env: SyncEnv,
+  mirror: MirrorSet,
+  opts: { force: boolean; maxRemovalPercent: number; now: Date; orgOnly: boolean },
+): Promise<SyncCounts> {
   const runner = createRunner({ query: (text, params) => queryOnce(env, text, params) }, () => env.connect());
   try {
     return await runner.transaction(async (tx) => {
       const existing = await loadExisting(tx, env, mirror.users.flatMap((u) => (u.extUuid ? [u.extUuid] : [])));
-      const plan = planMirror(existing, mirror);
+      const plan = planMirror(existing, mirror, { orgOnly: opts.orgOnly });
 
       if (!opts.force) {
         const { users, assignments, elevatedAssignments: elevated } = plan.removal;
@@ -359,7 +389,7 @@ async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: { force: boole
           throw new SyncAbort('removal_threshold');
         }
       }
-      plan.counts.sessionsRevoked = await writePlan(tx, env, plan, mirror, opts.now);
+      plan.counts.sessionsRevoked = await writePlan(tx, env, plan, mirror, opts.now, opts.orgOnly);
       return plan.counts;
     });
   } catch (err) {
@@ -374,11 +404,13 @@ async function applyMirror(env: SyncEnv, mirror: MirrorSet, opts: { force: boole
 type SyncClient = Pick<RollekatalogClient, 'getOrganisation' | 'getRoleAssignments'>;
 
 /** Sequential on purpose: organisation v3 is a heavy, synchronized call on the Rollekatalog side. */
-async function fetchAll(client: SyncClient): Promise<MapperInput> {
+async function fetchAll(client: SyncClient, orgOnly: boolean): Promise<MapperInput> {
   const organisation = await client.getOrganisation();
   // Checked before the other calls: an empty answer must never become "everybody left".
   if (organisation.users.length === 0 || organisation.orgUnits.length === 0) throw new SyncAbort('empty_response');
 
+  // Organisation only: the READ key may not even exist, and the roles come from the login.
+  if (orgOnly) return { organisation, assignments: { rows: [], skipped: 0 } };
   const assignments = await client.getRoleAssignments();
   return { organisation, assignments };
 }
@@ -450,7 +482,8 @@ export async function runSync(opts: RunSyncOptions, deps: SyncDeps = {}): Promis
   let lock: Lock | null = null;
   let runId: string | null = null;
   try {
-    const issue = rollekatalogConfigIssue();
+    const orgOnly = opts.orgOnly === true;
+    const issue = syncConfigIssue(orgOnly ? 'org_only' : 'full');
     if (issue) {
       runId = await recordFailedRun(env, issue, now()).catch(() => null);
       return { status: 'error', runId, counts: emptySyncCounts(), errorCode: issue };
@@ -465,12 +498,14 @@ export async function runSync(opts: RunSyncOptions, deps: SyncDeps = {}): Promis
     runId = await startRun(env, now());
 
     const client = deps.client ?? createRollekatalogClient();
-    const fetched = await fetchAll(client);
-    const mirror = mapToMirror(fetched, { globalRoles: globalRoles() });
+    const fetched = await fetchAll(client, orgOnly);
+    const mapped = mapToMirror(fetched, { globalRoles: globalRoles() });
+    const mirror = orgOnly ? orgOnlyMirror(mapped) : mapped;
     const counts = await applyMirror(env, mirror, {
       force: opts.force === true,
       maxRemovalPercent: syncMaxRemovalPercent(),
       now: now(),
+      orgOnly,
     });
 
     // The data is committed: a failure to close the row must not turn the run into an error.

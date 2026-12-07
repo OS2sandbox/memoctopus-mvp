@@ -11,7 +11,7 @@ import { createRollekatalogClient } from './client';
 import { mapToMirror, type MirrorSet } from './mapper';
 import { fixtureData, startMockRollekatalog, type MockRollekatalog } from './mock-server';
 import { organisationSchema, roleAssignmentsSchema } from './schemas';
-import { exceedsRemovalThreshold, planMirror, runSync, type ExistingMirror } from './sync';
+import { exceedsRemovalThreshold, orgOnlyMirror, planMirror, runSync, type ExistingMirror } from './sync';
 import type { SyncEnv } from './sync-run';
 
 const U = (n: number) => `7e5e0000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -164,6 +164,65 @@ afterEach(() => {
 const run = (env: SyncEnv, force = false) =>
   runSync({ trigger: 'cron', force }, { env, now: () => new Date('2026-10-05T10:00:00Z'), client: createRollekatalogClient({ backoffMs: 1, sleep: async () => {} }) });
 const finished = (f: ReturnType<typeof fake>) => f.log.find((l) => l.sql.includes(FINISH));
+
+describe('organisation only (claims mode: roles come from the login)', () => {
+  it('orgOnlyMirror keeps a user disabled upstream enabled, drops their memberships and every assignment', () => {
+    const mirror = withUser(fixtureMirror(), 7, { disabled: true });
+    expect(mirror.members.some((m) => m.directoryUserUuid === U(7))).toBe(true);
+    const org = orgOnlyMirror(mirror);
+    expect(org.users.find((u) => u.uuid === U(7))?.disabled).toBe(false);
+    expect(org.users.every((u) => !u.disabled)).toBe(true);
+    expect(org.members.some((m) => m.directoryUserUuid === U(7))).toBe(false);
+    expect(org.members.length).toBeGreaterThan(0);
+    expect(org.assignments).toEqual([]);
+    expect(mirror.assignments.length).toBeGreaterThan(0);
+  });
+
+  it('planMirror never disables a user missing upstream (only their memberships go) and never touches assignments', () => {
+    const full = fixtureMirror();
+    const existing = existingFrom(full);
+    const org = orgOnlyMirror({ ...full, users: full.users.filter((u) => u.uuid !== U(9)) });
+    const plan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) }, { orgOnly: true });
+    expect(plan.users.disable).toEqual([]);
+    expect(plan.counts.usersDisabled).toBe(0);
+    expect(plan.assignments).toEqual({ insert: [], remove: [] });
+    expect(plan.counts).toMatchObject({ assignmentsUpserted: 0, assignmentsRemoved: 0 });
+    expect(plan.removal.users.removed).toBe(0);
+    expect(plan.removal.assignments.base).toBe(0);
+    const removed = plan.members.remove.map((m) => m.directoryUserUuid);
+    // U(9) is gone upstream; any other removal belongs to a user Rollekatalog marks disabled.
+    const disabledUpstream = new Set(full.users.filter((u) => u.disabled).map((u) => u.uuid));
+    expect(removed).toContain(U(9));
+    expect(removed.every((u) => u === U(9) || disabledUpstream.has(u))).toBe(true);
+    // The same input in a full sync disables the user and removes every assignment.
+    const fullPlan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) });
+    expect(fullPlan.users.disable).toEqual([U(9)]);
+    expect(fullPlan.assignments.remove.length).toBe(existing.assignments.length);
+  });
+
+  it('runSync orgOnly needs only the URL and the ORG key, fetches the organisation only, and writes no role or session', async () => {
+    vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+    const f = fake((s) => (s.startsWith('DELETE FROM "public".sessions') ? { rows: [], rowCount: 3 } : undefined));
+    const r = await runSync(
+      { trigger: 'cron', orgOnly: true },
+      { env: f.env, now: () => new Date('2026-10-05T10:00:00Z'), client: createRollekatalogClient({ backoffMs: 1, sleep: async () => {} }) },
+    );
+    expect(r).toMatchObject({ status: 'success', errorCode: null });
+    expect(r.counts).toMatchObject({ usersUpserted: 9, orgUnitsUpserted: 5, assignmentsUpserted: 0, sessionsRevoked: 0, usersDisabled: 0 });
+    expect(mock.requests.map((q) => q.path)).toEqual(['/api/organisation/v3']);
+    const sqls = f.sqls();
+    expect(sqls.some((s) => s.includes('"public".sessions'))).toBe(false);
+    expect(sqls.some((s) => /^(INSERT INTO|UPDATE|DELETE FROM) "public"\.role_assignments/.test(s))).toBe(false);
+    // The fixture's Sofie (U(5)) is disabled in Rollekatalog: she is written enabled (Entra decides access)
+    // and gets no membership, so no unit template reaches her.
+    const usersInsert = f.log.find((l) => l.sql.startsWith('INSERT INTO "public".directory_users'))!;
+    const [uuids, , , , , disabled] = usersInsert.params as [string[], unknown, unknown, unknown, unknown, boolean[]];
+    expect(uuids).toContain(U(5));
+    expect(disabled.every((d) => d === false)).toBe(true);
+    const membersInsert = f.log.find((l) => l.sql.startsWith('INSERT INTO "public".org_unit_members'))!;
+    expect(JSON.stringify(membersInsert.params)).not.toContain(U(5));
+  });
+});
 
 describe('runSync', () => {
   it('not configured (no URL, or one key missing): a failed run row with the code and nothing else', async () => {

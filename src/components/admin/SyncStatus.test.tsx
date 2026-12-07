@@ -35,7 +35,6 @@ const start = (dialog: HTMLElement, name = 'Start synkronisering') => userEvent.
 describe('visibility', () => {
   it.each([
     ['local mode, even with sync.run', ADMIN_ME],
-    ['claims mode', CLAIMS_ME],
     ['local with the kill switch off', LOCKED_LOCAL_ME],
     ['a read-only viewer without sync.run', READ_ONLY_RK],
   ])('SyncStatus renders nothing and does not fetch in %s', (_n, me) => {
@@ -45,11 +44,43 @@ describe('visibility', () => {
     expect(mock).not.toHaveBeenCalled();
   });
 
-  it.each([['local', ADMIN_ME], ['claims', CLAIMS_ME], ['locked local', LOCKED_LOCAL_ME], ['unknown viewer', null]])('LastSyncLine is not shown for %s', (_n, me) => {
+  it.each([['local', ADMIN_ME], ['locked local', LOCKED_LOCAL_ME], ['unknown viewer', null]])('LastSyncLine is not shown for %s', (_n, me) => {
     const mock = installFetch({});
     const { container } = render(<LastSyncLine me={me} />);
     expect(container).toBeEmptyDOMElement();
     expect(mock).not.toHaveBeenCalled();
+  });
+});
+
+describe('claims mode: Rollekatalog supplies the organisation only', () => {
+  const claimsLatest = (r: SyncRunView | null, configIssue: string | null = null) => () =>
+    json({ run: r, source: 'claims', syncKind: 'org_only', configIssue });
+
+  it('without a configured Rollekatalog (and no run) neither the panel nor the line is shown', async () => {
+    const mock = installFetch({ [`GET ${SYNC}`]: claimsLatest(null, 'not_configured') });
+    const { container } = render(
+      <>
+        <SyncStatus me={CLAIMS_ME} />
+        <LastSyncLine me={CLAIMS_ME} />
+      </>,
+    );
+    await waitFor(() => expect(calls(mock, 'GET', SYNC).length).toBeGreaterThan(0));
+    await waitFor(() => expect(container).toBeEmptyDOMElement());
+  });
+
+  it('once configured, the line names the organisation and the sync dialog says the roles are untouched', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
+    render(<LastSyncLine me={CLAIMS_ME} />);
+    expect(await screen.findByText(/Organisationen hentes fra Rollekatalog\. Sidst synkroniseret/)).toBeInTheDocument();
+  });
+
+  it('the dialog describes the organisation-only sync', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/Rollerne kommer fra login og ændres ikke/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/brugere og roller/)).toBeNull();
   });
 });
 

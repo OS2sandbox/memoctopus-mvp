@@ -193,8 +193,8 @@ export function UsersAdmin() {
         </p>
       )}
 
-      {/* The organisation exists only where there are units (Rollekatalog, or local mode); claims mode has none. */}
-      {me && org.loaded && me.source !== 'claims' && (org.units.length > 0 || canWrite || org.error) && (
+      {/* The organisation exists where there are units: Rollekatalog (in claims mode its organisation-only sync), or local mode. */}
+      {me && org.loaded && (org.units.length > 0 || canWrite || org.error) && (
         <OrganisationAdmin me={me} org={org} />
       )}
 

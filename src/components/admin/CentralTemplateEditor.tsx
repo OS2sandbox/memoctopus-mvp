@@ -34,8 +34,10 @@ import {
   diffTargets,
   formatTime,
   noteProblem,
+  NO_OWN_UNIT_TEXT,
   principalKindLabels,
   type SharingSource,
+  type TargetLockedReason,
   targetsEqual,
   unitNameLookup,
   viewAgainstCatalogue,
@@ -49,16 +51,19 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** null = create a new central template. */
   template: CentralTemplateAdmin | null;
-  /** Every org unit (the audience picker); empty in claims mode, which has none. */
+  /**
+   * The org units the viewer may pick (the audience picker): every unit for an administrator, a bygger's own units
+   * and those below them; empty without an organisation (claims mode before the Rollekatalog organisation is synced).
+   */
   units: CentralScopeOrgUnit[];
   /** The role/group catalogue for the role/group picker. */
   catalogue?: CentralCatalogueEntry[];
   /** false: the catalogue could not be loaded, so `catalogue` says nothing about a target (its server-side state is shown instead). Default true. */
   catalogueLoaded?: boolean;
-  /** May role/group targets be changed: only in claims mode (the server enforces the same). Default false. */
+  /** May role/group targets be changed: an administrator in claims mode (the server enforces the same). Default false. */
   canTargetPrincipals?: boolean;
-  /** Why role/group targets cannot be changed: roles only exist in claims mode. */
-  targetLockedReason?: 'needs_claims' | null;
+  /** Why role/group targets cannot be changed: roles only exist in claims mode, and only an administrator sets them. */
+  targetLockedReason?: TargetLockedReason | null;
   /** The server's access mode; makes the locked role/group picker say which sharing route applies. */
   accessSource?: SharingSource | null;
   onSaved: () => void;
@@ -414,7 +419,14 @@ function EditorForm({
         />
       )}
 
-      {(canTargetPrincipals || principals.length > 0 || catalogue.length > 0) && (
+      {/* A bygger shares with their own units only: no role picker, and a plain note when they have no unit at all. */}
+      {!unitPickerShown && targetLockedReason === 'admin_only' && principals.length === 0 && (
+        <p role="status" className="text-[13px]" style={{ color: 'var(--warn)' }}>
+          {NO_OWN_UNIT_TEXT}
+        </p>
+      )}
+
+      {(canTargetPrincipals || principals.length > 0 || (catalogue.length > 0 && targetLockedReason !== 'admin_only')) && (
         <PrincipalTargetPicker
           catalogue={catalogue}
           value={principals}

@@ -4,7 +4,16 @@ import { useMemo, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { principalKey, type CentralCatalogueEntry, type CentralPrincipalTarget, type CentralPrincipalTargetView } from '@/lib/skabeloner/central-types';
-import { FLAG_TEXT, NO_HOLDERS_TEXT, holdersLabel, principalKindLabels, rolesLockedText, type SharingSource } from './central-template-utils';
+import {
+  ADMIN_ONLY_ROLES_TEXT,
+  FLAG_TEXT,
+  NO_HOLDERS_TEXT,
+  holdersLabel,
+  principalKindLabels,
+  rolesLockedText,
+  type SharingSource,
+  type TargetLockedReason,
+} from './central-template-utils';
 
 interface Props {
   /** The role/group catalogue (both sources merged). Only active entries are offered for picking. */
@@ -13,8 +22,11 @@ interface Props {
   onChange: (targets: CentralPrincipalTargetView[]) => void;
   /** false: the list is shown but cannot be changed (see `lockedReason`). */
   canEdit: boolean;
-  /** Why it cannot be changed: 'needs_claims' = roles only come from login claims in ACCESS_SOURCE=claims; null = the catalogue could not be loaded. */
-  lockedReason?: 'needs_claims' | null;
+  /**
+   * Why it cannot be changed: 'needs_claims' = roles only come from login claims in ACCESS_SOURCE=claims;
+   * 'admin_only' = the viewer is a bygger; null = the catalogue could not be loaded.
+   */
+  lockedReason?: TargetLockedReason | null;
   /** The server's access mode, so the locked text can say which sharing route applies (units vs. roles/groups). */
   accessSource?: SharingSource | null;
   /** Units are chosen too, so no roles is not "nobody". */
@@ -74,7 +86,9 @@ export function PrincipalTargetPicker({ catalogue, value, onChange, canEdit, loc
         <p className="text-[13px] text-[var(--muted)]">
           {lockedReason === 'needs_claims'
             ? rolesLockedText(accessSource)
-            : 'Rollekataloget kunne ikke hentes, så roller og grupper kan ikke ændres lige nu.'}
+            : lockedReason === 'admin_only'
+              ? ADMIN_ONLY_ROLES_TEXT
+              : 'Rollekataloget kunne ikke hentes, så roller og grupper kan ikke ændres lige nu.'}
         </p>
       ) : catalogue.length === 0 ? (
         <p className="text-[13px] text-[var(--muted)]">

@@ -2,7 +2,7 @@
 
 For the person who connects the app to a municipality's OS2rollekatalog and keeps it running. Architecture: `README.md`. Audit: `audit.md`.
 
-> **Optional.** Most installations get their roles straight from the IdP's claims (`ACCESS_SOURCE=claims`, `idp.md`) and never run the user and organisation sync (sections 1 to 8); it is dormant unless `ACCESS_SOURCE=rollekatalog`. A municipality may still use OS2rollekatalog *upstream* of the IdP, so that Rollekatalog writes the roles into the IdP's claims; that needs nothing from this guide. What **can** be used in every mode is the read-only **role catalogue** (section 12): the list of roles and role groups a superuser picks from when making a shared prompt available to roles. It needs only a URL and the READ key. Which mode you need to share prompts by role or group: section 13.
+> **Optional.** Most installations get their roles straight from the IdP's claims (`ACCESS_SOURCE=claims`, `idp.md`) and never run the user and organisation sync (sections 1 to 8); it is dormant unless `ACCESS_SOURCE=rollekatalog`. A municipality may still use OS2rollekatalog *upstream* of the IdP, so that Rollekatalog writes the roles into the IdP's claims; that needs nothing from this guide. What **can** be used in every mode is the read-only **role catalogue** (section 12): the list of roles and role groups a superuser picks from when making a shared prompt available to roles. It needs only a URL and the READ key. In claims mode the sync can also run **for the organisation only** (units and who sits in them, so a bygger can publish to their own unit and the units below it; roles still come from the login): section 14. Which mode you need to share prompts by role or group: section 13.
 
 > **Never run against a live Rollekatalog.** The integration was built from the OS2rollekatalog source (release 2026r4) and tested against synthetic fixtures and an in-process mock server. HTTP statuses for wrong keys, the real size of `organisation/v3` and the menu names in the Rollekatalog UI are modelled, not observed. Do the first sync with a small, known set of users and check the result before you rely on it (section 2).
 
@@ -57,7 +57,7 @@ Menu names differ by version and language; confirm them in your installation.
 
 ## 3. Matching a login to a Rollekatalog user
 
-This section applies **only with `ACCESS_SOURCE=rollekatalog`**. In `local` mode a login is linked by an administrator (never inferred from claims), and in `claims` mode there is nothing to match: the login's own claims are the roles (`idp.md`).
+This section applies with `ACCESS_SOURCE=rollekatalog`, and in `claims` mode once the organisation-only sync is configured (section 14), where the link only gives the person their units (the login's own claims are the roles, `idp.md`). In `local` mode a login is linked by an administrator (never inferred from claims).
 
 A login is linked automatically from a whitelisted snapshot of the person's identity (`public.external_identities`: only `sub`, `email`, `email_verified`, `preferred_username`, `upn`, `oid`, `tid` and `name`, never roles or groups). Which providers feed it, with the providers described in `AUTH_CONFIG_FILE` (or the legacy `MICROSOFT_*` / `OIDC_*` variables when there is no file):
 
@@ -239,7 +239,7 @@ Short answer: **role and group sharing needs `ACCESS_SOURCE=claims`; in the Roll
 
 | You run | A shared prompt can be made available to | Roles come from | Use it when |
 |---|---|---|---|
-| `ACCESS_SOURCE=claims` + IdP claims (recommended for role/group sharing) | roles and groups (and the whole organisation) | the login: the IdP sends role and group values with every login | the municipality can let its IdP carry the roles (the usual FKA / Entra / OS2faktor / Authentik setup) |
+| `ACCESS_SOURCE=claims` + IdP claims (recommended for role/group sharing) | roles and groups (administrators), and org units when the organisation-only sync is configured (section 14) | the login: the IdP sends role and group values with every login | the municipality can let its IdP carry the roles (the usual FKA / Entra / OS2faktor / Authentik setup) |
 | `ACCESS_SOURCE=rollekatalog` (sync) | org units, with or without sub-units (and the whole organisation) | the sync of users, org units and role assignments | the municipality wants Rollekatalog's org tree to decide who gets a prompt and has no role claims in the login |
 | `ACCESS_SOURCE=local` | org units kept in the app | the in-app administration | development and demos |
 
@@ -252,4 +252,21 @@ Short answer: **role and group sharing needs `ACCESS_SOURCE=claims`; in the Roll
 3. Put the role and group values that a shared prompt may be aimed at into the `catalogue` section of the file, or refresh them from Rollekatalog (section 12, optional; the identifiers must equal what the IdP sends, section 12 open question 1).
 4. Set `ACCESS_SOURCE=claims`, restart, log in with one person per role and check Administration, Brugere og roller; create a test prompt aimed at a role and check that a holder sees it and a non-holder gets the identical 404.
 
-What you give up by moving from the sync to claims: the organisation tree (units and members), so a template can then only be shared with roles and groups. Choose per installation; the two modes are not combined.
+What you give up by moving from the full sync to claims: the roles from Rollekatalog's sync (they come with the login instead). The organisation tree can stay: run the organisation-only sync of section 14.
+
+## 14. Claims mode: the organisation only
+
+With `ACCESS_SOURCE=claims`, the roles (`admin`, `bygger`, `bruger`) come from the login. Rollekatalog can still supply the **organisation**: the units and who sits in them, so that a `bygger` can make a template available to their own unit and the units below it (`templates.md`, Audience). Nothing about roles is fetched or written.
+
+**What it needs.** `ROLLEKATALOG_URL` and `ROLLEKATALOG_ORG_API_KEY` (a client with the `ORGANISATION` role only, IP-restricted to the app server). The READ key is not needed (only for the optional role catalogue, section 12). Plus the login match of section 3, usually `DIRECTORY_MATCH=userid-claim`, `DIRECTORY_USERID_TRANSFORM=strip-upn-domain` and `DIRECTORY_USERID_DOMAIN=<the municipality's UPN domain>` for an Entra login whose `preferred_username` is `<AD username>@<domain>`. Without the URL and the key the sync and the linking are off, and claims mode works as before (no units).
+
+**What it does** (`runSync({ orgOnly: true })`, the same cron route `POST /api/internal/rollekatalog/sync` and the same "Synkroniser nu" button; `syncKindFor()` in `rollekatalog/config.ts` picks the kind from the mode):
+
+- Fetches only `GET /api/organisation/v3`; never the role assignments.
+- Writes `directory_users`, `org_units` and `org_unit_members` in one transaction under the same advisory lock, with the same empty-response and removal-threshold guards.
+- **Never disables a user and never ends a session.** In claims mode Entra decides who gets in. A person disabled in Rollekatalog is written as enabled and loses their unit memberships; a person missing from Rollekatalog keeps their row and loses their memberships. Either way they keep their login and their roles and get no unit templates.
+- Writes no `role_assignments` and leaves the claims rows alone.
+
+**The login.** At every OIDC, Entra or SAML login in claims mode, `matchDirectoryUser` links the person to their Rollekatalog row (section 3) **before** the claims step writes the login's roles. The claims step then writes those roles on the linked row, so units and roles belong to the same person. A `source='claims'` row left from logins before the first sync is released and the link moves to the Rollekatalog row (the same rule as switching modes, section 7). A failed or ambiguous link is logged by code only and means no units; the login and the roles are unaffected.
+
+**What to check after the first sync.** Log in as a bygger and open Centrale skabeloner: the unit picker shows that person's own unit and the units below it. If it says "Du er ikke placeret i en enhed i Rollekatalog", either the login did not match (check the `[authz] directory link` warnings and the username transform) or the person has no position in Rollekatalog.

@@ -60,6 +60,11 @@ export interface RunSyncOptions {
   trigger: 'cron' | 'manual';
   /** Bypass the removal threshold (admin button only). The empty-response guard still applies. */
   force?: boolean;
+  /**
+   * Claims mode: mirror the organisation only (units and memberships, ORG key). Role assignments are
+   * neither fetched nor written, and nobody is disabled or logged out: the login decides who gets in.
+   */
+  orgOnly?: boolean;
   /** Ignored by runSync: the audit actor is recorded by recordIntegrationRun (run-audit.ts). */
   actorUserId?: string | null;
 }

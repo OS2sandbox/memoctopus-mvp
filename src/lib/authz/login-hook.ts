@@ -81,7 +81,12 @@ async function runLoginSteps(userId: string, ctx?: AuthHookContext | null): Prom
   await step('bootstrap_admin', () => maybeBootstrapAdmin(userId));
 
   const mode = modeOrNull();
-  if (mode === 'claims') return applyOidcLoginClaims(userId, method, provider);
+  if (mode === 'claims') {
+    // First the link to the person's Rollekatalog entry (their units, when the organisation is synced), so the
+    // claims step writes this login's roles onto that row. A failed link only means no units.
+    for (const identity of identities) await step('match_directory_user', () => matchDirectoryUser(identity));
+    return applyOidcLoginClaims(userId, method, provider);
+  }
   if (mode !== 'rollekatalog') return;
   for (const identity of identities) await step('match_directory_user', () => matchDirectoryUser(identity));
 }
@@ -137,8 +142,10 @@ export async function runSamlLoginHooks(
   await step('bootstrap_admin', () => maybeBootstrapAdmin(userId));
 
   const mode = modeOrNull();
-  if (mode === 'claims') await applyClaimsLoginSafely({ userId, providerId, claims: userInfo });
-  else if (mode === 'rollekatalog' && identity) await step('match_directory_user', () => matchDirectoryUser(identity));
+  if (mode === 'claims') {
+    if (identity) await step('match_directory_user', () => matchDirectoryUser(identity));
+    await applyClaimsLoginSafely({ userId, providerId, claims: userInfo });
+  } else if (mode === 'rollekatalog' && identity) await step('match_directory_user', () => matchDirectoryUser(identity));
 }
 
 // ─── Audit events for login / failed login ──────────────────────────

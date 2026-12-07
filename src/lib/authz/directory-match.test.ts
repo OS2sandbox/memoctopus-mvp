@@ -4,7 +4,7 @@ import { makeFakeRunner } from '@/test/fake-runner';
 
 vi.mock('@/lib/db', () => ({ pool: {} }));
 
-import { matchDirectoryUser } from './directory-match';
+import { directoryLinkingActive, matchDirectoryUser } from './directory-match';
 import type { ExternalIdentity } from './identity';
 
 const EXT_UUID = '11111111-2222-4333-8444-555555555555';
@@ -50,6 +50,32 @@ describe('mode', () => {
     vi.stubEnv('ACCESS_SOURCE', 'rolekatalog');
     await expect(matchDirectoryUser(identity(), 'userid-claim', runner)).rejects.toMatchObject({ name: 'ConfigError' });
     expect(calls).toHaveLength(0);
+  });
+
+  it('claims mode links only once the organisation-only sync is configured (URL and ORG key; the READ key is not needed)', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', '');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+    const off = db([D1]);
+    expect(directoryLinkingActive()).toBe(false);
+    expect(await matchDirectoryUser(identity(), 'email', off.runner)).toEqual({ status: 'skipped' });
+    expect(off.calls).toHaveLength(0);
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    expect(directoryLinkingActive()).toBe(true);
+    const on = db([D1]);
+    expect(await matchDirectoryUser(identity(), 'email', on.runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', '');
+    expect(directoryLinkingActive()).toBe(false);
+  });
+
+  it('claims mode moves a stale claims row (from logins before the first sync) to the Rollekatalog entry', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    const { runner, calls } = db([D1], [{ uuid: 'c1', source: 'claims', disabled: false }]);
+    expect(await matchDirectoryUser(identity(), 'email', runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    expect(updates(calls).map((c) => c.params[0])).toEqual(['c1', 'u1']);
   });
 
   it.each(['userid-claim', 'extuuid-claim', 'email'] as const)('refuses the self-asserted credential provider in %s mode', async (mode) => {
