@@ -51,7 +51,15 @@ const diarizingHere = new Set<string>();
 // the ledger gone reports that rather than a saved recording.
 const silentRetakes = new Set<string>();
 
+// After any outcome but `waiting` this tab no longer diarizes the meeting; after
+// `waiting` the drain watcher settles it again and still needs to know.
 async function settle(meetingId: string): Promise<Outcome> {
+  const outcome = await settleOnce(meetingId);
+  if (outcome !== 'waiting') diarizingHere.delete(meetingId);
+  return outcome;
+}
+
+async function settleOnce(meetingId: string): Promise<Outcome> {
   const queue = getBatchQueue(meetingId);
   // Picks up what the ledger holds that this tab's queue does not (a closed tab's
   // batches); rows whose audio is gone are not waited for and become marker lines.
@@ -69,7 +77,6 @@ async function settle(meetingId: string): Promise<Outcome> {
     diarizationStatus: hasAudio || diarizingHere.has(meetingId) ? 'pending' : 'done',
   });
   if (segments?.length) {
-    diarizingHere.delete(meetingId);
     silentRetakes.delete(meetingId);
     return 'saved';
   }
@@ -81,7 +88,6 @@ async function settle(meetingId: string): Promise<Outcome> {
   if (segments === null && meeting.status === 'review') return silentRetakes.has(meetingId) ? 'empty' : 'saved';
   if (meeting.status !== 'recording' && meeting.status !== 'processing') return 'saved';
 
-  diarizingHere.delete(meetingId);
   if (!(await getTranscript(meetingId))?.segments.length) {
     await deleteMeeting(meetingId);
     return 'empty';

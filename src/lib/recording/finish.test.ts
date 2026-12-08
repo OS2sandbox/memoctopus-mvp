@@ -75,6 +75,22 @@ describe('finishRecording', () => {
     expect((await getMeeting(meetingId))?.audioDeleted).toBe(true);
   });
 
+  // Regression: a diarizing call that found the meeting already saved left it marked
+  // as diarizing, so a later take without audio had its speakers left pending.
+  it('forgets the diarizing caller once the meeting is settled by someone else', async () => {
+    await putBatch(batch(0), wav());
+    await completeBatch(batch(0), [seg('Hej.', 0)]);
+    expect(await finishRecording(meetingId)).toBe('saved');
+    expect(await finishRecording(meetingId, { diarizing: true })).toBe('saved');
+
+    await updateMeeting(meetingId, { status: 'recording' });
+    await putBatch(batch(1), wav());
+    await completeBatch(batch(1), [seg('Igen.', 27)]);
+    expect(await finishRecording(meetingId)).toBe('saved');
+
+    expect((await getTranscript(meetingId))?.diarizationStatus).toBe('done');
+  });
+
   // Regression: a stale settle sent a meeting that had moved on back to review and deleted its audio.
   it('leaves a meeting that has moved on past review alone', async () => {
     await putBatch(batch(0), wav());

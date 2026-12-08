@@ -1295,6 +1295,7 @@ describe('RecordingScreen — interrupted recording', () => {
     expect(mockSaveAudio).not.toHaveBeenCalled();
     expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
     expect((await getTranscript(meetingId))?.segments.map((s) => s.text)).toEqual(['Tidligere tekst', 'Hej verden']);
+    expect((await getTranscript(meetingId))?.diarizationStatus).toBe('pending');
   });
 
   it('finishes into the transcript and goes to review', async () => {

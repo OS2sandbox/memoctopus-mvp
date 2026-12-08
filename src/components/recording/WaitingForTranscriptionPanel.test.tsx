@@ -16,13 +16,13 @@ describe('WaitingForTranscriptionPanel', () => {
   it('says what is missing and that it is sent once online again', () => {
     render(<WaitingForTranscriptionPanel {...base} online={false} />);
     expect(screen.getByText(/1 af 3 dele mangler at blive transskriberet/)).toBeInTheDocument();
-    expect(screen.getByText(/gemmes lyden i browseren i op til 24 timer/)).toBeInTheDocument();
+    expect(screen.getByText(/Indtil da gemmes lyden i browseren. Den slettes, så snart den er transskriberet, og senest efter 24 timer./)).toBeInTheDocument();
   });
 
   it('asks to keep the tab open when the browser could not store the audio', () => {
     render(<WaitingForTranscriptionPanel {...base} online={false} persistFailed />);
     expect(screen.getByText(/Hold fanen åben/)).toBeInTheDocument();
-    expect(screen.queryByText(/i op til 24 timer/)).toBeNull();
+    expect(screen.queryByText(/24 timer/)).toBeNull();
   });
 
   it('asks to sign in again and retries on request', () => {
