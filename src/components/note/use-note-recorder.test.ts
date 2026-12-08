@@ -289,6 +289,37 @@ describe('useNoteRecorder', () => {
     expect(result.current.interim).toBe('');
   });
 
+  it('keeps held utterances on screen in spoken order and drops one whose text fails', async () => {
+    const held: Array<{ resolve: (text: string) => void; reject: () => void }> = [];
+    const hold = () => new Promise((resolve, reject) => {
+      held.push({ resolve: (text) => resolve(said(text)()), reject: () => reject(new Error('network')) });
+    });
+    const replies = [said('En'), hold, said('To'), hold];
+    route(() => replies.shift()!(), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    const options = await listening();
+
+    for (const words of ['En', 'En To']) {
+      await startSpeaking(options);
+      await tick();
+      expect(result.current.interim).toBe(words);
+      await act(async () => {
+        void options.onSpeechEnd!(new Float32Array(16_000));
+      });
+    }
+    expect(result.current.interim).toBe('En To');
+
+    await act(async () => held[0].reject());
+    await waitFor(() => expect(result.current.interim).toBe('To'));
+    expect(result.current.liveUnavailable).toBe(true);
+
+    await waitFor(() => expect(held).toHaveLength(2));
+    await act(async () => held[1].resolve('To tre'));
+    await waitFor(() => expect(result.current.text).toBe('To tre'));
+    expect(result.current.interim).toBe('');
+  });
+
   it('sends one partial at a time, ignores a failed one and clears the caption when stopped', async () => {
     let pending!: AbortSignal;
     const replies = [

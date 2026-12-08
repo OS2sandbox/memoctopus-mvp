@@ -133,7 +133,7 @@ describe('POST /api/export/[id]', () => {
   // as plain text in Word.
   it('keeps bold and italic in a docx document', async () => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', {
-      content: { body: 'Vi **besluttede** at gå *videre*, ***nu*** og **helt *straks***.' }, format: 'docx',
+      content: { body: 'Vi **besluttede** at gå *videre*, ***nu*** og **helt *straks***, *ifølge **Mette** i går*.' }, format: 'docx',
     }));
     const zip = await JSZip.loadAsync(await res.arrayBuffer());
     const xml = await zip.file('word/document.xml')!.async('string');
@@ -141,6 +141,7 @@ describe('POST /api/export/[id]', () => {
     expect(xml).toMatch(/<w:i\/>(?:(?!<\/w:r>)[\s\S])*videre/);
     expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>nu</);
     expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>straks</);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>Mette</);
     expect(xml).not.toContain('*');
   });
 

@@ -74,8 +74,9 @@ type Run = { text: string; bold: boolean; italic: boolean };
 function inlineRuns(s: string, outer: { bold: boolean; italic: boolean } = { bold: false, italic: false }): Run[] {
   const runs: Run[] = [];
   // Bold may hold *italic* and italic may hold **bold**, so a closing marker is not
-  // mistaken for the inner one's (`**helt *straks***`).
-  const pattern = /\*\*\*(.+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+?)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+?)\*|`(.+?)`/g;
+  // mistaken for the inner one's (`**helt *straks***`). The inner groups are greedy:
+  // a lazy one would close `*a **b** c*` at the first star of `**b**`.
+  const pattern = /\*\*\*(.+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+)\*|`(.+?)`/g;
   let last = 0;
   for (const m of s.matchAll(pattern)) {
     if (m.index > last) runs.push({ text: s.slice(last, m.index), ...outer });

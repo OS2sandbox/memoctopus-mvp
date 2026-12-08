@@ -116,7 +116,8 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
   // Resolves to the title the note has once the draft is saved; saveNoteTitle alone
   // decides what an emptied title becomes.
   async function saveTitle(): Promise<string> {
-    if (loaded.status !== 'ready') return '';
+    // Its callers render only for a loaded note.
+    if (loaded.status !== 'ready') throw new Error('Noten er ikke indlæst endnu.');
     if (titleDraft === loaded.title) return loaded.title;
     try {
       const stored = await saveNoteTitle(noteId, titleDraft);
