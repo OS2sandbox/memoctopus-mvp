@@ -14,9 +14,12 @@ Opsætningen har to dele:
   OS2taletiltekst mødet til. Knappen tilføjer postkassen som deltager, og medarbejderen
   sender invitationen som normalt.
 
-Del B er valgfri, men vi anbefaler den. Outlook laver først Teams-linket, når
-invitationen bliver sendt. Uden del B skal medarbejderen derfor sende invitationen,
-åbne mødet igen fra kalenderen og trykke på knappen en gang til.
+Del B er valgfri, men vi anbefaler den. I Outlook på nettet og det nye Outlook laver
+Outlook først Teams-linket, når invitationen bliver sendt. Uden del B skal
+medarbejderen derfor sende invitationen, åbne mødet igen fra kalenderen og trykke på
+knappen en gang til. I klassisk Outlook står linket i mødet med det samme. Dér slår
+knappen mødet til direkte og tilføjer ikke postkassen, og mødet slås fra i
+OS2taletiltekst.
 
 Regn med en time til del A og en halv time til del B. Derudover går der op til 24
 timer, før knappen vises i Outlook, og op til to timer, før postkassens rettighed
@@ -118,7 +121,7 @@ tilføjelsesprogrammet bliver udrullet i trin 3, opretter Microsoft 365 admin ce
 typisk sin egen app-registrering med samme navn. Knappen kan logge ind med den i
 stedet:
 
-1. Udfør trin 2 og 3 først, og spring punkt 3-5 ovenfor over.
+1. Udfør trin 2 og 3 først, og spring punkt 2-5 ovenfor over.
 2. Find den nye app-registrering under **App registrations / All applications**.
 3. Tilføj de samme to redirect-URI'er under **Authentication / Single-page
    application**. Hvis siden afviser dem, kan de skrives ind i fanen *Microsoft Graph
@@ -194,7 +197,8 @@ Pilotbrugeren gør følgende:
 2. Opretter et nyt møde i Outlook og slår **Teams-møde** til.
 3. Trykker på **Teams-møde med referat**. Første gang beder Microsoft om login i et
    pop op-vindue.
-4. Uden invitationspostkassen svarer Outlook, at mødet endnu ikke har et Teams-link.
+4. Uden invitationspostkassen svarer Outlook på nettet og det nye Outlook, at mødet
+   endnu ikke har et Teams-link.
    Brugeren sender invitationen, åbner mødet igen fra kalenderen og trykker på knappen
    igen. Nu bliver mødet slået til.
 5. Åbner OS2taletiltekst. Mødet står på forsiden og i Arkivet.
@@ -359,8 +363,9 @@ Kontrollér:
 Pilotbrugeren gør følgende:
 
 1. Opretter et møde i Outlook og slår **Teams-møde** til.
-2. Trykker på **Teams-møde med referat**. Outlook svarer *"OS2taletiltekst er tilføjet.
-   Husk Teams-møde, og send."*, og OS2taletiltekst står som valgfri deltager.
+2. Trykker på **Teams-møde med referat**. I Outlook på nettet og det nye Outlook svarer
+   Outlook *"OS2taletiltekst er tilføjet. Husk Teams-møde, og send."*, og
+   OS2taletiltekst står som valgfri deltager.
 3. Sender invitationen.
 
 Inden for et par minutter skal loggen vise en linje som
@@ -389,13 +394,19 @@ Test også disse tilfælde:
 ## Det skal medarbejderne vide
 
 - Log ind på OS2taletiltekst med Microsoft én gang, før knappen bruges.
+- Åbn mødet i OS2taletiltekst efter mødet. Referatet bliver først hentet dér, og det
+  skal ske inden for 30 dage.
+
+Med invitationspostkassen (del B):
+
 - Nyt møde: slå **Teams-møde** til, tryk på **Teams-møde med referat**, og send.
 - Uden knappen, fx på mobilen: tilføj `os2taletiltekst@kommune.dk` som deltager.
 - Fjern OS2taletiltekst fra deltagerne for at slå mødet fra igen.
-- Åbn mødet i OS2taletiltekst efter mødet. Referatet bliver først hentet dér, og det
-  skal ske inden for 30 dage.
 - Deltagerne kan se OS2taletiltekst på deltagerlisten. Det er meningen, for så ved de,
   at mødet bliver optaget.
+
+Uden del B: slå **Teams-møde** til, send invitationen, åbn mødet igen fra kalenderen, og
+tryk på **Teams-møde med referat**. Slå mødet fra i OS2taletiltekst.
 
 Der er nogle begrænsninger, som er gode at kende:
 
@@ -441,12 +452,12 @@ OS2taletiltekst.
 |---|---|---|
 | Ingen knap | Tilføjelsesprogrammet er ikke tildelt brugeren, eller der er ikke gået 24 timer | Kontrollér tildelingen under **Integrated apps**, og vent |
 | To knapper, eller en menu under *OS2taletiltekst* | Outlook har en version før 1.2 | Upload det nye manifest (se "Når der kommer en ny version af knappen") |
-| "Outlook-tilføjelsesprogrammet er ikke slået til på serveren." | Knappen er slået fra på serveren | Se trin 2 |
+| "OS2taletiltekst er ikke slået til for Outlook endnu." | Knappen er slået fra på serveren | Se trin 2 |
 | "Outlook-tilføjelsesprogrammet er ikke slået til for dig endnu." | Brugeren står ikke i `OUTLOOK_ADDIN_ALLOWED_USERS` | Tilføj brugeren, og genstart appen |
 | "Du skal logge ind på OS2taletiltekst med Microsoft én gang …" | Brugeren har aldrig logget ind med Microsoft | Log ind på OS2taletiltekst med Microsoft |
 | "… Log ind med Microsoft igen." | Den gemte Microsoft-adgang er udløbet efter 90 dage uden brug eller tilbagekaldt, fx ved skift af adgangskode | Log ud af OS2taletiltekst, og log ind igen med Microsoft |
 | "OS2taletiltekst kender dig under en anden e-mailadresse …" | E-mailen i OS2taletiltekst er ikke den adresse, brugeren har i Outlook. Postkassen finder arrangøren på e-mailadressen | Log ud og ind med Microsoft, så OS2taletiltekst henter adressen fra Entra igen. Hvis det ikke hjælper, kan brugeren sende invitationen og trykke på knappen på det sendte møde |
-| "Denne version af Outlook understøtter ikke det login, OS2taletiltekst bruger." | Klassisk Outlook før build 2409, eller Office LTSC | Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst |
+| En login-fejl ("Microsoft-login …") i klassisk Outlook før build 2409 eller i Office LTSC | Disse versioner understøtter ikke det login, knappen bruger | Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst |
 | "Mødet har endnu intet Teams-link." | Invitationen er ikke sendt, og invitationspostkassen er ikke slået til | Send invitationen, åbn mødet igen, og tryk på knappen. Eller sæt del B op |
 | "Microsoft-login mislykkedes … Fejlkode: …" | Se login-fejlene nedenfor | |
 
@@ -482,7 +493,7 @@ docker compose logs app | grep '\[invite\]'
 | `refused … (unknown_organizer)` | Arrangørens adresse passer ikke til nogen bruger i OS2taletiltekst | Arrangøren logger ind på OS2taletiltekst med Microsoft. Se også fejlen om e-mailadresse ovenfor |
 | `refused … (not_allowed)` | Arrangøren står ikke i `OUTLOOK_ADDIN_ALLOWED_USERS` | Tilføj arrangøren, og genstart appen |
 | `refused … (reauth_required)` | Arrangørens Microsoft-adgang er udløbet eller tilbagekaldt | Arrangøren logger ud og ind med Microsoft |
-| `refused … (forwarded)` | En deltager videresendte invitationen | Arrangøren sender invitationen selv eller trykker på knappen på det sendte møde |
+| `refused … (forwarded)` | En deltager videresendte invitationen | Arrangøren trykker på knappen på det sendte møde |
 | `refused … (graph_error)` | Microsoft Graph kunne ikke slå mødet op | Prøves igen automatisk |
 | `listing the invite mailbox failed … (forbidden 403)` | Tildelingen i trin 6 mangler eller er ikke aktiv endnu | Vent op til to timer, og kør `Test-ServicePrincipalAuthorization` |
 

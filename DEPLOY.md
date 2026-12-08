@@ -247,6 +247,12 @@ that runs every five minutes from the app's start-up hook, independent of other
 meetings, so an uncollected transcript stays at most about an hour plus five minutes
 (the leftovers of a run that died mid-way are reaped after six hours; a run that is
 still working is never touched).
+The sweep runs even with `TEAMS_GRAPH_ENABLED` off, so leftovers do not linger. If
+the user returns after that, the meeting screen offers "Hent igen", which collects it
+from Teams again: for up to 30 days after the meeting while the recording is still in
+OneDrive, and for 24 hours once it has been deleted. The OneDrive delete is queued only
+when the browser acknowledges the transcript, and never when the app fell back to
+Teams' own transcript, so a failed or abandoned hand-off never costs the recording.
 
 ### Outlook button and invite mailbox (optional)
 
@@ -262,12 +268,6 @@ Microsoft 365 admin center and, for the mailbox, Exchange PowerShell. The IT adm
 step-by-step guide, with a check after each step and troubleshooting, is
 [`public/docs/setup-outlook-addin.md`](public/docs/setup-outlook-addin.md) (in
 Danish); how it works is in [`docs/outlook-addin.md`](docs/outlook-addin.md).
-The sweep runs even with `TEAMS_GRAPH_ENABLED` off, so leftovers do not linger. If
-the user returns after that, the meeting screen offers "Hent igen", which collects it
-from Teams again: for up to 30 days after the meeting while the recording is still in
-OneDrive, and for 24 hours once it has been deleted. The OneDrive delete is queued only
-when the browser acknowledges the transcript, and never when the app fell back to
-Teams' own transcript, so a failed or abandoned hand-off never costs the recording.
 
 ## Single sign-on (OIDC)
 

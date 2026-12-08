@@ -1,6 +1,7 @@
 # The Outlook add-in
 
-A button on Outlook's meeting form, **OS2taletiltekst**, that switches the Teams
+A button on Outlook's meeting form, **Teams-møde med referat** (**OS2taletiltekst**
+on clients without `VersionOverridesV1_1`), that switches the Teams
 integration on for a meeting, so nobody has to paste the join link into the
 dashboard. Everything after the button is the existing Graph pipeline
 (`src/lib/teams/`).
@@ -14,12 +15,12 @@ from 1.2 the button does it directly, see [Manifest 1.2](#manifest-12-one-button
 
 ## How it works
 
-1. The organizer opens a Teams meeting in Outlook and presses the button. The task
-   pane (`outlook-addin/src/`, served from `/outlook-addin/taskpane.html` on this
-   host) reads the meeting text and finds the Teams link with
+1. The organizer opens a Teams meeting in Outlook and presses the button. The button
+   (the pane on clients without `VersionOverridesV1_1`; `outlook-addin/src/`, served
+   from `/outlook-addin/` on this host) reads the meeting text and finds the Teams link with
    `src/lib/outlook/join-link-from-body.ts`. In new Outlook and Outlook on the web
    the link is only in the text once the invitation has been sent.
-2. The pane signs in with **nested app authentication (NAA)**: Outlook brokers an
+2. It signs in with **nested app authentication (NAA)**: Outlook brokers an
    Entra access token for this app's own API (`api://<client-id>/access_as_user`),
    silently, or with a Microsoft pop-up the first time.
 3. It calls `POST /api/outlook/meetings` with that token. The server verifies it
@@ -155,20 +156,22 @@ Tried and dropped (2026-11-06), so nobody tries them again:
 - **Outlook putting the add-in in place of its Teams toggle**, as Microsoft documents
   for online-meeting providers: on the web it shows up as a menu beside the pane button.
 
+Arming before send without the reopen would take `Calendars.Read` on the users'
+calendars, which is ruled out. The invite mailbox below gets the same result by
+reading one shared mailbox's calendar instead.
+
 ### Manifest 1.2: one button
 
 Manifest 1.2.0.0 drops the pane button for current clients (`VersionOverridesV1_1`),
 so **Teams-møde med referat** is the add-in's only button. Next to the pane button,
 Outlook showed the two as a menu under the add-in's name, and users had to guess
 which one to press. Clients without `VersionOverridesV1_1` keep the pane button, the
-only command they have. Nothing is lost: a meeting is switched off by removing
-OS2taletiltekst as a participant (the invite mailbox), or with **Slå fra** in the
-dashboard. The admin must upload the new manifest, and Outlook can take up to 24 hours
-to show the change; the 1.1 manifest keeps working until then.
-
-Arming before send without the reopen would take `Calendars.Read` on the users'
-calendars, which is ruled out. The invite mailbox below gets the same result by
-reading one shared mailbox's calendar instead.
+only command they have. Switching off is still covered: removing OS2taletiltekst as a
+participant (the invite mailbox), or **Slå fra** in the dashboard. The pane's
+recording note and its recurring-series and NAA notices are not (see
+[The storage rule](#the-storage-rule) and the Limits at the end). The admin must upload
+the new manifest, and Outlook can take up to 24 hours to show the change; the 1.1
+manifest keeps working until then.
 
 ## The invite mailbox
 
@@ -286,8 +289,8 @@ manifest does not change, so Outlook needs no new upload.
 Teams link only lands in the meeting text once the invitation is sent. Send it, open
 the meeting again from the calendar, and press the button.
 
-**"Microsoft-login mislykkedes … Fejlkode: …"** The pane shows the code Entra or
-MSAL gave. The full error is in the browser console (F12), on the line starting
+**"Microsoft-login mislykkedes … Fejlkode: …"** The button (the pane on clients
+without `VersionOverridesV1_1`) shows the code Entra or MSAL gave. The full error is in the browser console (F12), on the line starting
 `[os2taletiltekst]`; its Correlation ID finds the attempt in Entra's sign-in logs.
 
 The codes and their fixes (AADSTS700046, 50011, 500011, 65001, 53003), and what the
