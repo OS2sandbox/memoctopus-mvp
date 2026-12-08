@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { formatDuration, formatFileSize } from '@/lib/utils';
 import { GripIcon } from '@/components/ui/icons';
 
@@ -44,27 +44,48 @@ const iconButton: React.CSSProperties = {
   display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
 };
 
-const dropLine = {
-  top: 'inset 0 2px 0 var(--accent)',
-  bottom: 'inset 0 -2px 0 var(--accent)',
-} as const;
+// Rows measured when a drag starts. Nothing else moves them while it lasts, so the
+// pointer's travel alone says where the dragged row is.
+interface Drag {
+  from: number;
+  startY: number;
+  y: number;
+  mids: number[];
+  top: number;
+  bottom: number;
+  firstTop: number;
+  lastBottom: number;
+}
+
+/**
+ * The dragged row's offset with the pointer at y, kept inside the list, and the
+ * position it would land on: it passes a row once its leading edge crosses that
+ * row's middle, so the last position is reachable at the clamp whatever the heights.
+ */
+function placement(d: Drag, y: number): { dy: number; to: number } {
+  const dy = Math.min(Math.max(y - d.startY, d.firstTop - d.top), d.lastBottom - d.bottom);
+  const below = d.mids.filter((m, j) => j > d.from && m <= d.bottom + dy).length;
+  const above = d.mids.filter((m, j) => j < d.from && m >= d.top + dy).length;
+  return { dy, to: d.from + below - above };
+}
 
 function OrderRow({
-  file, position, count, dragActive, dragging, dropEdge, onMove, onRemove, onDragStart, onDragOver, onDragEnd,
+  file, position, count, offset, lifted, shifting, onMove, onRemove, onDragStart, onDragMove, onDragEnd, onDragCancel,
 }: {
   file: File;
   position: number;
   count: number;
-  /** A row of this list is being dragged. Anything else dragged in (a file from the desktop) is refused. */
-  dragActive: boolean;
-  dragging: boolean;
-  /** Which edge of this row the dragged file would land on, if dropped now. */
-  dropEdge: keyof typeof dropLine | null;
+  /** How far the row is drawn from its place while a row is dragged. */
+  offset: number;
+  lifted: boolean;
+  /** Another row is being dragged: this one slides aside to show where it lands. */
+  shifting: boolean;
   onMove: (by: -1 | 1) => void;
   onRemove: () => void;
-  onDragStart: () => void;
-  onDragOver: (edge: keyof typeof dropLine) => void;
-  onDragEnd: () => void;
+  onDragStart: (y: number) => void;
+  onDragMove: (y: number) => void;
+  onDragEnd: (y: number) => void;
+  onDragCancel: () => void;
 }) {
   const duration = useAudioDuration(file);
   const buttons: { label: string; text: string; disabled: boolean; onClick: () => void }[] = [
@@ -72,38 +93,39 @@ function OrderRow({
     { label: `Flyt ${file.name} ned`, text: '↓', disabled: position === count - 1, onClick: () => onMove(1) },
     { label: `Fjern ${file.name}`, text: '×', disabled: count === 1, onClick: onRemove },
   ];
-  // The whole row is draggable, so it is easy to grab; the grip only shows that it
-  // can be. Dragging is mouse-only (HTML5 drag and drop has no touch or keyboard
-  // path), which is why the ↑/↓ buttons stay.
   return (
     <li
-      draggable
-      onDragStart={(e) => {
-        e.dataTransfer.effectAllowed = 'move';
-        // Firefox starts no drag without data.
-        e.dataTransfer.setData('text/plain', file.name);
-        onDragStart();
-      }}
-      onDragOver={(e) => {
-        if (!dragActive) return;
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        const rect = e.currentTarget.getBoundingClientRect();
-        onDragOver(e.clientY < rect.top + rect.height / 2 ? 'top' : 'bottom');
-      }}
-      onDragEnd={onDragEnd}
+      className={shifting ? 'upload-order-shift' : undefined}
       style={{
         display: 'grid', gridTemplateColumns: '16px 28px 1fr auto auto auto', alignItems: 'center', gap: 14,
         padding: '12px 16px', borderTop: position === 0 ? 'none' : '1px solid var(--line)',
         fontFamily: 'var(--mono)', fontSize: 12.5,
-        // The transition also keeps the drag image the browser snapshots at dragstart
-        // at full opacity: only the row left behind fades.
-        opacity: dragging ? 0.4 : 1, transition: 'opacity 120ms ease-out',
-        background: dragging ? 'var(--surface-2)' : undefined,
-        boxShadow: dropEdge ? dropLine[dropEdge] : undefined,
+        transform: offset ? `translateY(${offset}px)` : undefined,
+        position: 'relative', zIndex: lifted ? 1 : undefined,
+        background: lifted ? 'var(--surface)' : undefined,
+        boxShadow: lifted ? '0 6px 20px rgba(0,0,0,0.12)' : undefined,
       }}
     >
-      <span title="Træk for at flytte" style={{ display: 'flex', color: 'var(--muted-2)', cursor: 'grab' }}>
+      {/* Only the grip starts a drag, so a swipe anywhere else on the row still
+          scrolls the page on a touch screen. The negative margin widens the target
+          without moving the column. The ↑/↓ buttons are the keyboard path. */}
+      <span
+        title="Træk for at flytte"
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          // Keeps the browser from selecting text as the pointer moves.
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          onDragStart(e.clientY);
+        }}
+        onPointerMove={(e) => onDragMove(e.clientY)}
+        onPointerUp={(e) => onDragEnd(e.clientY)}
+        onPointerCancel={onDragCancel}
+        style={{
+          display: 'flex', padding: 8, margin: -8, color: 'var(--muted-2)',
+          cursor: lifted ? 'grabbing' : 'grab', touchAction: 'none', userSelect: 'none',
+        }}
+      >
         <GripIcon />
       </span>
       <span style={{ color: 'var(--muted-2)', fontVariantNumeric: 'tabular-nums' }}>
@@ -148,10 +170,16 @@ interface Props {
  */
 export function UploadOrderList({ files, onChange, onConfirm, onCancel }: Props) {
   const [announcement, setAnnouncement] = useState('');
-  const [dragFrom, setDragFrom] = useState<number | null>(null);
-  // The gap the dragged file would be dropped into: 0 is above the first row,
-  // files.length below the last.
-  const [dropGap, setDropGap] = useState<number | null>(null);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const listRef = useRef<HTMLOListElement>(null);
+  const dragging = drag !== null;
+
+  useEffect(() => {
+    if (!dragging) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setDrag(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [dragging]);
 
   function move(from: number, to: number) {
     const next = [...files];
@@ -161,15 +189,34 @@ export function UploadOrderList({ files, onChange, onConfirm, onCancel }: Props)
     setAnnouncement(`${file.name} er flyttet til plads ${to + 1} af ${files.length}.`);
   }
 
-  function endDrag() {
-    setDragFrom(null);
-    setDropGap(null);
+  function startDrag(from: number, y: number) {
+    const rects = Array.from(listRef.current!.children, (li) => li.getBoundingClientRect());
+    setDrag({
+      from, startY: y, y,
+      mids: rects.map((r) => r.top + r.height / 2),
+      top: rects[from].top, bottom: rects[from].bottom,
+      firstTop: rects[0].top, lastBottom: rects[rects.length - 1].bottom,
+    });
   }
 
-  // The two gaps beside the dragged row would leave it where it is.
-  const showGap = dragFrom !== null && dropGap !== null && dropGap !== dragFrom && dropGap !== dragFrom + 1
-    ? dropGap
-    : null;
+  // Placed from the pointerup's own position rather than the last rendered one: a
+  // pointermove just before it may not have rendered yet.
+  function endDrag(y: number) {
+    if (!drag) return;
+    const { to } = placement(drag, y);
+    setDrag(null);
+    if (to !== drag.from) move(drag.from, to);
+  }
+
+  const placed = drag && placement(drag, drag.y);
+  const height = drag ? drag.bottom - drag.top : 0;
+  function offsetOf(i: number): number {
+    if (!drag || !placed) return 0;
+    if (i === drag.from) return placed.dy;
+    if (drag.from < i && i <= placed.to) return -height;
+    if (placed.to <= i && i < drag.from) return height;
+    return 0;
+  }
 
   return (
     <div style={{ minHeight: 'calc(100vh - 56px)', padding: '48px 48px 96px' }}>
@@ -181,15 +228,14 @@ export function UploadOrderList({ files, onChange, onConfirm, onCancel }: Props)
           Filerne samles til én optagelse i rækkefølgen herunder.
         </p>
 
+        {/* Only while a row is dragged: after the drop the rows swap places in the
+            DOM, and a transition then would slide them from where they were drawn. */}
+        <style>{`
+          .upload-order-shift { transition: transform 150ms ease-out; }
+          @media (prefers-reduced-motion: reduce) { .upload-order-shift { transition: none; } }
+        `}</style>
         <ol
-          onDrop={(e) => {
-            e.preventDefault();
-            if (showGap !== null && dragFrom !== null) move(dragFrom, showGap > dragFrom ? showGap - 1 : showGap);
-            endDrag();
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropGap(null);
-          }}
+          ref={listRef}
           style={{
             margin: '26px 0 0', padding: 0, listStyle: 'none',
             border: '1px solid var(--line-2)', borderRadius: 'var(--radius)', background: 'var(--surface)',
@@ -202,15 +248,15 @@ export function UploadOrderList({ files, onChange, onConfirm, onCancel }: Props)
               file={file}
               position={i}
               count={files.length}
-              dragActive={dragFrom !== null}
-              dragging={dragFrom === i}
-              // A gap between two rows is drawn once, on the top of the lower row.
-              dropEdge={showGap === i ? 'top' : showGap === files.length && i === files.length - 1 ? 'bottom' : null}
+              offset={offsetOf(i)}
+              lifted={drag?.from === i}
+              shifting={dragging && drag.from !== i}
               onMove={(by) => move(i, i + by)}
               onRemove={() => onChange(files.filter((_, j) => j !== i))}
-              onDragStart={() => setDragFrom(i)}
-              onDragOver={(edge) => setDropGap(edge === 'top' ? i : i + 1)}
+              onDragStart={(y) => startDrag(i, y)}
+              onDragMove={(y) => setDrag((d) => d && { ...d, y })}
               onDragEnd={endDrag}
+              onDragCancel={() => setDrag(null)}
             />
           ))}
         </ol>

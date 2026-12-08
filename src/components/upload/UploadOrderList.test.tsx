@@ -72,47 +72,71 @@ describe('UploadOrderList', () => {
     expect(screen.getByRole('status')).toHaveTextContent('b.mp3 er flyttet til plads 3 af 3.');
   });
 
-  describe('drag and drop', () => {
-    // jsdom has no DataTransfer; the list only writes to it.
-    const dataTransfer = () => ({ setData: vi.fn(), effectAllowed: '', dropEffect: '' });
-    // jsdom lays nothing out, so every row's rect is zero-height at y=0 and any
-    // pointer at y>=0 is in a row's lower half: dropping there lands after it.
-    function drag(fromName: string, overName: string) {
-      const row = (name: string) => screen.getByText(name).closest('li')!;
-      const dt = dataTransfer();
-      fireEvent.dragStart(row(fromName), { dataTransfer: dt });
-      fireEvent.dragOver(row(overName), { dataTransfer: dt, clientY: 0 });
-      return { dt, drop: () => fireEvent.drop(row(overName), { dataTransfer: dt, clientY: 0 }) };
+  describe('dragging by the grip', () => {
+    // jsdom lays nothing out and has no pointer capture: each row is drawn 50px
+    // high, stacked from y=0, so row i spans [50i, 50i+50].
+    beforeEach(() => {
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        const i = this.tagName === 'LI' ? Array.from(this.parentElement!.children).indexOf(this) : 0;
+        return { top: i * 50, bottom: i * 50 + 50, height: 50, left: 0, right: 0, width: 0, x: 0, y: i * 50 } as DOMRect;
+      });
+      HTMLElement.prototype.setPointerCapture = vi.fn();
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const grip = (name: string) => within(screen.getByText(name).closest('li')!).getByTitle('Træk for at flytte');
+    function drag(name: string, fromY: number, toY: number) {
+      fireEvent.pointerDown(grip(name), { button: 0, clientY: fromY });
+      fireEvent.pointerMove(grip(name), { clientY: toY });
+      return () => fireEvent.pointerUp(grip(name), { clientY: toY });
     }
 
-    it('moves the first file to after the second', () => {
+    it('moves the first file below the second and announces it', () => {
       render(<Harness initial={abc()} />);
-      drag('a.mp3', 'b.mp3').drop();
+      drag('a.mp3', 25, 80)();
       expect(order()).toBe('b.mp3,a.mp3,c.mp3');
       expect(screen.getByRole('status')).toHaveTextContent('a.mp3 er flyttet til plads 2 af 3.');
     });
 
-    it('moves the last file up to after the first', () => {
+    it('moves the last file up to the top', () => {
       render(<Harness initial={abc()} />);
-      drag('c.mp3', 'a.mp3').drop();
-      expect(order()).toBe('a.mp3,c.mp3,b.mp3');
+      drag('c.mp3', 125, 20)();
+      expect(order()).toBe('c.mp3,a.mp3,b.mp3');
     });
 
-    it('accepts a drop only from one of its own rows', () => {
+    it('keeps the dragged row inside the list and lands it last when dragged past the bottom', () => {
       render(<Harness initial={abc()} />);
-      const target = screen.getByText('b.mp3').closest('li')!;
-      // A file dragged in from the desktop: no dragStart on a row.
-      const accepted = fireEvent.dragOver(target, { dataTransfer: dataTransfer(), clientY: 0 });
-      expect(accepted).toBe(true); // not cancelled, so the browser refuses the drop
-      fireEvent.drop(target, { dataTransfer: dataTransfer(), clientY: 0 });
+      const drop = drag('a.mp3', 25, 1000);
+      expect(screen.getByText('a.mp3').closest('li')!.style.transform).toBe('translateY(100px)');
+      drop();
+      expect(order()).toBe('b.mp3,c.mp3,a.mp3');
+    });
+
+    it('slides the row it passes up into the dragged row\'s place', () => {
+      render(<Harness initial={abc()} />);
+      drag('a.mp3', 25, 80);
+      expect(screen.getByText('b.mp3').closest('li')!.style.transform).toBe('translateY(-50px)');
+      expect(screen.getByText('c.mp3').closest('li')!.style.transform).toBe('');
+    });
+
+    it.each([
+      ['Escape', () => fireEvent.keyDown(window, { key: 'Escape' })],
+      ['pointercancel', () => fireEvent.pointerCancel(grip('a.mp3'))],
+    ])('%s restores the order', (_, cancel) => {
+      render(<Harness initial={abc()} />);
+      const drop = drag('a.mp3', 25, 80);
+      cancel();
+      expect(screen.getByText('a.mp3').closest('li')!.style.transform).toBe('');
+      drop();
       expect(order()).toBe('a.mp3,b.mp3,c.mp3');
     });
 
-    it('leaves the order alone when the drag is abandoned', () => {
+    it('ignores a press with any button but the primary one', () => {
       render(<Harness initial={abc()} />);
-      drag('a.mp3', 'b.mp3');
-      fireEvent.dragEnd(screen.getByText('a.mp3').closest('li')!);
-      fireEvent.drop(screen.getByText('b.mp3').closest('li')!, { dataTransfer: dataTransfer(), clientY: 0 });
+      fireEvent.pointerDown(grip('a.mp3'), { button: 2, clientY: 25 });
+      fireEvent.pointerUp(grip('a.mp3'), { clientY: 80 });
       expect(order()).toBe('a.mp3,b.mp3,c.mp3');
     });
   });
