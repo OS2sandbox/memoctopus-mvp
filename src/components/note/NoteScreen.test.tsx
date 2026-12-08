@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { setStorageUserId } from '@/lib/storage/scope';
 import { createNote, getNote, listNotes, saveNoteText } from '@/lib/storage/notes';
 
@@ -14,6 +14,11 @@ vi.mock('next/navigation', () => ({ useRouter: () => router }));
 const downloadExport = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/export-client', () => ({ downloadExport }));
 
+// The test plays the VAD's part by calling the speech-end callback the screen handed it.
+const vad = vi.hoisted(() => ({ start: vi.fn(), destroy: vi.fn() }));
+vi.mock('@ricky0123/vad-web', () => ({ MicVAD: { new: vi.fn(async () => vad) } }));
+
+import { MicVAD } from '@ricky0123/vad-web';
 import { NoteScreen } from './NoteScreen';
 
 // Hands over everything recorded as one chunk when stopped.
@@ -82,6 +87,43 @@ describe('NoteScreen', () => {
     expect(replace).toHaveBeenCalledWith(`/note/${id}`);
   });
 
+  it('shows live text as a draft after the note while recording, and appends the transcribed take on stop', async () => {
+    const id = await noteWith('Første afsnit');
+    fetchMock.mockImplementation(async (url: string) => (url.endsWith('/utterance')
+      ? { ok: true, status: 200, json: async () => ({ text: 'andet afsnit' }) }
+      : transcribed('Andet afsnit.')));
+    render(<NoteScreen noteId={id} autostart={false} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'fortsæt noten' }));
+    await waitFor(() => expect(vad.start).toHaveBeenCalled());
+    await act(async () => {
+      await vi.mocked(MicVAD.new).mock.calls.at(-1)![0]!.onSpeechEnd!(new Float32Array(16_000));
+    });
+
+    const draft = (await screen.findByText('andet afsnit', { exact: false })).closest('p')!;
+    expect(draft.textContent).toBe('kladdeandet afsnit');
+    expect(screen.getByText('Første afsnit')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'stop' }));
+
+    await waitFor(() => expect(textField().value).toBe('Første afsnit\n\nAndet afsnit.'));
+    expect(screen.queryByText('kladde')).toBeNull();
+    expect((await getNote(id))?.text).toBe('Første afsnit\n\nAndet afsnit.');
+  });
+
+  it('says quietly that there is no live text when the VAD cannot start, and still records', async () => {
+    vi.mocked(MicVAD.new).mockRejectedValueOnce(new Error('no wasm'));
+    const id = await noteWith('');
+    fetchMock.mockResolvedValue(transcribed('Hej verden'));
+    render(<NoteScreen noteId={id} autostart />);
+
+    expect(await screen.findByText(/optager uden live-tekst/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'stop' }));
+
+    await waitFor(() => expect(textField().value).toBe('Hej verden'));
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('does not record until asked without autostart', async () => {
     const id = await noteWith('');
     render(<NoteScreen noteId={id} autostart={false} />);
@@ -125,6 +167,15 @@ describe('NoteScreen', () => {
     expect(await screen.findByText('kopieret')).toBeTruthy();
   });
 
+  it('labels its icon buttons with a hover title', async () => {
+    const id = await noteWith('Hej');
+    render(<NoteScreen noteId={id} autostart={false} />);
+
+    for (const name of ['kopiér', 'download Word', 'download PDF', 'slet noten']) {
+      expect((await screen.findByRole('button', { name })).getAttribute('title')).toBe(name);
+    }
+  });
+
   it.each([
     { label: 'download Word', format: 'docx', filename: 'note.docx' },
     { label: 'download PDF', format: 'pdf', filename: 'note.pdf' },
@@ -161,6 +212,18 @@ describe('NoteScreen', () => {
 
     await waitFor(() => expect(push).toHaveBeenCalledWith('/dashboard'));
     expect(await getNote(id)).toBeNull();
+  });
+
+  it('keeps the note when the deletion is not confirmed', async () => {
+    vi.stubGlobal('confirm', vi.fn(() => false));
+    const id = await noteWith('Hej');
+    render(<NoteScreen noteId={id} autostart={false} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'slet noten' }));
+
+    expect(confirm).toHaveBeenCalled();
+    expect(push).not.toHaveBeenCalled();
+    expect(await getNote(id)).not.toBeNull();
   });
 
   it('says so when the note does not exist', async () => {

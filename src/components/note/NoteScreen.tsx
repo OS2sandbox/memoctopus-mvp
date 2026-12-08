@@ -7,6 +7,7 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { useCopyToClipboard } from '@/lib/use-copy';
 import { downloadExport } from '@/lib/export-client';
 import { appendNoteText, createNote, deleteMeeting, getNote, saveNoteText } from '@/lib/storage';
+import { CheckIcon, CopyIcon, DownloadIcon, TrashIcon } from '@/components/ui/icons';
 import { useNoteRecorder } from './use-note-recorder';
 
 type Loaded = { status: 'loading' } | { status: 'missing' } | { status: 'ready'; title: string };
@@ -23,12 +24,21 @@ const actionButton: React.CSSProperties = {
   cursor: 'pointer',
 };
 
+// Hover and disabled states need CSS, so the icon buttons are styled with classes,
+// like TranscriptReview's copy button. Each adds its own hover colour.
+const iconButton = 'p-1.5 rounded text-[var(--muted)] hover:bg-[var(--bg-2)] transition-colors disabled:opacity-40 disabled:pointer-events-none';
+
+// The text's box metrics, shared by the editable textarea and the read-only view
+// shown while recording, so the text does not move when one replaces the other.
+const noteText: React.CSSProperties = { boxSizing: 'border-box', margin: 0, padding: '8px 18px 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink)' };
+
 const EXPORTS = [
-  { format: 'docx', label: 'download Word', filename: 'note.docx' },
-  { format: 'pdf', label: 'download PDF', filename: 'note.pdf' },
+  { format: 'docx', label: 'download Word', tag: 'word', filename: 'note.docx' },
+  { format: 'pdf', label: 'download PDF', tag: 'pdf', filename: 'note.pdf' },
 ] as const;
 
-// One note: record, read and edit its text, record more onto it, copy or export it.
+// One note: record it with live text, read and edit the text, record more onto it,
+// copy or export it.
 // The text lives in IndexedDB (src/lib/storage/notes.ts); every edit is written at
 // once, so a recording appended afterwards lands after what was typed.
 // shortcut: leaving while recording loses the take without asking, revisit if users lose dictations that way (src/lib/recording/leave-guard.ts can ask).
@@ -188,47 +198,80 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
             </button>
           )}
           <span role="status" style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--muted)' }}>
-            {recorder.state === 'recording' ? 'optager…' : recorder.state === 'transcribing' ? 'transskriberer…' : ''}
+            {recorder.state === 'recording'
+              ? (recorder.liveUnavailable ? 'optager uden live-tekst · teksten vises, når du stopper' : 'optager…')
+              : recorder.state === 'transcribing' ? 'transskriberer…' : ''}
           </span>
         </div>
 
-        <textarea
-          aria-label="Notens tekst"
-          value={text}
-          onChange={(e) => void save(e.target.value)}
-          readOnly={!idle}
-          placeholder="Klik på optag, og begynd at tale. Teksten vises, når du stopper optagelsen."
-          rows={14}
-          style={{
-            marginTop: 20, width: '100%', boxSizing: 'border-box', resize: 'vertical',
-            padding: '16px 18px', borderRadius: 'var(--radius)', border: '1px solid var(--line-2)',
-            background: 'var(--surface)', color: 'var(--ink)', font: 'inherit', fontSize: 15, lineHeight: 1.6,
-          }}
-        />
-        {recorder.state === 'transcribing' && recorder.text && (
-          <p style={{ marginTop: 12, fontSize: 15, lineHeight: 1.6, color: 'var(--muted)' }}>{recorder.text}</p>
-        )}
-
-        <div style={{ marginTop: 20, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <button type="button" onClick={() => void clipboard.copy(text)} disabled={!hasText} style={actionButton}>kopiér</button>
-          {EXPORTS.map((e) => (
+        <div style={{ marginTop: 20, borderRadius: 'var(--radius)', border: '1px solid var(--line-2)', background: 'var(--surface)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 2, padding: '6px 8px 0' }}>
+            <span role="status" style={{ ...mono, fontSize: 11, marginRight: 6, color: clipboard.failed ? 'var(--danger)' : 'var(--muted)' }}>
+              {clipboard.failed ? 'kunne ikke kopiere' : clipboard.copied ? 'kopieret' : ''}
+            </span>
             <button
-              key={e.format}
               type="button"
-              onClick={() => void exportAs(e.format, e.filename, loaded.title)}
-              disabled={!hasText || !idle || busy}
-              style={actionButton}
+              onClick={() => void clipboard.copy(text)}
+              disabled={!hasText}
+              aria-label="kopiér"
+              title="kopiér"
+              className={`${iconButton} hover:text-[var(--ink)]`}
             >
-              {e.label}
+              {clipboard.copied ? <CheckIcon size={15} style={{ color: 'var(--accent)' }} /> : <CopyIcon size={15} />}
             </button>
-          ))}
-          <span role="status" style={{ fontFamily: 'var(--mono)', fontSize: 12, color: clipboard.failed ? 'var(--danger)' : 'var(--muted)' }}>
-            {clipboard.failed ? 'kunne ikke kopiere' : clipboard.copied ? 'kopieret' : ''}
-          </span>
-          <span style={{ marginLeft: 'auto', display: 'flex', gap: 10 }}>
-            <button type="button" onClick={() => void newNote()} disabled={!idle || busy} style={actionButton}>ny note</button>
-            <button type="button" onClick={() => void remove()} disabled={!idle || busy} style={{ ...actionButton, color: 'var(--kill)' }}>slet noten</button>
-          </span>
+            {EXPORTS.map((e) => (
+              <button
+                key={e.format}
+                type="button"
+                onClick={() => void exportAs(e.format, e.filename, loaded.title)}
+                disabled={!hasText || !idle || busy}
+                aria-label={e.label}
+                title={e.label}
+                className={`${iconButton} hover:text-[var(--ink)] inline-flex items-center gap-1`}
+              >
+                <DownloadIcon size={15} />
+                <span style={{ ...mono, fontSize: 11 }}>{e.tag}</span>
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => void remove()}
+              disabled={!idle || busy}
+              aria-label="slet noten"
+              title="slet noten"
+              className={`${iconButton} hover:text-[var(--kill)]`}
+              style={{ marginLeft: 6 }}
+            >
+              <TrashIcon size={15} />
+            </button>
+          </div>
+
+          {idle ? (
+            <textarea
+              aria-label="Notens tekst"
+              value={text}
+              onChange={(e) => void save(e.target.value)}
+              placeholder="Klik på optag, og begynd at tale. Teksten vises undervejs."
+              rows={14}
+              style={{ font: 'inherit', ...noteText, display: 'block', width: '100%', resize: 'vertical', border: 'none', background: 'transparent' }}
+            />
+          ) : (
+            // While recording, the text cannot be edited; the take's draft follows it,
+            // marked as a draft until the final text replaces it on stop.
+            <div style={{ ...noteText, minHeight: 'calc(22.4em + 24px)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+              {hasText && <p style={{ margin: 0 }}>{text}</p>}
+              {recorder.text && (
+                <p style={{ margin: hasText ? '1.6em 0 0' : 0, color: 'var(--muted)' }}>
+                  <span style={{ ...mono, fontSize: 10.5, color: 'var(--accent)', marginRight: 8 }}>kladde</span>
+                  {recorder.text}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div style={{ marginTop: 20, display: 'flex', justifyContent: 'flex-end' }}>
+          <button type="button" onClick={() => void newNote()} disabled={!idle || busy} style={actionButton}>ny note</button>
         </div>
       </div>
     </div>

@@ -8,6 +8,12 @@ vi.mock('@/lib/storage/audio', async (importOriginal) => ({
   saveAudio,
 }));
 
+// The VAD needs a real microphone and WASM; the test plays its part by calling the
+// speech-end callback the hook handed it.
+const vad = vi.hoisted(() => ({ start: vi.fn(), destroy: vi.fn() }));
+vi.mock('@ricky0123/vad-web', () => ({ MicVAD: { new: vi.fn(async () => vad) } }));
+
+import { MicVAD } from '@ricky0123/vad-web';
 import { useNoteRecorder } from './use-note-recorder';
 
 const stopTrack = vi.fn();
@@ -56,6 +62,25 @@ const seg = (text: string, start: number) => ({ speaker: 'Taler 1', start, end: 
 
 const fetchMock = vi.fn();
 
+// Says `seconds` of speech once the VAD has started listening.
+async function speak(seconds = 1) {
+  await waitFor(() => expect(vad.start).toHaveBeenCalled());
+  const options = vi.mocked(MicVAD.new).mock.calls.at(-1)![0]!;
+  await act(async () => {
+    await options.onSpeechEnd!(new Float32Array(16_000 * seconds));
+  });
+}
+
+const utteranceCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/utterance'));
+
+// Answers the utterance route with `utterance` and the batch pass with `batches`.
+function route(utterance: (init: RequestInit) => Promise<unknown>, batches: () => unknown) {
+  fetchMock.mockImplementation(async (url: string, init: RequestInit) =>
+    url.endsWith('/utterance') ? utterance(init) : batches());
+}
+
+const said = (text: string) => async () => ({ ok: true, status: 200, json: async () => ({ text }) });
+
 beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
@@ -70,13 +95,22 @@ afterEach(() => {
 });
 
 describe('useNoteRecorder', () => {
-  it('transcribes the recording on stop, showing the text in order as it arrives, and keeps no audio', async () => {
+  it('shows live text while recording and replaces it with the transcribed take on stop, keeping no audio', async () => {
     const stream = ndjsonResponse();
-    fetchMock.mockResolvedValue(stream.response);
+    const replies = [said('Hej'), said('med dig')];
+    route(() => replies.shift()!(), () => stream.response);
     const { result } = renderHook(() => useNoteRecorder('note-1'));
 
     await act(() => result.current.start());
     expect(result.current.state).toBe('recording');
+
+    await speak();
+    await waitFor(() => expect(result.current.text).toBe('Hej'));
+    await speak();
+    await waitFor(() => expect(result.current.text).toBe('Hej med dig'));
+    const [url, init] = utteranceCalls()[0];
+    expect(url).toBe('/api/meetings/note-1/utterance');
+    expect(((init.body as FormData).get('audio') as Blob).type).toBe('audio/wav');
 
     let finished!: Promise<string>;
     act(() => {
@@ -84,27 +118,107 @@ describe('useNoteRecorder', () => {
     });
     await waitFor(() => expect(result.current.state).toBe('transcribing'));
     expect(stopTrack).toHaveBeenCalled();
+    expect(vad.destroy).toHaveBeenCalled();
+    // The draft stays until the final text is back.
+    expect(result.current.text).toBe('Hej med dig');
 
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe('/api/meetings/note-1/transcribe-batches');
-    const audio = (init.body as FormData).get('audio') as Blob;
-    expect(await audio.text()).toBe('lyd');
+    const batchCall = fetchMock.mock.calls.find(([u]) => u === '/api/meetings/note-1/transcribe-batches')!;
+    expect(await ((batchCall[1].body as FormData).get('audio') as Blob).text()).toBe('lyd');
 
-    // The later batch finishes first; the text still reads in spoken order.
-    stream.send({ type: 'meta', totalBatches: 2, totalSpeechSeconds: 54 });
-    stream.send({ type: 'batch', segments: [seg('verden', 27)], batchSeconds: 27, completedBatches: 1, totalBatches: 2 });
-    await waitFor(() => expect(result.current.text).toBe('verden'));
-    stream.send({ type: 'batch', segments: [seg('Hej', 0)], batchSeconds: 27, completedBatches: 2, totalBatches: 2 });
-    await waitFor(() => expect(result.current.text).toBe('Hej verden'));
-    stream.send({ type: 'done', segments: [seg('Hej', 0), seg('verden', 27)], failedSeconds: 0 });
+    // Batches finish out of order; the text still reads in spoken order.
+    stream.send({ type: 'done', segments: [seg('dig.', 27), seg('Hej med', 0)], failedSeconds: 0 });
     stream.close();
 
     await act(async () => {
-      expect(await finished).toBe('Hej verden');
+      expect(await finished).toBe('Hej med dig.');
     });
+    expect(result.current.text).toBe('Hej med dig.');
     expect(result.current.state).toBe('idle');
     expect(result.current.error).toBeNull();
     expect(saveAudio).not.toHaveBeenCalled();
+  });
+
+  it('sends a long utterance in parts the transcription server accepts', async () => {
+    route(said('del'), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+
+    await speak(20);
+
+    await waitFor(() => expect(result.current.text).toBe('del del'));
+    expect(utteranceCalls()).toHaveLength(2);
+  });
+
+  it('keeps recording when a live request fails, says so, and still delivers the take on stop', async () => {
+    const replies = [
+      async () => ({ ok: false, status: 502, json: async () => ({ error: 'Transcription failed' }) }),
+      said('igen'),
+    ];
+    route(() => replies.shift()!(), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+
+    await speak();
+    await waitFor(() => expect(result.current.liveUnavailable).toBe(true));
+    expect(result.current.state).toBe('recording');
+    expect(result.current.error).toBeNull();
+
+    await speak();
+    await waitFor(() => expect(result.current.text).toBe('igen'));
+    expect(result.current.liveUnavailable).toBe(false);
+  });
+
+  it('records without live text when the VAD cannot start, and still delivers the take on stop', async () => {
+    vi.mocked(MicVAD.new).mockRejectedValueOnce(new Error('no wasm'));
+    const stream = ndjsonResponse();
+    route(said('aldrig'), () => stream.response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+
+    await act(() => result.current.start());
+    await waitFor(() => expect(result.current.liveUnavailable).toBe(true));
+    expect(result.current.state).toBe('recording');
+
+    let finished!: Promise<string>;
+    act(() => {
+      finished = result.current.stop();
+    });
+    await waitFor(() => expect(result.current.state).toBe('transcribing'));
+    stream.send({ type: 'done', segments: [seg('Hej', 0)], failedSeconds: 0 });
+    stream.close();
+
+    await act(async () => {
+      expect(await finished).toBe('Hej');
+    });
+    expect(utteranceCalls()).toHaveLength(0);
+  });
+
+  it('drops a live request still in flight when stopped', async () => {
+    const stream = ndjsonResponse();
+    let inFlight!: AbortSignal;
+    // Like fetch, rejects once its signal is aborted.
+    route((init) => {
+      inFlight = init.signal!;
+      return new Promise((_, reject) => inFlight.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))));
+    }, () => stream.response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    await speak();
+    await waitFor(() => expect(utteranceCalls()).toHaveLength(1));
+
+    let finished!: Promise<string>;
+    act(() => {
+      finished = result.current.stop();
+    });
+    await waitFor(() => expect(result.current.state).toBe('transcribing'));
+    expect(inFlight.aborted).toBe(true);
+    stream.send({ type: 'done', segments: [seg('Hej', 0)], failedSeconds: 0 });
+    stream.close();
+
+    await act(async () => {
+      expect(await finished).toBe('Hej');
+    });
+    expect(result.current.text).toBe('Hej');
+    expect(result.current.liveUnavailable).toBe(false);
   });
 
   it('reports a failed transcription and hands back no text', async () => {
