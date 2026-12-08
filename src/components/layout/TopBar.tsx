@@ -10,7 +10,7 @@ import { useIsMobile } from '@/lib/use-is-mobile';
 import { signOut, useSession } from '@/lib/auth-client';
 import { clearPendingUploads } from '@/lib/pending-upload';
 import { useReviewAudio } from '@/lib/review-audio-context';
-import { useLeaveGuard } from '@/lib/recording/leave-guard';
+import { useLeaveGuard, stopBeforeLeaving } from '@/lib/recording/leave-guard';
 import { useOnboarding } from '@/lib/onboarding/context';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 
@@ -24,6 +24,8 @@ export function TopBar() {
   const { hasAudio } = useReviewAudio();
   const recording = useLeaveGuard();
   const [leaveHref, setLeaveHref] = useState<string | null>(null);
+  // The recording is being stopped before leaving; the dialog stays until it is stored.
+  const [stoppingToLeave, setStoppingToLeave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const { openWelcome } = useOnboarding();
 
@@ -46,6 +48,22 @@ export function TopBar() {
     startTransition(() => {
       router.push(href);
     });
+  }
+
+  // Navigates only once the recording is stopped and stored, so it is settled like
+  // pressing stop rather than left interrupted.
+  async function stopAndLeave() {
+    if (!leaveHref) return;
+    setStoppingToLeave(true);
+    try {
+      await stopBeforeLeaving();
+      navigate(leaveHref);
+    } catch (err) {
+      console.error('[TopBar] stopping the recording before leaving failed, staying on it:', err);
+    } finally {
+      setStoppingToLeave(false);
+      setLeaveHref(null);
+    }
   }
 
   function handleNavClick(e: React.MouseEvent, href: string) {
@@ -78,23 +96,18 @@ export function TopBar() {
         />
       )}
 
-      <Dialog open={leaveHref !== null} onOpenChange={(open) => { if (!open) setLeaveHref(null); }}>
+      <Dialog open={leaveHref !== null} onOpenChange={(open) => { if (!open && !stoppingToLeave) setLeaveHref(null); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Forlad optagelsen?</DialogTitle>
             <DialogDescription>
-              Optagelsen stopper, hvis du går fra siden. Du kan fortsætte den senere fra Arkiv.
+              Optagelsen stoppes og gemmes, før du forlader siden. Du kan ikke fortsætte den bagefter.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setLeaveHref(null)}>Bliv</Button>
-            <Button
-              onClick={() => {
-                if (leaveHref) navigate(leaveHref);
-                setLeaveHref(null);
-              }}
-            >
-              Forlad
+            <Button variant="secondary" disabled={stoppingToLeave} onClick={() => setLeaveHref(null)}>Bliv</Button>
+            <Button disabled={stoppingToLeave} onClick={() => void stopAndLeave()}>
+              {stoppingToLeave ? 'Stopper optagelsen…' : 'Forlad og stop optagelse'}
             </Button>
           </DialogFooter>
         </DialogContent>

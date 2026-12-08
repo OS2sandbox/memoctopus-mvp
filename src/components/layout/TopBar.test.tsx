@@ -384,23 +384,52 @@ describe('TopBar — leaving review with audio prompts DeleteAudioDialog', () =>
 // ── Leaving a recording ───────────────────────────────────────────────────
 
 describe('TopBar — leaving a recording asks first', () => {
+  let stop: ReturnType<typeof vi.fn<() => Promise<void>>>;
   beforeEach(() => {
     mockPathname = '/meeting/abc/record';
-    setLeaveGuard(true);
+    stop = vi.fn(() => Promise.resolve());
+    setLeaveGuard(stop);
   });
   afterEach(() => {
-    setLeaveGuard(false);
+    setLeaveGuard(null);
   });
 
-  it('opens a confirm dialog instead of navigating, and navigates only on confirm', () => {
+  it('opens a confirm dialog that promises no resuming instead of navigating', () => {
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
 
     const dialog = screen.getByRole('dialog', { name: 'Forlad optagelsen?' });
+    expect(dialog).toHaveTextContent('Du kan ikke fortsætte den bagefter.');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('stops the recording and navigates only once the stop is stored', async () => {
+    let stored = () => {};
+    stop.mockImplementation(() => new Promise<void>((resolve) => { stored = resolve; }));
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Stopper optagelsen…' })).toBeDisabled();
     expect(mockPush).not.toHaveBeenCalled();
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Forlad' }));
+    await act(async () => { stored(); });
     expect(mockPush).toHaveBeenCalledWith('/arkiv');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('stays on the recording when stopping it fails', async () => {
+    stop.mockRejectedValue(new Error('IndexedDB refused the write'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+    });
+
+    expect(mockPush).not.toHaveBeenCalled();
   });
 
   it('stays on the recording when the user chooses to stay', async () => {
@@ -410,10 +439,11 @@ describe('TopBar — leaving a recording asks first', () => {
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Bliv' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
   });
 
   it('navigates at once when nothing is recording', () => {
-    setLeaveGuard(false);
+    setLeaveGuard(null);
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
 
