@@ -243,6 +243,22 @@ describe('NoteScreen', () => {
     expect((await getNote(id))?.note.title).toBe(dated);
   });
 
+  // Regression: an export straight after emptying the title fell back to the old
+  // title, while the note was stored under the date title.
+  it('exports under the title the note is stored with, straight after emptying it', async () => {
+    downloadExport.mockResolvedValue(undefined);
+    const id = await noteWith('Hej');
+    const dated = (await getNote(id))!.note.title;
+    await saveNoteTitle(id, 'Indkøb');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(titleField().value).toBe('Indkøb'));
+    fireEvent.change(titleField(), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'hent som Word' }));
+
+    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith(expect.objectContaining({ title: dated })));
+  });
+
   it.each([
     { tool: 'fed', before: 'Hej verden', selection: [4, 10], after: 'Hej **verden**', selected: [6, 12] },
     { tool: 'fed', before: 'Hej **verden**', selection: [6, 12], after: 'Hej verden', selected: [4, 10] },

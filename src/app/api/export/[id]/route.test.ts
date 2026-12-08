@@ -133,13 +133,15 @@ describe('POST /api/export/[id]', () => {
   // as plain text in Word.
   it('keeps bold and italic in a docx document', async () => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', {
-      content: { body: 'Vi **besluttede** at gå *videre*.' }, format: 'docx',
+      content: { body: 'Vi **besluttede** at gå *videre*, ***nu*** og **helt *straks***.' }, format: 'docx',
     }));
     const zip = await JSZip.loadAsync(await res.arrayBuffer());
     const xml = await zip.file('word/document.xml')!.async('string');
-    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>).)*besluttede/s);
-    expect(xml).toMatch(/<w:i\/>(?:(?!<\/w:r>).)*videre/s);
-    expect(xml).not.toContain('**');
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*besluttede/);
+    expect(xml).toMatch(/<w:i\/>(?:(?!<\/w:r>)[\s\S])*videre/);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>nu</);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>straks</);
+    expect(xml).not.toContain('*');
   });
 
   it('sets italic text in the italic face in a PDF', async () => {
@@ -147,6 +149,14 @@ describe('POST /api/export/[id]', () => {
     const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1');
     // jsPDF registers the standard fonts in a fixed order; F3 is Helvetica-Oblique.
     expect(pdf).toMatch(/\/F3 10 Tf[^()]*\(videre\) Tj/);
+  });
+
+  it('breaks a word wider than the line across lines in a PDF', async () => {
+    const link = 'https://teams.microsoft.com/' + 'x'.repeat(200);
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content: { body: link }, format: 'pdf' }));
+    const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1');
+    expect(pdf).not.toContain(`(${link}) Tj`);
+    expect(pdf.match(/\(https:\/\/teams|\(x+\) Tj/g)!.length).toBeGreaterThan(1);
   });
 
   it('returns a parseable JSON 500 when the PDF renderer throws', async () => {

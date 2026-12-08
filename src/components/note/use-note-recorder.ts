@@ -54,6 +54,12 @@ async function listen(
   let heard: Float32Array[] = [];
   let heardSamples = 0;
   let speaking = false;
+  // The caption: the last interim of each ended utterance still waiting for its text,
+  // in spoken order, then the utterance in progress. An ended utterance's words stay
+  // until its own text replaces them, also when the next one has started.
+  const ended: string[] = [];
+  let live = '';
+  const showCaption = () => on.interim([...ended, live].filter(Boolean).join(' '));
   let ticker: ReturnType<typeof setInterval> | undefined;
   let partial: AbortController | null = null;
 
@@ -76,8 +82,11 @@ async function listen(
         console.warn('[note] live text failed, the batch pass on stop still runs:', err);
         on.unavailable();
       }
-      // Once the next utterance has begun, the interim on screen is its own.
-      if (!speaking) on.interim('');
+      // Its first text (or failure) ends this utterance's wait on the caption.
+      if (from === 0) {
+        ended.shift();
+        showCaption();
+      }
     }
   }
 
@@ -95,7 +104,9 @@ async function listen(
     }
     post(float32ToWavBlob(audio), request.signal)
       .then((text) => {
-        if (!request.signal.aborted) on.interim(text.trim());
+        if (request.signal.aborted) return;
+        live = text.trim();
+        showCaption();
       })
       // A failed partial is only a missed caption: the utterance's committed text
       // reports an outage, and the next tick tries again.
@@ -128,15 +139,19 @@ async function listen(
       },
       onSpeechStart: () => {
         speaking = true;
-        on.interim('');
+        live = '';
+        showCaption();
         ticker = setInterval(sendPartial, PARTIAL_INTERVAL_MS);
       },
       onVADMisfire: () => {
         endSpeech();
-        on.interim('');
+        live = '';
+        showCaption();
       },
       onSpeechEnd: (audio) => {
         endSpeech();
+        ended.push(live);
+        live = '';
         queue = queue.then(() => transcribe(audio));
       },
     });

@@ -68,20 +68,24 @@ function parseLines(markdown: string): Line[] {
 
 type Run = { text: string; bold: boolean; italic: boolean };
 
-// Splits a line's inline markdown into styled runs: **bold**, *italic*, and `code`
-// as plain text (neither Word nor the PDF has a code style here).
-function inlineRuns(s: string): Run[] {
+// Splits a line's inline markdown into styled runs: ***bold italic***, **bold**,
+// *italic* (also nested, as the note's tools make them), and `code` as plain text
+// (neither Word nor the PDF has a code style here).
+function inlineRuns(s: string, outer: { bold: boolean; italic: boolean } = { bold: false, italic: false }): Run[] {
   const runs: Run[] = [];
-  const pattern = /\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`/g;
+  // Bold may hold *italic* and italic may hold **bold**, so a closing marker is not
+  // mistaken for the inner one's (`**helt *straks***`).
+  const pattern = /\*\*\*(.+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+?)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+?)\*|`(.+?)`/g;
   let last = 0;
   for (const m of s.matchAll(pattern)) {
-    if (m.index > last) runs.push({ text: s.slice(last, m.index), bold: false, italic: false });
-    if (m[1] !== undefined) runs.push({ text: m[1], bold: true, italic: false });
-    else if (m[2] !== undefined) runs.push({ text: m[2], bold: false, italic: true });
-    else runs.push({ text: m[3], bold: false, italic: false });
+    if (m.index > last) runs.push({ text: s.slice(last, m.index), ...outer });
+    if (m[1] !== undefined) runs.push(...inlineRuns(m[1], { bold: true, italic: true }));
+    else if (m[2] !== undefined) runs.push(...inlineRuns(m[2], { ...outer, bold: true }));
+    else if (m[3] !== undefined) runs.push(...inlineRuns(m[3], { ...outer, italic: true }));
+    else runs.push({ text: m[4], ...outer });
     last = m.index + m[0].length;
   }
-  if (last < s.length) runs.push({ text: s.slice(last), bold: false, italic: false });
+  if (last < s.length) runs.push({ text: s.slice(last), ...outer });
   return runs;
 }
 
@@ -167,7 +171,12 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
     let x = left;
     for (const run of runs) {
       doc.setFont('helvetica', pdfStyle(run));
-      for (const word of run.text.split(/(?<=\s)/)) {
+      // A word wider than the line (a pasted link) is broken into line-wide pieces.
+      const words = run.text.split(/(?<=\s)/).flatMap((word) =>
+        doc.getTextWidth(word.trimEnd()) > contentWidth - indent
+          ? (doc.splitTextToSize(word, contentWidth - indent) as string[])
+          : [word]);
+      for (const word of words) {
         const width = doc.getTextWidth(word);
         if (x > left && x + doc.getTextWidth(word.trimEnd()) > left + contentWidth - indent) {
           x = left;

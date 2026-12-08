@@ -262,6 +262,33 @@ describe('useNoteRecorder', () => {
     expect(result.current.interim).toBe('');
   });
 
+  // Regression: the next utterance's start cleared the caption before the previous
+  // utterance's text had come back, so its words vanished for a moment.
+  it('keeps an ended utterance\'s words on screen until its text arrives, also when the next one starts', async () => {
+    let answer: (text: string) => void = () => {};
+    const replies = [
+      said('Hej med'),
+      () => new Promise((resolve) => { answer = (text) => resolve(said(text)()); }),
+    ];
+    route(() => replies.shift()!(), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    const options = await listening();
+
+    await startSpeaking(options);
+    await tick();
+    expect(result.current.interim).toBe('Hej med');
+    await act(async () => {
+      void options.onSpeechEnd!(new Float32Array(16_000));
+      options.onSpeechStart!();
+    });
+    expect(result.current.interim).toBe('Hej med');
+
+    await act(async () => answer('Hej med dig'));
+    await waitFor(() => expect(result.current.text).toBe('Hej med dig'));
+    expect(result.current.interim).toBe('');
+  });
+
   it('sends one partial at a time, ignores a failed one and clears the caption when stopped', async () => {
     let pending!: AbortSignal;
     const replies = [

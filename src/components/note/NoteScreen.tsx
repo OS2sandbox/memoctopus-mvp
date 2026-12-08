@@ -113,16 +113,21 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
     }
   }
 
-  async function saveTitle() {
-    if (loaded.status !== 'ready' || titleDraft === loaded.title) return;
+  // Resolves to the title the note has once the draft is saved; saveNoteTitle alone
+  // decides what an emptied title becomes.
+  async function saveTitle(): Promise<string> {
+    if (loaded.status !== 'ready') return '';
+    if (titleDraft === loaded.title) return loaded.title;
     try {
       const stored = await saveNoteTitle(noteId, titleDraft);
-      if (stored === null) return;
+      if (stored === null) return loaded.title;
       setTitleDraft(stored);
       setLoaded({ status: 'ready', title: stored });
+      return stored;
     } catch (err) {
       console.error('[note] title could not be saved', noteId, err);
       setError('Titlen kunne ikke gemmes. Prøv igen.');
+      return loaded.title;
     }
   }
 
@@ -155,10 +160,11 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
     }
   }
 
-  async function exportAs(format: (typeof EXPORTS)[number]['format'], filename: string, title: string) {
+  async function exportAs(format: (typeof EXPORTS)[number]['format'], filename: string) {
     setBusy(true);
     setError(null);
     try {
+      const title = await saveTitle();
       await downloadExport({ meetingId: noteId, title, content: { body: text }, format, filename });
     } catch (err) {
       // downloadExport throws only Error, with its own Danish fallback message.
@@ -295,7 +301,7 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
               <ToolButton
                 key={e.format}
                 label={e.label}
-                onClick={() => void exportAs(e.format, e.filename, titleDraft.trim() || loaded.title)}
+                onClick={() => void exportAs(e.format, e.filename)}
                 disabled={!hasText || !idle || busy}
               >
                 <DownloadIcon size={18} />
