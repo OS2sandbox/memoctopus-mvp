@@ -18,7 +18,7 @@ function Harness({ initial, onConfirm = vi.fn(), onCancel = vi.fn() }: {
   return (
     <>
       <UploadOrderList files={files} onChange={setFiles} onConfirm={onConfirm} onCancel={onCancel} />
-      <output data-testid="order">{files.map((f) => f.name).join(',')}</output>
+      <div data-testid="order">{files.map((f) => f.name).join(',')}</div>
     </>
   );
 }
@@ -64,6 +64,57 @@ describe('UploadOrderList', () => {
     render(<Harness initial={abc()} />);
     fireEvent.click(screen.getByRole('button', { name: label }));
     expect(order()).toBe(expected);
+  });
+
+  it('announces where a moved file landed', () => {
+    render(<Harness initial={abc()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Flyt b.mp3 ned' }));
+    expect(screen.getByRole('status')).toHaveTextContent('b.mp3 er flyttet til plads 3 af 3.');
+  });
+
+  describe('drag and drop', () => {
+    // jsdom has no DataTransfer; the list only writes to it.
+    const dataTransfer = () => ({ setData: vi.fn(), effectAllowed: '', dropEffect: '' });
+    // jsdom lays nothing out, so every row's rect is zero-height at y=0 and any
+    // pointer at y>=0 is in a row's lower half: dropping there lands after it.
+    function drag(fromName: string, overName: string) {
+      const row = (name: string) => screen.getByText(name).closest('li')!;
+      const dt = dataTransfer();
+      fireEvent.dragStart(row(fromName), { dataTransfer: dt });
+      fireEvent.dragOver(row(overName), { dataTransfer: dt, clientY: 0 });
+      return { dt, drop: () => fireEvent.drop(row(overName), { dataTransfer: dt, clientY: 0 }) };
+    }
+
+    it('moves the first file to after the second', () => {
+      render(<Harness initial={abc()} />);
+      drag('a.mp3', 'b.mp3').drop();
+      expect(order()).toBe('b.mp3,a.mp3,c.mp3');
+      expect(screen.getByRole('status')).toHaveTextContent('a.mp3 er flyttet til plads 2 af 3.');
+    });
+
+    it('moves the last file up to after the first', () => {
+      render(<Harness initial={abc()} />);
+      drag('c.mp3', 'a.mp3').drop();
+      expect(order()).toBe('a.mp3,c.mp3,b.mp3');
+    });
+
+    it('accepts a drop only from one of its own rows', () => {
+      render(<Harness initial={abc()} />);
+      const target = screen.getByText('b.mp3').closest('li')!;
+      // A file dragged in from the desktop: no dragStart on a row.
+      const accepted = fireEvent.dragOver(target, { dataTransfer: dataTransfer(), clientY: 0 });
+      expect(accepted).toBe(true); // not cancelled, so the browser refuses the drop
+      fireEvent.drop(target, { dataTransfer: dataTransfer(), clientY: 0 });
+      expect(order()).toBe('a.mp3,b.mp3,c.mp3');
+    });
+
+    it('leaves the order alone when the drag is abandoned', () => {
+      render(<Harness initial={abc()} />);
+      drag('a.mp3', 'b.mp3');
+      fireEvent.dragEnd(screen.getByText('a.mp3').closest('li')!);
+      fireEvent.drop(screen.getByText('b.mp3').closest('li')!, { dataTransfer: dataTransfer(), clientY: 0 });
+      expect(order()).toBe('a.mp3,b.mp3,c.mp3');
+    });
   });
 
   it('cannot move the first file up or the last file down', () => {
