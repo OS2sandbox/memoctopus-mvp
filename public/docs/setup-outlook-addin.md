@@ -460,7 +460,7 @@ OS2taletiltekst.
 | "Du skal logge ind på OS2taletiltekst med Microsoft én gang …" | Brugeren har aldrig logget ind med Microsoft | Log ind på OS2taletiltekst med Microsoft |
 | "… Log ind med Microsoft igen." | Den gemte Microsoft-adgang er udløbet efter 90 dage uden brug eller tilbagekaldt, fx ved skift af adgangskode | Log ud af OS2taletiltekst, og log ind igen med Microsoft |
 | "OS2taletiltekst kender dig under en anden e-mailadresse …" | E-mailen i OS2taletiltekst er ikke den adresse, brugeren har i Outlook. Postkassen finder arrangøren på e-mailadressen | Log ud og ind med Microsoft, så OS2taletiltekst henter adressen fra Entra igen. Hvis det ikke hjælper, kan brugeren sende invitationen og trykke på knappen på det sendte møde |
-| En login-fejl ("Microsoft-login …") i klassisk Outlook før build 2409 eller i Office LTSC | Disse versioner understøtter ikke det login, knappen bruger | Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst |
+| "Denne Outlook-version kan ikke logge ind i OS2taletiltekst." | Klassisk Outlook før build 2409, eller Office LTSC | Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst |
 | "Mødet har endnu intet Teams-link." | Invitationen er ikke sendt, og invitationspostkassen er ikke slået til | Send invitationen, åbn mødet igen, og tryk på knappen. Eller sæt del B op |
 | "Microsoft-login mislykkedes … Fejlkode: …" | Se login-fejlene nedenfor | |
 

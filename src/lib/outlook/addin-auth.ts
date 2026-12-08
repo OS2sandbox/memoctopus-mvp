@@ -34,11 +34,11 @@ const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export type AddinAuthErrorCode =
   | 'disabled' | 'missing_token' | 'invalid_token' | 'no_account' | 'not_allowed' | 'unavailable';
 
-/** Danish, user-safe: shown in the add-in's pane. */
+/** Danish, user-safe: shown by the add-in (the button's notice, or the pane). */
 const MESSAGES: Record<AddinAuthErrorCode, string> = {
   disabled: 'Outlook-tilføjelsesprogrammet er ikke slået til på serveren.',
   missing_token: 'Tilføjelsesprogrammet sendte ikke noget login med.',
-  invalid_token: 'Dit Microsoft-login kunne ikke godkendes. Luk ruden og prøv igen.',
+  invalid_token: 'Dit Microsoft-login kunne ikke godkendes. Prøv igen.',
   no_account:
     'Du skal logge ind på OS2taletiltekst med Microsoft én gang, før du kan bruge knappen i Outlook.',
   not_allowed: 'Outlook-tilføjelsesprogrammet er ikke slået til for dig endnu. Kontakt jeres IT-administrator.',

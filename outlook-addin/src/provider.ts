@@ -24,7 +24,7 @@
 import { ApiError, armMeeting, checkReady } from './api';
 import { getBearerToken, loadConfig } from './auth';
 import { addInvite } from './invite';
-import { armedMessage, noLinkMessage, readArmedId, readJoinLink, readTimes, writeArmedId } from './meeting';
+import { armedMessage, noLinkMessage, readArmedId, readJoinLink, readTimes, SIGN_IN_UNSUPPORTED, writeArmedId } from './meeting';
 import type { OfficeApi, ProviderItem } from './office';
 
 const NOTICE_KEY = 'os2taletiltekst-provider';
@@ -82,6 +82,12 @@ async function invite(office: OfficeApi, item: ProviderItem, address: string, to
 }
 
 export async function insertMeeting(office: OfficeApi, item: ProviderItem): Promise<ProviderOutcome> {
+  // Every path but "send and reopen" needs a sign-in, and without NAA that fails
+  // with a pop-up error that does not say the Outlook version is the cause.
+  if (!office.context.requirements.isSetSupported('NestedAppAuth', '1.1')) {
+    await notify(item, 'error', SIGN_IN_UNSUPPORTED);
+    return 'failed';
+  }
   await notify(item, 'progress', 'Slår OS2taletiltekst til …');
   try {
     const link = await readJoinLink(office, item);

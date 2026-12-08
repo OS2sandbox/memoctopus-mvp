@@ -168,7 +168,7 @@ Outlook showed the two as a menu under the add-in's name, and users had to guess
 which one to press. Clients without `VersionOverridesV1_1` keep the pane button, the
 only command they have. Switching off is still covered: removing OS2taletiltekst as a
 participant (the invite mailbox), or **Slå fra** in the dashboard. The pane's
-recording note and its recurring-series and NAA notices are not (see
+recording note and its recurring-series notice are not (see
 [The storage rule](#the-storage-rule) and the Limits at the end). The admin must upload
 the new manifest, and Outlook can take up to 24 hours to show the change; the 1.1
 manifest keeps working until then.
@@ -290,8 +290,9 @@ Teams link only lands in the meeting text once the invitation is sent. Send it, 
 the meeting again from the calendar, and press the button.
 
 **"Microsoft-login mislykkedes … Fejlkode: …"** The button (the pane on clients
-without `VersionOverridesV1_1`) shows the code Entra or MSAL gave. The full error is in the browser console (F12), on the line starting
-`[os2taletiltekst]`; its Correlation ID finds the attempt in Entra's sign-in logs.
+without `VersionOverridesV1_1`) shows the code Entra or MSAL gave. The full error is
+in the browser console (F12), on the line starting `[os2taletiltekst]`; its
+Correlation ID finds the attempt in Entra's sign-in logs.
 
 The codes and their fixes (AADSTS700046, 50011, 500011, 65001, 53003), and what the
 invite mailbox's log reasons mean, are in the guide's *Fejlsøgning*
@@ -313,7 +314,8 @@ allowed`) are Outlook's own and unrelated.
   occurrence; only the ones switched on are fetched, and the other recordings stay
   in Teams. The pane says so on a recurring appointment; the 1.2 button does not.
   Neither refuses.
-- Classic Outlook older than build 2409 and Office LTSC have no NAA. The pane says
-  so, but these clients read `VersionOverridesV1_1` and so get the 1.2 button, which
-  has no such check and fails at sign-in. The Mødelink box still works.
+- Classic Outlook older than build 2409 and Office LTSC have no NAA. These clients
+  read `VersionOverridesV1_1` and so get the 1.2 button; it checks for NAA before
+  anything else, as the pane does, and says so (`SIGN_IN_UNSUPPORTED` in
+  `outlook-addin/src/meeting.ts`). The Mødelink box still works.
 - A Conditional Access rule "Require approved client app" blocks NAA for its users.

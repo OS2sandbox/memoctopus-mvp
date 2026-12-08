@@ -18,8 +18,8 @@
  *
  * 1.2: current clients get that command alone. Next to the pane button, Outlook
  * showed the two as a menu under the add-in's name. Switching off is still
- * covered (removing the participant, or the dashboard); the pane's recording,
- * series and NAA notices are not (docs/outlook-addin.md). Clients without
+ * covered (removing the participant, or the dashboard); the pane's recording
+ * and series notices are not (docs/outlook-addin.md). Clients without
  * VersionOverridesV1_1 keep the pane button, the only command they have. To roll
  * back, upload a 1.1 manifest again: buildManifest() as of commit e595ba65.
  * shortcut: VersionOverridesV1_1 still carries the pane button's strings and
