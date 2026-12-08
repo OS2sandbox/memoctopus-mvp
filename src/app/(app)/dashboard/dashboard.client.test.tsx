@@ -604,12 +604,20 @@ describe('OptaqPage — note', () => {
     renderPage();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'indtal en note →' }));
+      fireEvent.click(screen.getByRole('button', { name: 'indtal en note' }));
     });
 
     expect(mockCreateNote).toHaveBeenCalledTimes(1);
     expect(mockPush).toHaveBeenCalledWith('/note/note-1?autostart=1');
     expect(mockCreateMeeting).not.toHaveBeenCalled();
+  });
+
+  it('says what a note is and names its shortcut', () => {
+    renderPage();
+
+    const note = screen.getByRole('button', { name: 'indtal en note' });
+    expect(note).toHaveAccessibleDescription('kun tekst · intet referat');
+    expect(note).toHaveAttribute('aria-keyshortcuts', 'N');
   });
 
   it.each(['n', 'N'])('creates a note on the %s shortcut', async (key) => {
@@ -639,7 +647,7 @@ describe('OptaqPage — note', () => {
     renderPage();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'indtal en note →' }));
+      fireEvent.click(screen.getByRole('button', { name: 'indtal en note' }));
     });
 
     expect(await screen.findByText('Noten kunne ikke oprettes. Prøv igen.')).toBeInTheDocument();
@@ -1170,6 +1178,17 @@ describe('OptaqPage — static content', () => {
 });
 
 describe('OptaqPage — keyboard shortcut hint', () => {
+  // The hint is no visible line on the page; it shows only once Tab reaches it.
+  it('keeps the hint out of sight until it has focus', () => {
+    renderPage();
+    expect(screen.getByText('genveje: R · U · N')).toHaveClass('sr-only', 'focus:not-sr-only');
+  });
+
+  it('names the record shortcut on the record button', () => {
+    renderPage();
+    expect(screen.getByRole('button', { name: /optag/i })).toHaveAttribute('aria-keyshortcuts', 'R');
+  });
+
   it('opens its tooltip when Tab reaches the hint and closes on Escape', async () => {
     const user = userEvent.setup();
     renderPage();

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, KeyboardEvent } from 'react';
+import React, { useState, useEffect, useId, KeyboardEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useIsMobile } from '@/lib/use-is-mobile';
@@ -14,6 +14,7 @@ import { signIn } from '@/lib/auth-client';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 import { OnboardingTooltip } from '@/components/onboarding/OnboardingTooltip';
 import { InterruptedRecordingBanner } from '@/components/recording/InterruptedRecordingBanner';
+import { DictaphoneIcon } from '@/components/ui/icons';
 
 /** The parts of POST /api/teams/meetings' answer the dashboard keeps. */
 interface RegisteredTeamsMeeting {
@@ -63,6 +64,7 @@ export default function OptaqPage() {
   const [noteError, setNoteError] = useState('');
   const [meetingCount, setMeetingCount] = useState<number | null>(null);
   const [teamsStatus, setTeamsStatus] = useState<TeamsStatus | null>(null);
+  const noteId = useId();
 
   useEffect(() => {
     // Meetings armed from Outlook exist only on the server until a browser has
@@ -279,72 +281,124 @@ export default function OptaqPage() {
           alignItems: 'center',
         }}>
 
-          {/* LEFT — optional meeting details */}
-          <div style={{ opacity: 0.95, order: isMobile ? 2 : 0 }}>
-            <div style={{
-              fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)',
-              letterSpacing: 0.4, display: 'flex', justifyContent: 'space-between',
-            }}>
-              <span>mødedetaljer</span>
-              <span style={{ color: 'var(--muted-2)' }}>valgfrit · kan tilføjes senere</span>
-            </div>
-
-            <div style={{ marginTop: 18, paddingBottom: 8, borderBottom: '1px solid var(--line)' }}>
-              <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted-2)', marginBottom: 8, letterSpacing: 0.4 }}>
-                mødets navn
-              </div>
-              <input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') startRecording(); }}
-                placeholder="Navngiv mødet…"
+          {/* LEFT — the note entry at the outer edge, and the optional meeting
+              details next to the record button they belong to. Side by side
+              while the column is wide enough; the details wrap below otherwise. */}
+          <div style={{
+            order: isMobile ? 2 : 0,
+            display: 'flex', flexDirection: isMobile ? 'column' : 'row', flexWrap: 'wrap',
+            alignItems: 'center', justifyContent: 'space-between', gap: isMobile ? 32 : 24,
+          }}>
+            <div style={{ textAlign: 'center' }}>
+              <button
+                type="button"
+                onClick={startNote}
+                disabled={loading}
+                aria-keyshortcuts="N"
+                aria-labelledby={`${noteId}-label`}
+                aria-describedby={`${noteId}-hint`}
                 style={{
-                  width: '100%', fontSize: 19, color: 'var(--ink)',
-                  fontWeight: 300, padding: '4px 0',
-                  background: 'transparent', border: 'none', outline: 'none',
+                  font: 'inherit', padding: 8, background: 'none', border: 'none',
+                  display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10,
+                  margin: '0 auto', opacity: loading ? 0.6 : 1,
+                  cursor: loading ? 'not-allowed' : 'pointer',
                 }}
-              />
+              >
+                {/* A small sibling of the record circle: the same action, without a meeting. */}
+                <span style={{
+                  width: 56, height: 56, borderRadius: 999,
+                  border: '1px solid var(--line-2)', background: 'var(--surface)',
+                  color: 'var(--ink)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                }}>
+                  <DictaphoneIcon size={24} />
+                </span>
+                <span id={`${noteId}-label`} style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--ink-2)', letterSpacing: 0.4 }}>
+                  indtal en note
+                </span>
+                <span id={`${noteId}-hint`} style={{
+                  fontFamily: 'var(--mono)', fontSize: 10.5, color: 'var(--muted)',
+                  lineHeight: 1.5, maxWidth: 130, marginTop: -6,
+                }}>
+                  kun tekst · intet referat
+                </span>
+              </button>
+              {noteError && (
+                <div style={{ margin: '8px auto 0', maxWidth: 160, fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--error, #e05252)' }}>
+                  {noteError}
+                </div>
+              )}
             </div>
 
-            <div style={{ marginTop: 24 }}>
+            <div style={{
+              opacity: 0.95,
+              ...(isMobile ? { alignSelf: 'stretch' } : { flex: '1 1 220px', maxWidth: 300, marginLeft: 'auto', textAlign: 'right' }),
+            }}>
               <div style={{
-                fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted-2)',
-                marginBottom: 8, letterSpacing: 0.4,
-              }}>deltagere</div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {participants.map((p, i) => (
-                  <span key={i} style={{
-                    fontFamily: 'var(--mono)', fontSize: 12,
-                    padding: '4px 10px', borderRadius: 999,
-                    border: '1px solid var(--line-2)', background: 'var(--bg-2)',
-                    color: 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 6,
-                  }}>
-                    {p}
-                    <button
-                      type="button"
-                      aria-label={`Fjern ${p}`}
-                      onClick={() => setParticipants(participants.filter((_, j) => j !== i))}
-                      style={{
-                        color: 'var(--muted-2)', cursor: 'pointer',
-                        background: 'none', border: 'none', padding: 0, font: 'inherit', lineHeight: 1,
-                      }}>×</button>
-                  </span>
-                ))}
-                <OnboardingHint stepId="dashboard.participant-chip">
-                  <input
-                    value={adding}
-                    onChange={(e) => setAdding(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addParticipant(); } }}
-                    placeholder="+ tilføj"
-                    style={{
+                fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)',
+                letterSpacing: 0.4, display: 'flex', flexWrap: 'wrap', gap: '2px 12px',
+                justifyContent: isMobile ? 'space-between' : 'flex-end',
+              }}>
+                <span>mødedetaljer</span>
+                <span style={{ color: 'var(--muted-2)' }}>valgfrit · kan tilføjes senere</span>
+              </div>
+
+              <div style={{ marginTop: 18, paddingBottom: 8, borderBottom: '1px solid var(--line)' }}>
+                <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted-2)', marginBottom: 8, letterSpacing: 0.4 }}>
+                  mødets navn
+                </div>
+                <input
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') startRecording(); }}
+                  placeholder="Navngiv mødet…"
+                  style={{
+                    width: '100%', fontSize: 19, color: 'var(--ink)',
+                    fontWeight: 300, padding: '4px 0', textAlign: 'inherit',
+                    background: 'transparent', border: 'none', outline: 'none',
+                  }}
+                />
+              </div>
+
+              <div style={{ marginTop: 24 }}>
+                <div style={{
+                  fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted-2)',
+                  marginBottom: 8, letterSpacing: 0.4,
+                }}>deltagere</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, justifyContent: isMobile ? 'flex-start' : 'flex-end' }}>
+                  {participants.map((p, i) => (
+                    <span key={i} style={{
                       fontFamily: 'var(--mono)', fontSize: 12,
                       padding: '4px 10px', borderRadius: 999,
-                      border: '1px dashed var(--line-2)',
-                      color: 'var(--ink-2)', width: 90,
-                      background: 'transparent', outline: 'none',
-                    }}
-                  />
-                </OnboardingHint>
+                      border: '1px solid var(--line-2)', background: 'var(--bg-2)',
+                      color: 'var(--ink-2)', display: 'inline-flex', alignItems: 'center', gap: 6,
+                    }}>
+                      {p}
+                      <button
+                        type="button"
+                        aria-label={`Fjern ${p}`}
+                        onClick={() => setParticipants(participants.filter((_, j) => j !== i))}
+                        style={{
+                          color: 'var(--muted-2)', cursor: 'pointer',
+                          background: 'none', border: 'none', padding: 0, font: 'inherit', lineHeight: 1,
+                        }}>×</button>
+                    </span>
+                  ))}
+                  <OnboardingHint stepId="dashboard.participant-chip">
+                    <input
+                      value={adding}
+                      onChange={(e) => setAdding(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addParticipant(); } }}
+                      placeholder="+ tilføj"
+                      style={{
+                        fontFamily: 'var(--mono)', fontSize: 12,
+                        padding: '4px 10px', borderRadius: 999,
+                        border: '1px dashed var(--line-2)',
+                        color: 'var(--ink-2)', width: 90,
+                        background: 'transparent', outline: 'none',
+                      }}
+                    />
+                  </OnboardingHint>
+                </div>
               </div>
             </div>
           </div>
@@ -355,6 +409,7 @@ export default function OptaqPage() {
               <button
                 onClick={startRecording}
                 disabled={loading}
+                aria-keyshortcuts="R"
                 style={{
                   width: 200, height: 200, borderRadius: 999,
                   margin: '0 auto',
@@ -375,8 +430,10 @@ export default function OptaqPage() {
               </button>
             </OnboardingHint>
 
+            {/* Hidden until Tab reaches it: the page stays quiet for pointer users,
+                while keyboard and screen-reader users still find R, U and N. */}
             <OnboardingTooltip stepId="dashboard.keyboard-shortcuts">
-              <div tabIndex={0} style={{
+              <div tabIndex={0} className="sr-only focus:not-sr-only" style={{
                 marginTop: 10, fontFamily: 'var(--mono)', fontSize: 11,
                 color: 'var(--muted)', cursor: 'default', display: 'inline-block',
               }}>
@@ -483,27 +540,6 @@ export default function OptaqPage() {
               />
             </div>
 
-            <div style={{
-              marginTop: 10, fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--muted-2)',
-            }}>
-              eller{' '}
-              <button
-                type="button"
-                onClick={startNote}
-                disabled={loading}
-                style={{
-                  font: 'inherit', padding: 0, background: 'none', border: 'none',
-                  color: 'var(--ink-2)', textDecoration: 'underline',
-                  textDecorationColor: 'var(--line-2)', textUnderlineOffset: 3,
-                  cursor: loading ? 'not-allowed' : 'pointer',
-                }}
-              >
-                indtal en note →
-              </button>
-              {noteError && (
-                <div style={{ marginTop: 8, fontSize: 11, color: 'var(--error, #e05252)' }}>{noteError}</div>
-              )}
-            </div>
           </div>
 
           {/* RIGHT — status + compliance */}
