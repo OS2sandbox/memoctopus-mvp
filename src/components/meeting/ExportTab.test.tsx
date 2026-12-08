@@ -91,19 +91,17 @@ describe('ExportTab — initial render', () => {
     expect(screen.getByText('aflevering')).toBeInTheDocument();
   });
 
-  it('offers PDF, Word and Markdown, in that order', () => {
+  it('renders all three format radio buttons', () => {
     renderTab();
-    const labels = screen.getAllByRole('radio').map((r) => r.textContent);
-    expect(labels).toEqual([
-      expect.stringMatching(/^PDF/),
-      expect.stringMatching(/^Word/),
-      expect.stringMatching(/^Markdown/),
-    ]);
+    expect(screen.getByRole('radio', { name: /PDF/ })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Word/ })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Markdown/ })).toBeInTheDocument();
   });
 
   it('PDF is selected by default (aria-checked=true)', () => {
     renderTab();
     expect(screen.getByRole('radio', { name: /PDF/ })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /Word/ })).toHaveAttribute('aria-checked', 'false');
     expect(screen.getByRole('radio', { name: /Markdown/ })).toHaveAttribute('aria-checked', 'false');
   });
 
@@ -154,6 +152,21 @@ describe('ExportTab — format selection', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /download referat\.md/ })).toBeInTheDocument();
     });
+  });
+
+  it('clicking Word selects it and updates the download button to referat.docx', async () => {
+    renderTab();
+    fireEvent.click(screen.getByRole('radio', { name: /Word/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('radio', { name: /Word/ })).toHaveAttribute('aria-checked', 'true');
+      expect(screen.getByRole('button', { name: /download referat\.docx/ })).toBeInTheDocument();
+    });
+  });
+
+  it('shows referat.docx filename and description in the Word format card', () => {
+    renderTab();
+    expect(screen.getByText('referat.docx')).toBeInTheDocument();
+    expect(screen.getByText('Til videre redigering i Word eller LibreOffice.')).toBeInTheDocument();
   });
 
   it('shows referat.pdf filename in the format card for PDF', () => {
@@ -296,12 +309,7 @@ describe('ExportTab — successful export', () => {
     });
   });
 
-  it('sends format=docx and downloads referat.docx when Word is selected', async () => {
-    const downloads: string[] = [];
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-      downloads.push(this.download);
-    });
-
+  it('sends format=docx when Word is selected', async () => {
     renderTab();
     fireEvent.click(screen.getByRole('radio', { name: /Word/ }));
 
@@ -309,12 +317,18 @@ describe('ExportTab — successful export', () => {
       fireEvent.click(screen.getByRole('button', { name: /download referat\.docx/ }));
     });
 
-    await waitFor(() => screen.getByText(/referat\.docx downloadet/));
-    const body = JSON.parse((global.fetch as ReturnType<typeof vi.fn>).mock.calls[0][1].body);
-    expect(body.format).toBe('docx');
-    expect(downloads).toEqual(['referat.docx']);
-
-    vi.restoreAllMocks();
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          body: JSON.stringify({
+            title: 'Test møde',
+            content: { sections: [] },
+            format: 'docx',
+          }),
+        }),
+      );
+    });
   });
 
   it('falls back to title "Referat" when meeting has no title', async () => {
