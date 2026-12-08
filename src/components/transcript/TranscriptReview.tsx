@@ -1137,7 +1137,7 @@ export function TranscriptReview({
               disabled={segments.length === 0}
               aria-label="kopiér transskription"
               title="kopiér transskription"
-              className="p-1.5 rounded text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--fill)] transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              className="p-1.5 rounded text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--bg-2)] transition-colors disabled:opacity-40 disabled:pointer-events-none"
             >
               {transcriptCopy.copied
                 ? <CheckIcon size={15} style={{ color: 'var(--accent)' }} />

@@ -420,8 +420,10 @@ describe('TopBar — leaving a recording asks first', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
+  // The recording screen's guard rejects like this when the stop fails or finds no
+  // speech ('keeps the user on the recording with its message…' in RecordingScreen.test.tsx).
   it('stays on the recording when stopping it fails', async () => {
-    stop.mockRejectedValue(new Error('IndexedDB refused the write'));
+    stop.mockRejectedValue(new Error("stopping the recording ended 'failed'"));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));

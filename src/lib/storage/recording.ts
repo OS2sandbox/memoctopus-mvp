@@ -14,10 +14,11 @@ export const PENDING_AUDIO_TTL_MS = 24 * 60 * 60 * 1000;
 type BatchKey = [string, number];
 
 // Writes a batch row: an `open` checkpoint (rewritten as the batch fills) or the
-// sealed `pending` batch, with its WAV when there is one. Attempts and createdAt
-// carry over from an earlier write of the same batch.
+// sealed `pending` batch, with its WAV when there is one. Attempts, createdAt and,
+// unless the write brings its own, recordedUntil carry over from an earlier write
+// of the same batch.
 export async function putBatch(
-  batch: Pick<StoredRecordingBatch, 'meetingId' | 'seq' | 'session' | 'intervals' | 'totalWavDuration'> & {
+  batch: Pick<StoredRecordingBatch, 'meetingId' | 'seq' | 'session' | 'intervals' | 'totalWavDuration' | 'recordedUntil'> & {
     status: 'open' | 'pending';
   },
   wav?: ArrayBuffer,
@@ -30,6 +31,7 @@ export async function putBatch(
   const createdAt = existing?.createdAt ?? now.toISOString();
   await tx.objectStore('recordingBatches').put({
     ...batch,
+    recordedUntil: batch.recordedUntil ?? existing?.recordedUntil,
     segments: null,
     attempts: existing?.attempts ?? 0,
     createdAt,
@@ -94,7 +96,8 @@ export async function getPendingAudio(meetingId: string, seq: number): Promise<A
 }
 
 // Where the next session of a recording continues. The numbers are derived from the
-// rows rather than stored, so they cannot drift from them.
+// rows rather than stored, so they cannot drift from them. The timeline ends where
+// the recording reached, past its last speech when it went on in silence.
 export async function getRecordingSummary(meetingId: string): Promise<{
   nextSeq: number;
   nextSession: number;
@@ -105,7 +108,10 @@ export async function getRecordingSummary(meetingId: string): Promise<{
   return {
     nextSeq: Math.max(...rows.map((r) => r.seq)) + 1,
     nextSession: Math.max(...rows.map((r) => r.session)) + 1,
-    timelineEnd: Math.max(0, ...rows.flatMap((r) => r.intervals.map((i) => i.originalEnd))),
+    timelineEnd: Math.max(0, ...rows.flatMap((r) => [
+      ...r.intervals.map((i) => i.originalEnd),
+      ...(r.recordedUntil === undefined ? [] : [r.recordedUntil]),
+    ])),
   };
 }
 

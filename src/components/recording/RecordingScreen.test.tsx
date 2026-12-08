@@ -13,6 +13,7 @@ import {
   putBatch, completeBatch,
 } from '@/lib/storage';
 import { isLeaveGuarded, stopBeforeLeaving } from '@/lib/recording/leave-guard';
+import { sealCurrentBatch } from '@/lib/audio/vad-batch';
 import { RecordingScreen } from './RecordingScreen';
 import { renderWithOnboarding } from '@/test/onboarding';
 
@@ -58,6 +59,20 @@ const mockSaveAudio = vi.fn().mockResolvedValue(undefined);
 vi.mock('@/lib/storage/audio', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/storage/audio')>();
   return { ...real, saveAudio: (...args: unknown[]) => mockSaveAudio(...args) };
+});
+
+// Set to make writing the transcript fail, as IndexedDB does when it is out of space.
+let mockFinalizeError: Error | null = null;
+
+vi.mock('@/lib/storage/recording', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/lib/storage/recording')>();
+  return {
+    ...real,
+    finalizeRecordingToTranscript: async (...args: Parameters<typeof real.finalizeRecordingToTranscript>) => {
+      if (mockFinalizeError) throw mockFinalizeError;
+      return real.finalizeRecordingToTranscript(...args);
+    },
+  };
 });
 
 // ── Diarization mocks ──────────────────────────────────────────────────────
@@ -116,6 +131,10 @@ vi.mock('@ricky0123/vad-web', () => ({
     }),
   },
 }));
+
+// jsdom has no layout, so no scrollIntoView; the live list scrolls to its end after
+// each new line, sometimes after a test has finished.
+Element.prototype.scrollIntoView = () => {};
 
 // The callbacks the screen handed the VAD on its last start, to simulate speech.
 function vadCallbacks() {
@@ -258,6 +277,7 @@ beforeEach(async () => {
   mockReplace.mockReset();
   mockSearchParamsGet.mockReturnValue(null);
   mockSaveAudio.mockReset().mockResolvedValue(undefined);
+  mockFinalizeError = null;
   mockStartDiarization.mockResolvedValue([]);
   mockFinishDiarization.mockResolvedValue(undefined);
   mockPickRecordingMimeType.mockReturnValue('audio/webm;codecs=opus');
@@ -1374,6 +1394,55 @@ describe('RecordingScreen — offline and start-up failures', () => {
     expect(mockPush).not.toHaveBeenCalled();
   });
 
+  // Regression: leaving ignored how the stop ended, so a failed or empty one navigated
+  // away and its message was set on a screen that was going.
+  it.each([
+    ['writing the transcript fails', () => { mockFinalizeError = new Error('QuotaExceededError'); }, 'QuotaExceededError'],
+    ['nothing was said', () => {}, /Ingen tale fundet/],
+  ])('keeps the user on the recording with its message when %s on the way out', async (_, arrange, message) => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    // No batch to wait for, so the stop settles at once rather than waiting.
+    vi.mocked(sealCurrentBatch).mockImplementationOnce(() => {});
+    arrange();
+
+    await act(async () => {
+      await expect(stopBeforeLeaving()).rejects.toThrow();
+    });
+
+    expect(screen.getByText(message)).toBeInTheDocument();
+  });
+
+  // Regression: leaving while the stop button was still waiting for the recorder's
+  // last chunk stopped a second time, diarizing a blob without that chunk.
+  it('stops once when leaving while the stop button is still stopping', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    const recorder = latestRecorder!;
+    let deliverLastChunk = () => {};
+    recorder.stop = function stop(this: FakeMediaRecorder) {
+      this.state = 'inactive';
+      deliverLastChunk = FakeMediaRecorder.prototype.stop.bind(this);
+    };
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+    let left = false;
+    const leaving = stopBeforeLeaving().then(() => { left = true; });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(left).toBe(false);
+
+    await act(async () => {
+      deliverLastChunk();
+      await leaving;
+    });
+    expect(mockStartDiarization.mock.calls.filter(([id]) => id === meetingId)).toHaveLength(1);
+    expect(mockSaveAudio).toHaveBeenCalledTimes(1);
+  });
+
   it('leaves a recording waiting for transcription, not resumable, when leaving offline', async () => {
     renderScreen();
     await start();
@@ -1457,6 +1526,38 @@ describe('RecordingScreen — interrupted recording', () => {
     });
     const [interval] = (await listBatches(meetingId))[1].intervals;
     expect(interval.originalStart).toBeGreaterThanOrEqual(65);
+  });
+
+  // Regression: the resume point was the last speech, so a recording that went on in
+  // silence resumed with its clock turned back to that speech.
+  it('resumes where the recording stopped, not at its last speech', async () => {
+    // Only the timeline matters here; live text would scroll a view jsdom cannot.
+    fetchMock.mockResolvedValue(ok(''));
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const first = renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    now += 60_000;
+    await speak(1);
+    now += 60_000;
+    await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(120));
+    first.unmount();
+
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    expect(screen.getByText('02:00')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    expect(screen.getByText('00:02:00')).toBeInTheDocument();
+    now += 1_000;
+    await speak(1);
+    await waitFor(async () => expect((await listBatches(meetingId)).at(-1)?.session).toBe(1));
+    expect((await listBatches(meetingId)).at(-1)?.intervals[0].originalStart).toBeGreaterThanOrEqual(120);
   });
 
   // Regression: the earlier text was read once, at resume, when the interruption's

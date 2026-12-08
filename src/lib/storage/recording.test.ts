@@ -160,6 +160,17 @@ describe('getRecordingSummary / listMeetingIdsWithRecordingState', () => {
     expect(await getRecordingSummary('none')).toBeNull();
     expect((await listMeetingIdsWithRecordingState()).sort()).toEqual(['m', 'other']);
   });
+
+  // Regression: the timeline ended at the last speech, so a recording that went on in
+  // silence resumed at that speech, not where it stopped.
+  it('ends the timeline where the recording reached, also when it was silent at the end', async () => {
+    await putBatch({ ...batch('m', 0, 0, 60), status: 'open', recordedUntil: 120 }, wav());
+    expect((await getRecordingSummary('m'))?.timelineEnd).toBe(120);
+
+    // Sealing the batch keeps how far the recording reached.
+    await putBatch(batch('m', 0, 0, 65), wav());
+    expect((await getRecordingSummary('m'))?.timelineEnd).toBe(120);
+  });
 });
 
 describe('finalizeRecordingToTranscript', () => {

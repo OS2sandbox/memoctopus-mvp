@@ -7,7 +7,8 @@ import { connectivity } from './connectivity';
 // connection, and the queue will try again.
 const REQUEST_TIMEOUT_MS = 60_000;
 
-const UtteranceReply = z.object({ text: z.string() });
+// What the utterance route answers; the note recorder's live text reads it too.
+export const UtteranceReply = z.object({ text: z.string() });
 
 /**
  * Sends one sealed batch to `POST /api/meetings/[id]/utterance` and places the text

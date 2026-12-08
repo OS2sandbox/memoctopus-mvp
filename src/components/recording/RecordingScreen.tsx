@@ -135,6 +135,12 @@ interface RecordingScreenProps {
 
 type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
 
+// How stopping a recording ended. `saved-without-audio`: the transcript is saved but
+// the audio could not be stored for playback. `waiting`: some batch still has no text,
+// and the recording is settled once the queue has sent it. `empty` and `failed` leave
+// a message on this screen.
+type StopOutcome = 'saved' | 'saved-without-audio' | 'waiting' | 'empty' | 'failed';
+
 const BYTES_PER_SECOND_ESTIMATE = 16_000;
 const SILENCE_THRESHOLD_SECONDS = 5;
 const SILENCE_VOLUME_THRESHOLD = 0.02;
@@ -155,9 +161,10 @@ const WORDS_PER_SECOND = 10;
 // Slower wave rate for the continuous live wave (interim → final carry-over).
 // Must be slow enough that the wave is visibly in-progress when interim text first appears.
 const LIVE_WAVE_INTERVAL_MS = 300;
-// How often the open batch is stored while one utterance goes on. The VAD ends an
-// utterance only after a pause, so continuous speech can be one utterance for minutes,
-// and a closed tab would lose all of it rather than its last few seconds.
+// How often the open batch is stored while recording. The VAD ends an utterance only
+// after a pause, so continuous speech can be one utterance for minutes, and a closed
+// tab would lose all of it rather than its last few seconds. In silence it stores how
+// far the recording reached, which is where resuming it continues.
 const IN_PROGRESS_CHECKPOINT_MS = 5_000;
 // How often, while recording, we re-analyze the transcript for things to clarify.
 const CLARIFY_INTERVAL_MS = 25_000;
@@ -287,6 +294,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     archiveFailed: boolean;
   } | null>(null);
   const settlingRef = useRef(false);
+  // The stop in progress. The stop button and leaving through the app's navigation
+  // share it, so a recording is stopped, stored and diarized once.
+  const stopRef = useRef<Promise<StopOutcome> | null>(null);
   // Stopped by the app's own navigation, which decides where to go next.
   const leavingRef = useRef(false);
   // PCM accumulation for live transcription (16 kHz Int16 frames from the AudioWorklet).
@@ -554,7 +564,6 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         if (partialTimerRef.current) return;
         partialTimerRef.current = setInterval(() => {
           if (utteranceStartRef.current === null) return;
-          if (Date.now() - lastCheckpointAtRef.current >= IN_PROGRESS_CHECKPOINT_MS) checkpointOpenBatch();
           if (!connectivity.isOnline()) return;
           const currentFrame = pcmFramesRef.current.length;
           const framesInWindow = currentFrame - windowStartFrameRef.current;
@@ -772,6 +781,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       return;
     }
     resetLiveState();
+    stopRef.current = null;
     sessionRef.current = resume?.session ?? 0;
     resumedAtRef.current = resume?.timelineEnd;
     if (resume) nextSeqRef.current = resume.nextSeq;
@@ -871,9 +881,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       setRecordingState('recording');
       setElapsed(Math.floor(resumedAt));
 
-      timerRef.current = setInterval(() => {
-        setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
-      }, 500);
+      timerRef.current = setInterval(tick, 500);
 
       animFrameRef.current = requestAnimationFrame(pollVolume);
       startClarifyTimer();
@@ -944,9 +952,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     // Await the resume so the AudioContext is fully running before pollVolume starts reading
     await audioContextRef.current?.resume();
     recorder.resume();
-    timerRef.current = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
-    }, 500);
+    timerRef.current = setInterval(tick, 500);
     if (analyserRef.current) animFrameRef.current = requestAnimationFrame(pollVolume);
     startClarifyTimer();
     setRecordingState('recording');
@@ -1057,6 +1063,12 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     openReview();
   }
 
+  // The clock, ticking only while recording, and the open batch's regular checkpoint.
+  function tick() {
+    setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
+    if (Date.now() - lastCheckpointAtRef.current >= IN_PROGRESS_CHECKPOINT_MS) checkpointOpenBatch();
+  }
+
   function clearIntervals() {
     if (timerRef.current) clearInterval(timerRef.current);
     if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
@@ -1088,8 +1100,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     }
   }
 
-  // Store the batch still being recorded, with the utterance in progress so far, so
-  // a closed tab loses at most what was said since the last checkpoint.
+  // Store the batch still being recorded, with the utterance in progress so far and
+  // how far the recording has reached, so a closed tab loses at most what was said
+  // since the last checkpoint and resuming continues from where it stopped.
   function checkpointOpenBatch() {
     const { pendingAudio, pendingIntervals, pendingWavDuration } = vadBatchStateRef.current;
     const utterance = utteranceInProgress();
@@ -1108,8 +1121,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       : [...pendingIntervals];
     const totalWavDuration = samples.length / 16_000;
     lastCheckpointAtRef.current = Date.now();
+    const recordedUntil = currentElapsed();
     writeBatch(async () => queue.checkpoint({
-      seq, session: sessionRef.current, wav: await wav.arrayBuffer(), intervals, totalWavDuration,
+      seq, session: sessionRef.current, wav: await wav.arrayBuffer(), intervals, totalWavDuration, recordedUntil,
     }));
   }
 
@@ -1169,13 +1183,19 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   // The stop button: settles the recording and opens the review once it is saved.
   async function stopAndSave() {
-    if (await stopAndSettle()) openReview();
+    if (await stopAndSettle() === 'saved') openReview();
   }
 
-  // Stops recording and settles what was recorded. True when the transcript is saved
-  // and the review can open.
-  async function stopAndSettle(): Promise<boolean> {
-    if (!mediaRecorderRef.current) return false;
+  // Stops recording and settles what was recorded; a second call while the first is
+  // in progress (a double click, or leaving while the stop button stops) gets the
+  // first one's outcome.
+  function stopAndSettle(): Promise<StopOutcome> {
+    stopRef.current ??= stopAndSettleOnce();
+    return stopRef.current;
+  }
+
+  async function stopAndSettleOnce(): Promise<StopOutcome> {
+    if (!mediaRecorderRef.current) return 'waiting';
     const recorder = mediaRecorderRef.current;
     recordingActiveRef.current = false;
     clearIntervals();
@@ -1255,23 +1275,23 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   // Saves the stopped recording once every batch has its text. Until then the
   // meeting is `processing` and the waiting panel shows; the effect below calls this
-  // again when the queue has sent everything, however long that takes. True when the
-  // transcript is saved and the review can open.
-  async function settleStoppedRecording(): Promise<boolean> {
+  // again when the queue has sent everything, however long that takes. A call while
+  // another call settles it reports `waiting`; the other call reports the result.
+  async function settleStoppedRecording(): Promise<StopOutcome> {
     const stopped = stoppedRef.current;
-    if (!stopped || settlingRef.current) return false;
+    if (!stopped || settlingRef.current) return 'waiting';
     settlingRef.current = true;
     const resumedAt = resumedAtRef.current;
     try {
       // This screen holds the recording and diarizes it below, stored or not.
       const outcome = await finishRecording(meetingId, { diarizing: true });
       setWaitingForQueue(outcome === 'waiting');
-      if (outcome === 'waiting') return false;
+      if (outcome === 'waiting') return 'waiting';
       stoppedRef.current = null;
       if (outcome === 'empty') {
         setError('Ingen tale fundet i optagelsen. Var mikrofonen aktiv og ikke slået fra?');
         setIsUploading(false);
-        return false;
+        return 'empty';
       }
       // The transcript is saved with diarizationStatus 'pending'; patch in speaker
       // labels (and clear the pending state) once diarization finishes.
@@ -1280,7 +1300,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Noget gik galt under transskription');
       setIsUploading(false);
-      return false;
+      return 'failed';
     } finally {
       settlingRef.current = false;
     }
@@ -1291,9 +1311,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       // review is still available via the transcript.
       setError('Transskriptionen er gemt, men lydfilen kunne ikke gemmes lokalt (muligvis fuld lageropbevaring). Gennemgang er stadig tilgængelig.');
       setIsUploading(false);
-      return false;
+      return 'saved-without-audio';
     }
-    return true;
+    return 'saved';
   }
 
   function openReview() {
@@ -1310,8 +1330,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       void finishWithoutAudio();
       return;
     }
-    void settleStoppedRecording().then((saved) => {
-      if (saved) openReview();
+    void settleStoppedRecording().then((outcome) => {
+      if (outcome === 'saved') openReview();
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waitingForQueue, queueState.waiting]);
@@ -1319,12 +1339,18 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const recordingNow = recordingState === 'recording' || recordingState === 'paused';
 
   // The app's own navigation stops the recording through this guard before it leaves,
-  // and the leaver goes where it was headed rather than to the review. The browser
-  // asks before a tab close or reload, which leaves the recording interrupted.
+  // and the leaver goes where it was headed rather than to the review. A stop that
+  // failed or found no speech rejects, so the leaver stays on this screen, where its
+  // message is. The browser asks before a tab close or reload, which leaves the
+  // recording interrupted.
   useEffect(() => {
     setLeaveGuard(recordingNow ? async () => {
       leavingRef.current = true;
-      await stopAndSettle();
+      const outcome = await stopAndSettle();
+      if (outcome === 'failed' || outcome === 'empty') {
+        leavingRef.current = false;
+        throw new Error(`stopping the recording ended '${outcome}'`);
+      }
     } : null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recordingNow]);

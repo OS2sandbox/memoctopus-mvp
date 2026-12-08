@@ -209,7 +209,7 @@ function createQueue(meetingId: string) {
 
   return {
     /** Writes the batch still being recorded, so a closed tab loses at most the utterance in progress. */
-    async checkpoint(batch: SealedBatch): Promise<void> {
+    async checkpoint(batch: SealedBatch & { recordedUntil?: number }): Promise<void> {
       if (sealed.has(batch.seq)) return;
       openSeq = batch.seq;
       await serialized(() => putBatch({ ...batch, meetingId, status: 'open' }, batch.wav)).catch((err: unknown) => {

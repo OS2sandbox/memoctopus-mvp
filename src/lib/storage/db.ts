@@ -104,6 +104,10 @@ export interface StoredRecordingBatch {
   status: 'open' | 'pending' | 'done' | 'lost';
   intervals: VadInterval[];
   totalWavDuration: number;
+  // Where on the timeline the recording was when the open batch was last checkpointed,
+  // speech or not; intervals end at the last speech. Rows written before it existed
+  // have none.
+  recordedUntil?: number;
   segments: TranscriptSegment[] | null;
   attempts: number;
   createdAt: string;

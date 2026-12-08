@@ -5,6 +5,7 @@ import { transcribeBatchesOnServer } from '@/lib/audio/transcribe-batches-client
 import { pickRecordingMimeType } from '@/lib/audio/recording-format';
 import { float32ToWavBlob } from '@/lib/audio/vad-batch';
 import { MIC_VAD_OPTIONS, MAX_UTTERANCE_SAMPLES } from '@/lib/audio/mic-vad';
+import { UtteranceReply } from '@/lib/recording/transcribe-batch';
 import type { TranscriptSegment } from '@/types';
 
 type NoteRecorderState = 'idle' | 'recording' | 'transcribing';
@@ -48,7 +49,7 @@ async function listen(
       try {
         const res = await fetch(`/api/meetings/${noteId}/utterance`, { method: 'POST', body: form, signal });
         if (!res.ok) throw new Error(`utterance route answered ${res.status}`);
-        const { text } = (await res.json()) as { text: string };
+        const { text } = UtteranceReply.parse(await res.json());
         if (!signal.aborted) on.text(text);
       } catch (err) {
         if (signal.aborted) return;
