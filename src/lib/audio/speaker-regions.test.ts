@@ -45,6 +45,35 @@ describe('speakerRegions', () => {
     expect(regions[0]).toEqual({ speaker: 'A', start: 0, end: 20.5 });
   });
 
+  // Reported in review: a turn wholly inside the previous one used to produce regions
+  // that handed the surrounding speaker's audio to it, or overlapped (audio twice).
+  it('absorbs a turn lying wholly inside the previous one', () => {
+    const regions = speakerRegions([turn('A', 0, 10), turn('B', 4, 6), turn('A', 12, 20)], 20);
+    expect(regions).toEqual([{ speaker: 'A', start: 0, end: 20 }]);
+  });
+
+  it('never overlaps regions when several turns sit inside one long turn', () => {
+    const regions = speakerRegions([turn('A', 0, 20), turn('B', 2, 4), turn('C', 5, 7)], 30);
+    expect(regions).toEqual([{ speaker: 'A', start: 0, end: 30 }]);
+  });
+
+  it('always tiles the recording in order, without overlaps or gaps, for random turns', () => {
+    let seed = 7;
+    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    for (let run = 0; run < 200; run++) {
+      const turns = Array.from({ length: 2 + Math.floor(rand() * 15) }, () => {
+        const start = rand() * 100;
+        return turn(['A', 'B', 'C'][Math.floor(rand() * 3)], start, start + rand() * 20);
+      });
+      const regions = speakerRegions(turns, 130);
+      if (regions.length === 0) continue;
+      expect(regions[0].start).toBe(0);
+      expect(regions[regions.length - 1].end).toBe(130);
+      for (const r of regions) expect(r.end).toBeGreaterThan(r.start);
+      for (let i = 1; i < regions.length; i++) expect(regions[i].start).toBe(regions[i - 1].end);
+    }
+  });
+
   it('accepts turns out of order', () => {
     const regions = speakerRegions([turn('B', 12, 20), turn('A', 1, 10)], 30);
     expect(regions.map((r) => r.speaker)).toEqual(['A', 'B']);

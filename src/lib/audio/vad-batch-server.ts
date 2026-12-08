@@ -183,9 +183,14 @@ export async function transcribeWithVadBatches(buffer: Buffer): Promise<Transcri
  * usual, and every batch is labelled with its region's speaker. Raw diarizer labels
  * become 'Taler 1', 'Taler 2', … in order of first appearance, as in assignSpeakers.
  *
- * Returns null when it cannot give a trustworthy answer — no turns, or a batch failed
- * even after its retry (a region would be missing) — so the caller keeps the transcript
- * it already has and merges the turns onto it the old way.
+ * Returns null when it cannot give a trustworthy answer — no turns, a batch failed even
+ * after its retry (a region would be missing), or no text at all — so the caller keeps
+ * the transcript it already has and merges the turns onto it the old way. Never [].
+ *
+ * Cost: the recording is transcribed a second time (the first pass is discarded when
+ * this one is used), so hviske load per meeting roughly doubles — measured at ~12 s of
+ * hviske time per 30 min of speech. It also decodes the whole recording in memory
+ * (~230 MB of Float32 per hour of audio).
  */
 export async function transcribeBySpeaker(
   buffer: Buffer,
@@ -212,5 +217,7 @@ export async function transcribeBySpeaker(
     console.error(`[vad-batch-server] transcribeBySpeaker: ${failedSeconds.toFixed(0)} s failed; keeping the merged transcript`);
     return null;
   }
-  return segments;
+  // Nothing came out (every turn was flicker, or the hallucination filter emptied it
+  // all). An empty transcript is never better than the first pass, so say so.
+  return segments.length > 0 ? segments : null;
 }

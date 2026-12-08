@@ -33,13 +33,22 @@ export function speakerRegions(turns: SpeakerTurn[], duration: number): SpeakerR
   const merged: SpeakerTurn[] = [];
   for (const t of kept) {
     const last = merged[merged.length - 1];
-    if (last && last.speaker === t.speaker) last.end = Math.max(last.end, t.end);
+    // A turn lying wholly inside the previous one (a "ja, præcis" over a long turn) is
+    // absorbed like flicker. Cut at, it would hand the surrounding speaker's audio to
+    // the short turn, or make regions overlap and transcribe the same audio twice.
+    // Skipping it keeps every turn ending after the one before, so the cuts below are
+    // in order.
+    if (last && t.end <= last.end) continue;
+    if (last && last.speaker === t.speaker) last.end = t.end;
     else merged.push({ ...t });
   }
 
-  return merged.map((t, i) => ({
-    speaker: t.speaker,
-    start: i === 0 ? 0 : (merged[i - 1].end + t.start) / 2,
-    end: i === merged.length - 1 ? duration : (t.end + merged[i + 1].start) / 2,
-  }));
+  return merged
+    .map((t, i) => ({
+      speaker: t.speaker,
+      start: i === 0 ? 0 : (merged[i - 1].end + t.start) / 2,
+      end: i === merged.length - 1 ? duration : (t.end + merged[i + 1].start) / 2,
+    }))
+    // Defensive: the skip above already rules out empty or inverted regions.
+    .filter((r) => r.end > r.start);
 }

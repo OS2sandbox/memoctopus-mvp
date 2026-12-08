@@ -197,6 +197,18 @@ describe('transcribeBySpeaker', () => {
     expect(mockDecode).not.toHaveBeenCalled();
   });
 
+  // Reported in review: [] was taken as success by the Teams path and stored an empty
+  // transcript in place of the first pass.
+  it('returns null, never [], when no text comes out', async () => {
+    mockTranscribeRaw.mockResolvedValue({ text: '', latencyMs: 1 });
+    expect(await transcribeBySpeaker(Buffer.from('x'), turns)).toBeNull();
+  });
+
+  it('returns null when every turn is too short to make a region', async () => {
+    const flicker = [{ speaker: 'SPEAKER_00', start: 1, end: 1.2 }, { speaker: 'SPEAKER_01', start: 2, end: 2.1 }];
+    expect(await transcribeBySpeaker(Buffer.from('x'), flicker)).toBeNull();
+  });
+
   it('returns null when a region could not be transcribed even after the retry', async () => {
     mockTranscribeRaw.mockResolvedValueOnce({ text: 'Hej.', latencyMs: 1 }).mockRejectedValue(new Error('hviske down'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
