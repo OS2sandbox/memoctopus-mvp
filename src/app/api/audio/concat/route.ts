@@ -6,8 +6,10 @@ import { concatToMono16kFlac } from '@/lib/audio/concat-server';
 
 // Joins two or more uploaded recordings of one meeting, in form order (repeated
 // `audio` fields), into one 16 kHz mono FLAC. The client then runs its ordinary
-// single-file upload pipeline on the result. Stateless: nothing is stored, and the
-// temp files ffmpeg needs are removed before the response goes out.
+// single-file upload pipeline on the result. Each part's length in seconds on the
+// joined timeline comes back in `X-Audio-Part-Seconds`, comma-separated in form
+// order. Stateless: nothing is stored, and the temp files ffmpeg needs are removed
+// before the response goes out.
 export const POST = withHandler('audio/concat', async (req: NextRequest) => {
   const session = await auth.api.getSession({ headers: await headers() });
   if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -25,10 +27,14 @@ export const POST = withHandler('audio/concat', async (req: NextRequest) => {
   }
 
   const buffers = await Promise.all(files.map(async (file) => Buffer.from(await file.arrayBuffer())));
-  const flac = await concatToMono16kFlac(buffers);
+  const { flac, partSeconds } = await concatToMono16kFlac(buffers);
 
   return new NextResponse(new Uint8Array(flac), {
     status: 200,
-    headers: { 'Content-Type': 'audio/flac', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'audio/flac',
+      'Cache-Control': 'no-store',
+      'X-Audio-Part-Seconds': partSeconds.join(','),
+    },
   });
 });

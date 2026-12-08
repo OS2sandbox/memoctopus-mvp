@@ -22,16 +22,35 @@ function tone(seconds: number): Buffer {
   return encodeMono16kWav(samples);
 }
 
+// An AAC stream: its decoded length is not what its duration says, because the
+// encoder adds priming samples.
+function aacTone(seconds: number): Buffer {
+  const out = spawnSync('ffmpeg', [
+    '-loglevel', 'error', '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=44100:duration=${seconds}`,
+    '-ac', '2', '-c:a', 'aac', '-f', 'adts', 'pipe:1',
+  ]);
+  return out.stdout;
+}
+
 describe.skipIf(!hasFfmpeg)('concatToMono16kFlac', () => {
   it('joins two WAVs into one FLAC as long as both together and leaves no temp dir', async () => {
     const before = await concatTempDirs();
 
-    const flac = await concatToMono16kFlac([tone(0.5), tone(0.25)]);
+    const { flac, partSeconds } = await concatToMono16kFlac([tone(0.5), tone(0.25)]);
 
     expect(flac.subarray(0, 4).toString('ascii')).toBe('fLaC');
     const samples = await decodeToMono16k(flac);
     expect(samples.length / 16_000).toBeCloseTo(0.75, 2);
+    expect(partSeconds).toEqual([0.5, 0.25]);
     expect(await concatTempDirs()).toEqual(before);
+  });
+
+  it('reports part lengths that add up to the joined file exactly, whatever the input format', async () => {
+    const { flac, partSeconds } = await concatToMono16kFlac([aacTone(0.5), tone(0.25)]);
+
+    const samples = await decodeToMono16k(flac);
+    expect(partSeconds[0] * 16_000 + partSeconds[1] * 16_000).toBe(samples.length);
+    expect(partSeconds[1]).toBe(0.25);
   });
 
   it('removes the temp dir when ffmpeg cannot read an input', async () => {

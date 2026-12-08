@@ -36,6 +36,7 @@ export async function createMeeting(data: {
   kind?: MeetingKind;
   // Set by the upload flow; see StoredMeeting.
   deleteOriginalReminder?: boolean;
+  audioParts?: StoredMeeting['audioParts'];
 }): Promise<StoredMeeting> {
   const db = await getDB();
   const now = new Date().toISOString();
@@ -58,6 +59,7 @@ export async function createMeeting(data: {
   if (data.graphManaged !== undefined) meeting.graphManaged = data.graphManaged;
   if (data.kind !== undefined) meeting.kind = data.kind;
   if (data.deleteOriginalReminder !== undefined) meeting.deleteOriginalReminder = data.deleteOriginalReminder;
+  if (data.audioParts !== undefined) meeting.audioParts = data.audioParts;
   await db.put('meetings', meeting);
   return meeting;
 }

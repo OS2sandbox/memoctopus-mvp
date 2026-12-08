@@ -33,6 +33,10 @@ export interface StoredMeeting {
   // True on a meeting made from uploaded files, whose originals are still on the
   // user's device, until the user dismisses the reminder in Gennemgang to delete them.
   deleteOriginalReminder?: boolean;
+  // Set on a meeting made from several uploaded files, which were joined into one
+  // recording: each file's name and where it starts, in seconds, on the joined
+  // recording's timeline (the first at 0). Gennemgang marks each file's start.
+  audioParts?: { name: string; start: number }[];
 }
 
 export interface StoredTranscript {

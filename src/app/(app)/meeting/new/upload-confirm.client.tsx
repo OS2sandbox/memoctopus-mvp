@@ -2,9 +2,11 @@
 
 import { useState, useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
+import { z } from 'zod';
 import { transcribeBatchesOnServer } from '@/lib/audio/transcribe-batches-client';
 import { startDiarization, finishDiarization } from '@/lib/audio/diarize-client';
 import { createMeeting, saveAudio, saveTranscript, updateMeeting, deleteMeeting } from '@/lib/storage';
+import type { StoredMeeting } from '@/lib/storage/db';
 import type { TranscriptSegment } from '@/types';
 import { isDefaultSpeakerLabel } from '@/lib/audio/speaker-labels';
 
@@ -29,18 +31,30 @@ function baseName(file: File): string {
 /**
  * Joins several recordings of one meeting, in the order given, into one FLAC on
  * the server, so the rest of the upload pipeline (and its single diarization
- * pass) sees one recording.
+ * pass) sees one recording. Also returns where each file starts on the joined
+ * recording, from the part lengths the server measured on what it joined.
  */
-async function joinInOrder(files: File[]): Promise<File> {
+async function joinInOrder(files: File[]): Promise<{ file: File; parts: NonNullable<StoredMeeting['audioParts']> }> {
   const form = new FormData();
   for (const f of files) form.append('audio', f);
   const res = await fetch('/api/audio/concat', { method: 'POST', body: form });
   if (!res.ok) throw new Error(`POST /api/audio/concat answered ${res.status}`);
+  const header = res.headers.get('X-Audio-Part-Seconds') ?? '';
+  const seconds = z.array(z.number().finite().nonnegative()).length(files.length)
+    .safeParse(header.split(',').map(Number));
+  if (!seconds.success) throw new Error(`POST /api/audio/concat sent unusable part lengths: "${header}"`);
+  let start = 0;
+  const parts = files.map((f, i) => {
+    const part = { name: f.name, start };
+    start += seconds.data[i];
+    return part;
+  });
   const blob = await res.blob();
-  return new File([blob], `${baseName(files[0])}.flac`, {
+  const file = new File([blob], `${baseName(files[0])}.flac`, {
     type: 'audio/flac',
     lastModified: files[0].lastModified,
   });
+  return { file, parts };
 }
 
 interface Props {
@@ -106,9 +120,10 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
     async function run() {
       try {
         let file = files[0];
+        let audioParts: StoredMeeting['audioParts'];
         if (several) {
           try {
-            file = await joinInOrder(files);
+            ({ file, parts: audioParts } = await joinInOrder(files));
           } catch (err) {
             console.error('[upload-confirm] joining the files failed:', err);
             throw new Error('Lydfilerne kunne ikke samles. Prøv igen, eller upload filerne én ad gangen.');
@@ -132,6 +147,7 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
           status: 'processing',
           recordedAt,
           deleteOriginalReminder: true,
+          audioParts,
         });
         if (!liveRef.current) return;
         const id = meeting.id;

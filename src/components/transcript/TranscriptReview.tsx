@@ -13,7 +13,8 @@ import { isDefaultSpeakerLabel, nextAvailableSpeakerLabel } from '@/lib/audio/sp
 import type { MinutesContent, Skabelon } from '@/types';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { useCopyToClipboard } from '@/lib/use-copy';
-import { transcriptToText } from '@/lib/transcript-text';
+import { transcriptToText, partBreaks, type PartBreak } from '@/lib/transcript-text';
+import type { StoredMeeting } from '@/lib/storage/db';
 import { formatDate } from '@/lib/utils';
 import { SaveStatus, type SaveState } from '@/components/layout/SaveStatus';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
@@ -179,6 +180,19 @@ function SkabelonSelect({
           })}
         </div>
       )}
+    </div>
+  );
+}
+
+// Marks where an uploaded file begins in a meeting joined from several files.
+function PartDivider({ part }: { part: PartBreak }) {
+  return (
+    <div style={{
+      display: 'flex', alignItems: 'center', gap: 12, padding: '18px 0 8px',
+      fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)', letterSpacing: 0.4,
+    }}>
+      <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>del {part.number} · {part.name}</span>
+      <span aria-hidden style={{ flex: 1, minWidth: 24, borderTop: '1px solid var(--line-2)' }} />
     </div>
   );
 }
@@ -450,15 +464,20 @@ export function TranscriptReview({
   // An uploaded meeting's original file is still on the user's device; the
   // reminder to delete it sits on the player until dismissed for this meeting.
   const [deleteOriginalReminder, setDeleteOriginalReminder] = useState(false);
+  // The files a joined upload was made from, to mark where each begins.
+  const [audioParts, setAudioParts] = useState<StoredMeeting['audioParts']>();
   useEffect(() => {
     let live = true;
     getMeeting(meetingId).then((m) => {
-      if (live) setDeleteOriginalReminder(!!m?.deleteOriginalReminder);
+      if (!live) return;
+      setDeleteOriginalReminder(!!m?.deleteOriginalReminder);
+      setAudioParts(m?.audioParts);
     }).catch((err) => {
-      console.error('[transcript] loading the delete-original reminder failed:', err);
+      console.error('[transcript] loading the meeting failed:', err);
     });
     return () => { live = false; };
   }, [meetingId]);
+  const breaks = useMemo(() => partBreaks(displaySegments, audioParts), [displaySegments, audioParts]);
   function dismissDeleteOriginalReminder() {
     setDeleteOriginalReminder(false);
     updateMeeting(meetingId, { deleteOriginalReminder: false }).catch((err) => {
@@ -1133,15 +1152,17 @@ export function TranscriptReview({
             </span>
             <button
               type="button"
-              onClick={() => void transcriptCopy.copy(transcriptToText(displaySegments))}
+              onClick={() => void transcriptCopy.copy(transcriptToText(displaySegments, audioParts))}
               disabled={segments.length === 0}
               aria-label="kopiér transskription"
               title="kopiér transskription"
-              className="p-1.5 rounded text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--bg-2)] transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              style={{ fontFamily: 'var(--mono)', fontSize: 11.5, letterSpacing: 0.4 }}
+              className="inline-flex items-center gap-1.5 min-h-8 px-2.5 py-1.5 rounded text-[var(--muted)] hover:text-[var(--ink)] hover:bg-[var(--bg-2)] transition-colors duration-150 motion-reduce:transition-none disabled:opacity-40 disabled:pointer-events-none"
             >
               {transcriptCopy.copied
-                ? <CheckIcon size={15} style={{ color: 'var(--accent)' }} />
-                : <CopyIcon size={15} />}
+                ? <CheckIcon size={18} style={{ color: 'var(--accent)' }} />
+                : <CopyIcon size={18} />}
+              <span>kopiér</span>
             </button>
           </div>
 
@@ -1269,11 +1290,14 @@ export function TranscriptReview({
                       {chSegs.map(({ seg, idx }, i) => {
                         const isCurrentMatch = matchIndex >= 0 && matches[matchIndex] === idx;
                         const isAnyMatch = search.trim() && matches.includes(idx);
-                        // Runs are per chapter: the first line under a chapter
-                        // heading always names its speaker, even mid-run.
-                        const continuesSpeaker = i > 0 && chSegs[i - 1].seg.speaker === seg.speaker;
+                        // Runs are per chapter and per uploaded file: the first line
+                        // under a chapter heading or a file divider always names its
+                        // speaker, even mid-run.
+                        const continuesSpeaker = i > 0 && !breaks.has(idx) && chSegs[i - 1].seg.speaker === seg.speaker;
                         return (
-                        <div key={idx} ref={(el) => { segmentRefs.current[idx] = el; }} style={{
+                        <React.Fragment key={idx}>
+                        {breaks.get(idx)?.map((part) => <PartDivider key={part.number} part={part} />)}
+                        <div ref={(el) => { segmentRefs.current[idx] = el; }} style={{
                           borderRadius: 'var(--radius)',
                           background: isCurrentMatch
                             ? 'var(--accent-wash)'
@@ -1294,6 +1318,7 @@ export function TranscriptReview({
                             continuesSpeaker={continuesSpeaker}
                           />
                         </div>
+                        </React.Fragment>
                         );
                       })}
                     </div>
@@ -1310,7 +1335,9 @@ export function TranscriptReview({
                   </p>
                 ) : (
                   displaySegments.map((seg, i) => (
-                    <div key={i} ref={(el) => { segmentRefs.current[i] = el; }}>
+                    <React.Fragment key={i}>
+                    {breaks.get(i)?.map((part) => <PartDivider key={part.number} part={part} />)}
+                    <div ref={(el) => { segmentRefs.current[i] = el; }}>
                       <SpeakerRow
                         segment={seg}
                         index={i}
@@ -1322,9 +1349,10 @@ export function TranscriptReview({
                         hasPii={piiSegmentIndices.has(i)}
                         isHighlighted={highlightedSegment === i}
                         diarizing={diarizing}
-                        continuesSpeaker={i > 0 && displaySegments[i - 1].speaker === seg.speaker}
+                        continuesSpeaker={i > 0 && !breaks.has(i) && displaySegments[i - 1].speaker === seg.speaker}
                       />
                     </div>
+                    </React.Fragment>
                   ))
                 )}
               </div>

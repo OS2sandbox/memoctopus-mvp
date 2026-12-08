@@ -175,6 +175,12 @@ describe('createMeeting', () => {
     expect(await getMeeting(m.id)).toMatchObject({ deleteOriginalReminder: true });
   });
 
+  it('persists the parts of a meeting joined from several files', async () => {
+    const audioParts = [{ name: 'a.mp3', start: 0 }, { name: 'b.mp3', start: 61.5 }];
+    const m = await createMeeting({ title: 'Upload', audioParts });
+    expect((await getMeeting(m.id))?.audioParts).toEqual(audioParts);
+  });
+
   it('defaults participants to an empty array', async () => {
     const m = await createMeeting({ title: 'Test' });
     expect(m.participants).toEqual([]);

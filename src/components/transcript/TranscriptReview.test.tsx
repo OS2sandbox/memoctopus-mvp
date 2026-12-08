@@ -674,6 +674,13 @@ describe('TranscriptReview', () => {
       expect(await screen.findByText('kopieret')).toHaveAttribute('role', 'status');
     });
 
+    it('shows a visible label beside a larger icon', () => {
+      setup();
+      const button = screen.getByRole('button', { name: 'kopiér transskription' });
+      expect(within(button).getByText('kopiér')).toBeVisible();
+      expect(button.querySelector('svg')).toHaveAttribute('width', '18');
+    });
+
     it('names the icon button on hover too', () => {
       setup();
       expect(screen.getByRole('button', { name: 'kopiér transskription' })).toHaveAttribute('title', 'kopiér transskription');
@@ -691,6 +698,81 @@ describe('TranscriptReview', () => {
     it('disables the copy button when segments are empty', () => {
       setup({ initialSegments: [] });
       expect(screen.getByRole('button', { name: 'kopiér transskription' })).toBeDisabled();
+    });
+  });
+
+  // ── A meeting joined from several uploaded files ──────────────────────────
+
+  describe('several uploaded files', () => {
+    // Taler 1 talks across the boundary between the two files, at 6 s.
+    const SEGMENTS: TranscriptSegment[] = [
+      { speaker: 'Taler 1', start: 0, end: 5, text: 'Hej alle' },
+      { speaker: 'Taler 1', start: 6, end: 12, text: 'Vi fortsætter' },
+      { speaker: 'Taler 2', start: 13, end: 20, text: 'Tak for det' },
+    ];
+    const TWO_PARTS = [{ name: 'formøde.m4a', start: 0 }, { name: 'møde - 893.mp3', start: 5.5 }];
+
+    async function storeParts(audioParts?: { name: string; start: number }[]) {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue({ id: 'meeting-abc', ...(audioParts && { audioParts }) } as never);
+    }
+
+    afterEach(async () => {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+    });
+
+    it('marks where the second file begins and names the speaker again after it', async () => {
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      const before = screen.getByTestId('speaker-row-0');
+      const after = screen.getByTestId('speaker-row-1');
+      expect(before.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(divider.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(after).toHaveAttribute('data-continues', 'false');
+      expect(screen.queryByText(/^del 1/)).toBeNull();
+    });
+
+    it('marks it inside an open chapter too', async () => {
+      await storeParts(TWO_PARTS);
+      setup({
+        initialSegments: SEGMENTS,
+        initialChapters: [{ id: 'ch-1', title: 'Alt', summary: 'Alt', startTime: 0, endTime: 20, segmentIndices: [0, 1, 2] }],
+      });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      expect(divider.compareDocumentPosition(screen.getByTestId('speaker-row-1')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'false');
+    });
+
+    it('shows no divider for a meeting from one file', async () => {
+      await storeParts();
+      setup({ initialSegments: SEGMENTS });
+
+      await waitFor(async () => {
+        const { getMeeting } = await import('@/lib/storage');
+        expect(getMeeting).toHaveBeenCalled();
+      });
+      expect(screen.queryByText(/^del \d/)).toBeNull();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'true');
+    });
+
+    it('copies the divider with the transcript', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, writable: true, configurable: true });
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+      await screen.findByText('del 2 · møde - 893.mp3');
+
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(
+          'Taler 1: Hej alle\n\n– Del 2 · møde - 893.mp3 –\n\nTaler 1: Vi fortsætter\n\nTaler 2: Tak for det',
+        );
+      });
     });
   });
 

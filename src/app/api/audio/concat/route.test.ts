@@ -56,13 +56,14 @@ describe('POST /api/audio/concat', () => {
     expect(mockConcat).not.toHaveBeenCalled();
   });
 
-  it('joins the files in form order and answers with the FLAC', async () => {
-    mockConcat.mockResolvedValueOnce(Buffer.from('fLaC-joined'));
+  it('joins the files in form order and answers with the FLAC and each part\'s length', async () => {
+    mockConcat.mockResolvedValueOnce({ flac: Buffer.from('fLaC-joined'), partSeconds: [1.5, 0.25, 62.0625] });
 
     const res = await POST(makeRequest(['first', 'second', 'third']));
 
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('audio/flac');
+    expect(res.headers.get('X-Audio-Part-Seconds')).toBe('1.5,0.25,62.0625');
     expect(Buffer.from(await res.arrayBuffer()).toString()).toBe('fLaC-joined');
     const [buffers] = mockConcat.mock.calls[0] as [Buffer[]];
     expect(buffers.map((b) => b.toString())).toEqual(['first', 'second', 'third']);

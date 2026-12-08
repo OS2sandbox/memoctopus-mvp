@@ -854,7 +854,10 @@ describe('UploadConfirmScreen — several files', () => {
 
   beforeEach(() => {
     mockFetch.mockReset();
-    mockFetch.mockResolvedValue({ ok: true, status: 200, blob: async () => joined });
+    mockFetch.mockResolvedValue({
+      ok: true, status: 200, blob: async () => joined,
+      headers: new Headers({ 'X-Audio-Part-Seconds': '12.5,30.25,7' }),
+    });
     vi.stubGlobal('fetch', mockFetch);
   });
 
@@ -886,6 +889,38 @@ describe('UploadConfirmScreen — several files', () => {
     expect(screen.getByText('transskription færdig')).toBeInTheDocument();
   });
 
+  it('stores where each file starts on the joined recording', async () => {
+    await act(async () => {
+      render(<UploadConfirmScreen files={abc()} onCancel={vi.fn()} />);
+    });
+
+    expect(mockCreateMeeting).toHaveBeenCalledWith(expect.objectContaining({
+      audioParts: [
+        { name: 'c.mp3', start: 0 },
+        { name: 'a.mp3', start: 12.5 },
+        { name: 'b.mp3', start: 42.75 },
+      ],
+    }));
+  });
+
+  it.each([
+    ['no part lengths', undefined],
+    ['one length too few', '12.5,30.25'],
+    ['a length that is not a number', '12.5,abc,7'],
+  ])('fails the join when the server sends %s', async (_label, header) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockFetch.mockResolvedValue({
+      ok: true, status: 200, blob: async () => joined,
+      headers: new Headers(header === undefined ? {} : { 'X-Audio-Part-Seconds': header }),
+    });
+    await act(async () => {
+      render(<UploadConfirmScreen files={abc()} onCancel={vi.fn()} />);
+    });
+
+    expect(screen.getByText(/lydfilerne kunne ikke samles/i)).toBeInTheDocument();
+    expect(mockCreateMeeting).not.toHaveBeenCalled();
+  });
+
   it('names the meeting after the first file when no title is typed', async () => {
     await act(async () => {
       render(<UploadConfirmScreen files={abc()} onCancel={vi.fn()} />);
@@ -915,6 +950,7 @@ describe('UploadConfirmScreen — several files', () => {
 
     expect(mockFetch).not.toHaveBeenCalled();
     expect(mockTranscribeBatchesOnServer.mock.calls[0][1]).toBe(file);
+    expect(mockCreateMeeting.mock.calls[0][0].audioParts).toBeUndefined();
   });
 });
 
