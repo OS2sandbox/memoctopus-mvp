@@ -136,12 +136,18 @@ dictation, started from the dashboard (shortcut N). A note is a `StoredMeeting` 
 `kind: 'note'` whose text is its transcript's `rawText`; it skips PII, speakers and the
 referat, is listed under Arkiv's "Noter" tab, and every meeting list filters it out.
 The audio is held in memory and never stored. While dictating, utterances go through
-the same VAD and `/utterance` route as meeting captions and show as a draft; on stop
-`transcribe-batches` produces the final text, which replaces the draft.
+the same VAD (`src/lib/audio/mic-vad.ts`) and `/utterance` route as meeting captions:
+the utterance in progress rolls in as interim text, finished ones show as a draft, and
+on stop `transcribe-batches` produces the final text, which replaces the draft. A note
+has an editable title and markdown formatting (heading, bold, italic, list), which the
+export route renders in Word and PDF.
 
 **Upload**: several files can be uploaded in a chosen order; `POST /api/audio/concat`
 (`src/lib/audio/concat-server.ts`) joins them with ffmpeg into one 16 kHz mono FLAC in a
 temp dir, and the single-file pipeline runs on that, so diarization stays one pass.
+Each file is decoded to 16 kHz PCM before joining, so the route can report every part's
+exact length (`X-Audio-Part-Seconds`); the meeting keeps them as `audioParts`, and
+Gennemgang and the copied transcript mark where each file after the first begins.
 A meeting made from an upload carries `deleteOriginalReminder`, and Gennemgang reminds
 the user, by the player, to delete the original file from their device.
 
