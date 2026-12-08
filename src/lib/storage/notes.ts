@@ -6,9 +6,13 @@ import { getTranscript, saveTranscript } from './transcripts';
 // whose whole text is its transcript record's rawText. It never has audio, speakers
 // or a referat, so it is born 'done'.
 
+// A note is named after the day it was made until the user names it.
+function dateTitle(day: Date): string {
+  return `Note · ${new Intl.DateTimeFormat('da', { day: 'numeric', month: 'long' }).format(day)}`;
+}
+
 export async function createNote(): Promise<StoredMeeting> {
-  const date = new Intl.DateTimeFormat('da', { day: 'numeric', month: 'long' }).format(new Date());
-  const note = await createMeeting({ title: `Note · ${date}`, kind: 'note', status: 'done', source: 'local' });
+  const note = await createMeeting({ title: dateTitle(new Date()), kind: 'note', status: 'done', source: 'local' });
   await saveTranscript(note.id, { rawText: '', segments: [], chapters: [], piiReplacements: [] });
   return note;
 }
@@ -63,4 +67,20 @@ export async function appendNoteText(id: string, addition: string): Promise<stri
     if (!added) return current;
     return kept ? `${kept}\n\n${added}` : added;
   });
+}
+
+// Resolves with the title stored: an empty one falls back to the note's date title.
+// One transaction, so a text save landing meanwhile keeps its own write to the record.
+export async function saveNoteTitle(id: string, title: string): Promise<string | null> {
+  const db = await getDB();
+  const tx = db.transaction('meetings', 'readwrite');
+  const meeting = await tx.store.get(id);
+  if (meeting?.kind !== 'note') {
+    await tx.done;
+    return null;
+  }
+  const stored = title.trim() || dateTitle(new Date(meeting.createdAt));
+  await tx.store.put({ ...meeting, title: stored, updatedAt: new Date().toISOString() });
+  await tx.done;
+  return stored;
 }

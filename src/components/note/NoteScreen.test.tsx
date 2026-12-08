@@ -2,8 +2,10 @@
 import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { Provider as TooltipProvider } from '@radix-ui/react-tooltip';
 import { setStorageUserId } from '@/lib/storage/scope';
-import { createNote, getNote, listNotes, saveNoteText } from '@/lib/storage/notes';
+import { createNote, getNote, listNotes, saveNoteText, saveNoteTitle } from '@/lib/storage/notes';
 
 const push = vi.fn();
 const replace = vi.fn();
@@ -61,6 +63,7 @@ beforeEach(() => {
   Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -72,12 +75,20 @@ async function noteWith(text: string) {
 }
 
 const textField = () => screen.getByRole('textbox', { name: 'Notens tekst' }) as HTMLTextAreaElement;
+const titleField = () => screen.getByRole('textbox', { name: 'Notens titel' }) as HTMLInputElement;
+
+// Answers each utterance request with the next reply, and the batch pass with `final`.
+function utterances(replies: string[], final: string) {
+  fetchMock.mockImplementation(async (url: string) => (url.endsWith('/utterance')
+    ? { ok: true, status: 200, json: async () => ({ text: replies.shift() }) }
+    : transcribed(final)));
+}
 
 describe('NoteScreen', () => {
   it('starts recording at once with autostart, and shows and saves the text when stopped', async () => {
     const id = await noteWith('');
     fetchMock.mockResolvedValue(transcribed('Hej verden'));
-    render(<NoteScreen noteId={id} autostart />);
+    render(<NoteScreen noteId={id} autostart />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'stop' }));
 
@@ -92,7 +103,7 @@ describe('NoteScreen', () => {
     fetchMock.mockImplementation(async (url: string) => (url.endsWith('/utterance')
       ? { ok: true, status: 200, json: async () => ({ text: 'andet afsnit' }) }
       : transcribed('Andet afsnit.')));
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'fortsæt noten' }));
     await waitFor(() => expect(vad.start).toHaveBeenCalled());
@@ -115,7 +126,7 @@ describe('NoteScreen', () => {
     vi.mocked(MicVAD.new).mockRejectedValueOnce(new Error('no wasm'));
     const id = await noteWith('');
     fetchMock.mockResolvedValue(transcribed('Hej verden'));
-    render(<NoteScreen noteId={id} autostart />);
+    render(<NoteScreen noteId={id} autostart />, { wrapper: TooltipProvider });
 
     expect(await screen.findByText(/optager uden live-tekst/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'stop' }));
@@ -126,7 +137,7 @@ describe('NoteScreen', () => {
 
   it('does not record until asked without autostart', async () => {
     const id = await noteWith('');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     await screen.findByRole('button', { name: 'optag' });
     expect(getUserMedia).not.toHaveBeenCalled();
@@ -135,7 +146,7 @@ describe('NoteScreen', () => {
   it('appends a continued recording as a new paragraph', async () => {
     const id = await noteWith('Første afsnit');
     fetchMock.mockResolvedValue(transcribed('Andet afsnit'));
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'fortsæt noten' }));
     fireEvent.click(await screen.findByRole('button', { name: 'stop' }));
@@ -146,7 +157,7 @@ describe('NoteScreen', () => {
 
   it('saves what the user types', async () => {
     const id = await noteWith('Hej');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     await waitFor(() => expect(textField().value).toBe('Hej'));
     fireEvent.change(textField(), { target: { value: 'Hej igen' } });
@@ -158,7 +169,7 @@ describe('NoteScreen', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, writable: true, value: { writeText } });
     const id = await noteWith('Hej verden');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     await waitFor(() => expect(textField().value).toBe('Hej verden'));
     fireEvent.click(screen.getByRole('button', { name: 'kopiér' }));
@@ -167,22 +178,156 @@ describe('NoteScreen', () => {
     expect(await screen.findByText('kopieret')).toBeTruthy();
   });
 
-  it('labels its icon buttons with a hover title', async () => {
-    const id = await noteWith('Hej');
-    render(<NoteScreen noteId={id} autostart={false} />);
+  it.each(['overskrift', 'fed', 'kursiv', 'punktopstilling', 'kopiér', 'hent som Word', 'hent som PDF', 'slet noten'])(
+    'explains the %s button in a tooltip on hover',
+    async (name) => {
+      const id = await noteWith('Hej');
+      render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
-    for (const name of ['kopiér', 'download Word', 'download PDF', 'slet noten']) {
-      expect((await screen.findByRole('button', { name })).getAttribute('title')).toBe(name);
+      await userEvent.hover(await screen.findByRole('button', { name }));
+
+      expect((await screen.findByRole('tooltip')).textContent).toMatch(new RegExp(`^${name}`));
+    },
+  );
+
+  it('shows the tooltip, with the shortcut, on keyboard focus', async () => {
+    const id = await noteWith('Hej');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    const bold = await screen.findByRole('button', { name: 'fed' });
+    await act(async () => {
+      fireEvent.focus(bold);
+    });
+
+    expect((await screen.findByRole('tooltip')).textContent).toBe('fedCtrl+B');
+  });
+
+  // jsdom applies no stylesheet, so this pins where the ring is declared.
+  it('draws the focus ring around the whole note box, not the text area', async () => {
+    const id = await noteWith('Hej');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(textField().value).toBe('Hej'));
+    expect(textField().style.outline).toBe('none');
+    const box = textField().parentElement!;
+    expect(box.contains(screen.getByRole('button', { name: 'fed' }))).toBe(true);
+    expect(box.className).toContain('focus-within:border-[var(--accent)]');
+  });
+
+  it('saves an edited title on Enter and exports under it', async () => {
+    downloadExport.mockResolvedValue(undefined);
+    const id = await noteWith('Hej');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(textField().value).toBe('Hej'));
+    fireEvent.change(titleField(), { target: { value: 'Indkøb' } });
+    fireEvent.keyDown(titleField(), { key: 'Enter' });
+    fireEvent.blur(titleField());
+
+    await waitFor(async () => expect((await getNote(id))?.note.title).toBe('Indkøb'));
+    fireEvent.click(screen.getByRole('button', { name: 'hent som PDF' }));
+    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith(expect.objectContaining({ title: 'Indkøb' })));
+  });
+
+  it('falls back to the date title when the title is emptied', async () => {
+    const id = await noteWith('Hej');
+    const dated = (await getNote(id))!.note.title;
+    await saveNoteTitle(id, 'Indkøb');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(titleField().value).toBe('Indkøb'));
+    fireEvent.change(titleField(), { target: { value: '  ' } });
+    fireEvent.blur(titleField());
+
+    await waitFor(() => expect(titleField().value).toBe(dated));
+    expect((await getNote(id))?.note.title).toBe(dated);
+  });
+
+  it.each([
+    { tool: 'fed', before: 'Hej verden', selection: [4, 10], after: 'Hej **verden**', selected: [6, 12] },
+    { tool: 'fed', before: 'Hej **verden**', selection: [6, 12], after: 'Hej verden', selected: [4, 10] },
+    { tool: 'kursiv', before: 'Hej verden', selection: [4, 10], after: 'Hej *verden*', selected: [5, 11] },
+    { tool: 'kursiv', before: 'Hej ***verden***', selection: [7, 13], after: 'Hej **verden**', selected: [6, 12] },
+    { tool: 'fed', before: 'Hej ', selection: [4, 4], after: 'Hej ****', selected: [6, 6] },
+    { tool: 'overskrift', before: 'Første\nAndet', selection: [9, 9], after: 'Første\n# Andet', selected: [11, 11] },
+    { tool: 'overskrift', before: '## Første', selection: [5, 5], after: 'Første', selected: [2, 2] },
+    { tool: 'punktopstilling', before: 'Første\nAndet', selection: [0, 12], after: '- Første\n- Andet', selected: [0, 16] },
+    { tool: 'punktopstilling', before: 'Første\nAndet', selection: [0, 7], after: '- Første\nAndet', selected: [0, 9] },
+    { tool: 'punktopstilling', before: '- Første\nAndet\nTredje', selection: [0, 15], after: '- Første\n- Andet\nTredje', selected: [0, 17] },
+  ])('$tool turns $before with $selection selected into $after', async ({ tool, before, selection, after, selected }) => {
+    const id = await noteWith(before);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(textField().value).toBe(before));
+    textField().setSelectionRange(selection[0], selection[1]);
+    fireEvent.click(screen.getByRole('button', { name: tool }));
+
+    await waitFor(() => expect(textField().value).toBe(after));
+    expect([textField().selectionStart, textField().selectionEnd]).toEqual(selected);
+    expect(document.activeElement).toBe(textField());
+    await waitFor(async () => expect((await getNote(id))?.text).toBe(after));
+  });
+
+  it.each([
+    { keys: { key: 'b', ctrlKey: true }, after: 'Hej **verden**' },
+    { keys: { key: 'b', metaKey: true }, after: 'Hej **verden**' },
+    { keys: { key: 'i', ctrlKey: true }, after: 'Hej *verden*' },
+    { keys: { key: 'I', metaKey: true }, after: 'Hej *verden*' },
+  ])('formats the selection on $keys', async ({ keys, after }) => {
+    const id = await noteWith('Hej verden');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(textField().value).toBe('Hej verden'));
+    textField().setSelectionRange(4, 10);
+    fireEvent.keyDown(textField(), keys);
+
+    await waitFor(() => expect(textField().value).toBe(after));
+  });
+
+  it('leaves the text alone on a shortcut with Shift held', async () => {
+    const id = await noteWith('Hej verden');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    await waitFor(() => expect(textField().value).toBe('Hej verden'));
+    textField().setSelectionRange(4, 10);
+    fireEvent.keyDown(textField(), { key: 'B', ctrlKey: true, shiftKey: true });
+
+    expect(textField().value).toBe('Hej verden');
+  });
+
+  it('rolls the words being spoken in after the draft, with the formatting tools off', async () => {
+    const id = await noteWith('Første afsnit');
+    utterances(['andet afsnit', 'og tredje'], 'Andet afsnit og tredje.');
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
+
+    fireEvent.click(await screen.findByRole('button', { name: 'fortsæt noten' }));
+    await waitFor(() => expect(vad.start).toHaveBeenCalled());
+    // The interim caption ticks on an interval; waitFor polls on real ones, so it is faked only now.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const options = vi.mocked(MicVAD.new).mock.calls.at(-1)![0]!;
+    await act(async () => {
+      await options.onSpeechEnd!(new Float32Array(16_000));
+    });
+    await act(async () => {
+      await options.onSpeechStart!();
+      await options.onFrameProcessed!({ isSpeech: 1, notSpeech: 0 }, new Float32Array(512));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(1500));
+
+    const spoken = screen.getByText('og tredje');
+    expect(spoken.closest('p')!.textContent).toBe('kladdeandet afsnit og tredje');
+    for (const name of ['overskrift', 'fed', 'kursiv', 'punktopstilling']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled();
     }
   });
 
   it.each([
-    { label: 'download Word', format: 'docx', filename: 'note.docx' },
-    { label: 'download PDF', format: 'pdf', filename: 'note.pdf' },
+    { label: 'hent som Word', format: 'docx', filename: 'note.docx' },
+    { label: 'hent som PDF', format: 'pdf', filename: 'note.pdf' },
   ])('exports the text through $label', async ({ label, format, filename }) => {
     downloadExport.mockResolvedValue(undefined);
     const id = await noteWith('Hej verden');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     await waitFor(() => expect(textField().value).toBe('Hej verden'));
     fireEvent.click(screen.getByRole('button', { name: label }));
@@ -194,7 +339,7 @@ describe('NoteScreen', () => {
 
   it('creates a new note and opens it recording', async () => {
     const id = await noteWith('Hej');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'ny note' }));
 
@@ -206,7 +351,7 @@ describe('NoteScreen', () => {
   it('deletes the note after confirmation', async () => {
     vi.stubGlobal('confirm', vi.fn(() => true));
     const id = await noteWith('Hej');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'slet noten' }));
 
@@ -217,7 +362,7 @@ describe('NoteScreen', () => {
   it('keeps the note when the deletion is not confirmed', async () => {
     vi.stubGlobal('confirm', vi.fn(() => false));
     const id = await noteWith('Hej');
-    render(<NoteScreen noteId={id} autostart={false} />);
+    render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     fireEvent.click(await screen.findByRole('button', { name: 'slet noten' }));
 
@@ -227,7 +372,7 @@ describe('NoteScreen', () => {
   });
 
   it('says so when the note does not exist', async () => {
-    render(<NoteScreen noteId="findes-ikke" autostart />);
+    render(<NoteScreen noteId="findes-ikke" autostart />, { wrapper: TooltipProvider });
 
     expect(await screen.findByText(/Noten findes ikke/)).toBeTruthy();
     expect(getUserMedia).not.toHaveBeenCalled();

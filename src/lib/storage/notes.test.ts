@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { setStorageUserId } from './scope';
 import { createMeeting, getMeeting } from './meetings';
 import { getTranscript } from './transcripts';
-import { createNote, getNote, listNotes, saveNoteText, appendNoteText } from './notes';
+import { createNote, getNote, listNotes, saveNoteText, saveNoteTitle, appendNoteText } from './notes';
 
 // Each test runs against its own user's database, so nothing leaks between tests.
 beforeEach(() => {
@@ -36,6 +36,29 @@ describe('saveNoteText', () => {
     await saveNoteText(note.id, 'første');
     await saveNoteText(note.id, 'anden');
     expect((await getNote(note.id))?.text).toBe('anden');
+  });
+});
+
+describe('saveNoteTitle', () => {
+  it.each([
+    { title: '  Indkøb  ', stored: 'Indkøb' },
+    { title: ' ', stored: 'Note · 3. marts' },
+  ])('stores $title as $stored', async ({ title, stored }) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-03T10:00:00.000Z'));
+    const note = await createNote();
+    await saveNoteTitle(note.id, 'Andet navn');
+    vi.setSystemTime(new Date('2026-04-01T10:00:00.000Z'));
+
+    expect(await saveNoteTitle(note.id, title)).toBe(stored);
+    expect((await getNote(note.id))?.note.title).toBe(stored);
+  });
+
+  it('leaves a meeting that is not a note alone', async () => {
+    const meeting = await createMeeting({ title: 'Møde' });
+
+    expect(await saveNoteTitle(meeting.id, 'Note')).toBeNull();
+    expect((await getMeeting(meeting.id))?.title).toBe('Møde');
   });
 });
 
