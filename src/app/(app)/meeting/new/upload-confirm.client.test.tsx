@@ -928,16 +928,12 @@ describe('UploadConfirmScreen — data handling copy', () => {
     expect(screen.queryByText(/behandles lokalt/i)).toBeNull();
   });
 
-  it('reminds the user to delete the audio locally while it works', async () => {
-    mockTranscribeBatchesOnServer.mockReturnValue(new Promise(() => {}));
-    await act(async () => {
-      render(<UploadConfirmScreen files={[makeFile('audio.mp3', 1024)]} onCancel={vi.fn()} />);
-    });
-    expect(screen.getAllByText(/husk at slette den originale lydfil på din enhed/i)).toHaveLength(1);
-  });
-
-  it('repeats the reminder when the transcription is done', async () => {
+  // The reminder to delete the original lives in Gennemgang, on the player.
+  it('marks the meeting for the delete-original reminder instead of showing it here', async () => {
     await renderAndWaitForDone(makeFile('audio.mp3', 1024));
-    expect(screen.getAllByText(/husk at slette den originale lydfil på din enhed/i)).toHaveLength(2);
+    expect(mockCreateMeeting).toHaveBeenCalledWith(
+      expect.objectContaining({ deleteOriginalReminder: true }),
+    );
+    expect(screen.queryByText(/husk at slette/i)).toBeNull();
   });
 });

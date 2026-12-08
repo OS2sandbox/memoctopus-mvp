@@ -170,6 +170,11 @@ describe('createMeeting', () => {
     expect('graphManaged' in m).toBe(false);
   });
 
+  it('persists the reminder to delete the original upload', async () => {
+    const m = await createMeeting({ title: 'Upload', deleteOriginalReminder: true });
+    expect(await getMeeting(m.id)).toMatchObject({ deleteOriginalReminder: true });
+  });
+
   it('defaults participants to an empty array', async () => {
     const m = await createMeeting({ title: 'Test' });
     expect(m.participants).toEqual([]);

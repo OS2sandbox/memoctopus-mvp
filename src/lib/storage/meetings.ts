@@ -34,6 +34,8 @@ export async function createMeeting(data: {
   graphManaged?: boolean;
   // Omitted for a meeting; 'note' for a dictation (see ./notes).
   kind?: MeetingKind;
+  // Set by the upload flow; see StoredMeeting.
+  deleteOriginalReminder?: boolean;
 }): Promise<StoredMeeting> {
   const db = await getDB();
   const now = new Date().toISOString();
@@ -51,10 +53,11 @@ export async function createMeeting(data: {
     audioSizeBytes: 0,
     audioDeleted: false,
   };
-  // Only write the Teams fields that were actually supplied, so a local recording's
-  // record stays free of undefined keys.
+  // Only write the optional fields that were actually supplied, so a record stays
+  // free of undefined keys.
   if (data.graphManaged !== undefined) meeting.graphManaged = data.graphManaged;
   if (data.kind !== undefined) meeting.kind = data.kind;
+  if (data.deleteOriginalReminder !== undefined) meeting.deleteOriginalReminder = data.deleteOriginalReminder;
   await db.put('meetings', meeting);
   return meeting;
 }

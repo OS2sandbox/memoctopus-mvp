@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, waitFor, act, fireEvent } from '@testing-library/react';
+import { screen, waitFor, act, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { TranscriptReview } from './TranscriptReview';
 import { renderWithOnboarding } from '@/test/onboarding';
@@ -674,6 +674,11 @@ describe('TranscriptReview', () => {
       expect(await screen.findByText('kopieret')).toHaveAttribute('role', 'status');
     });
 
+    it('names the icon button on hover too', () => {
+      setup();
+      expect(screen.getByRole('button', { name: 'kopiér transskription' })).toHaveAttribute('title', 'kopiér transskription');
+    });
+
     it('says so when the clipboard refuses', async () => {
       stubClipboard(vi.fn().mockRejectedValue(new Error('denied')));
       setup();
@@ -901,6 +906,54 @@ describe('TranscriptReview', () => {
       await waitFor(() => {
         expect(screen.getByText('02:05')).toBeInTheDocument();
       });
+    });
+  });
+
+  // ── Reminder to delete an uploaded original ───────────────────────────────
+
+  describe('delete-original reminder', () => {
+    const REMINDER = /Husk at slette den oprindelige optagelse/;
+
+    afterEach(async () => {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+      vi.mocked(updateMeeting).mockResolvedValue(undefined);
+    });
+
+    // Backs getMeeting/updateMeeting with one stored record, so a dismissal is
+    // read back by the next mount the way IndexedDB would serve it.
+    async function storeMeeting(fields: Record<string, unknown>) {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      let stored = { id: 'meeting-abc', ...fields };
+      vi.mocked(getMeeting).mockImplementation(async () => ({ ...stored }) as never);
+      vi.mocked(updateMeeting).mockImplementation(async (_id, patch) => { stored = { ...stored, ...patch }; });
+    }
+
+    it('shows on the player of a meeting made from an uploaded file', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      setup({ audioUrl: '/audio/test.webm' });
+      expect(await screen.findByRole('note')).toHaveTextContent(REMINDER);
+    });
+
+    it('is not shown for a recorded meeting', async () => {
+      await storeMeeting({});
+      setup({ audioUrl: '/audio/test.webm' });
+      // Let the meeting load before asserting the absence.
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
+    });
+
+    it('stays dismissed for the meeting once acknowledged', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      const first = setup({ audioUrl: '/audio/test.webm' });
+      // Within the note: an onboarding hint has a "forstået" button of its own.
+      fireEvent.click(within(await screen.findByRole('note')).getByRole('button', { name: 'forstået' }));
+      expect(screen.queryByRole('note')).toBeNull();
+      first.unmount();
+
+      setup({ audioUrl: '/audio/test.webm' });
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
     });
   });
 

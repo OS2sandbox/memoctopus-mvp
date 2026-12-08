@@ -30,6 +30,9 @@ export interface StoredMeeting {
   graphManaged?: boolean;
   // Absent means 'meeting', so records written before notes existed need no migration.
   kind?: MeetingKind;
+  // True on a meeting made from uploaded files, whose originals are still on the
+  // user's device, until the user dismisses the reminder in Gennemgang to delete them.
+  deleteOriginalReminder?: boolean;
 }
 
 export interface StoredTranscript {

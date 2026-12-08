@@ -131,6 +131,7 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
           source: 'local',
           status: 'processing',
           recordedAt,
+          deleteOriginalReminder: true,
         });
         if (!liveRef.current) return;
         const id = meeting.id;
@@ -241,9 +242,6 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
   const fileExts = [...new Set(files.map((f) => f.name.split('.').pop()?.toLowerCase() ?? ''))].join(' · ');
   const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
   const fileNames = files.map((f) => f.name).join(', ');
-  const deleteReminder = several
-    ? 'husk at slette de originale lydfiler på din enhed'
-    : 'husk at slette den originale lydfil på din enhed';
 
   const progressLabels: Record<Phase, string> = {
     init: 'forbereder…',
@@ -543,9 +541,6 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
                 kopien i browseren slettes, når du genererer referatet<br />
                 personoplysninger fjernes inden referat
               </div>
-              <div style={{ marginTop: 10, fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--ink-2)', lineHeight: 1.8, letterSpacing: 0.2 }}>
-                {deleteReminder}
-              </div>
             </div>
           </div>
 
@@ -637,7 +632,6 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
                 ? 'advarsel: lydfilen kunne ikke arkiveres på serveren — transskriptionen er klar.'
                 : 'transskriptionen er klar — gennemgå og ryd op i referatet.'
               : 'du kan navngive møde og deltagere nu — vi fortsætter automatisk når den er færdig.'}
-            {done && <><br /><span style={{ color: 'var(--ink-2)' }}>{deleteReminder}</span></>}
           </span>
           <button
             type="button"
