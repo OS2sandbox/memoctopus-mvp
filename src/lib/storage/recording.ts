@@ -74,6 +74,18 @@ export async function completeBatch(
   await tx.done;
 }
 
+// Moves a stored batch's recordedUntil forward without touching its audio: how far a
+// recording reached during silence after its last batch was sealed. No row, no-op.
+export async function markRecordedUntil(meetingId: string, seq: number, recordedUntil: number): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction('recordingBatches', 'readwrite');
+  const existing = await tx.store.get([meetingId, seq]);
+  if (existing && recordedUntil > (existing.recordedUntil ?? 0)) {
+    await tx.store.put({ ...existing, recordedUntil, updatedAt: new Date().toISOString() });
+  }
+  await tx.done;
+}
+
 export async function markAttempt(meetingId: string, seq: number): Promise<void> {
   const db = await getDB();
   const tx = db.transaction('recordingBatches', 'readwrite');

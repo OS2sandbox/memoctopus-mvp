@@ -4,6 +4,7 @@ import {
   putBatch,
   completeBatch,
   markAttempt,
+  markRecordedUntil,
   listBatches,
   getPendingAudio,
 } from '@/lib/storage/recording';
@@ -216,6 +217,13 @@ function createQueue(meetingId: string) {
         console.error('[batch-queue] checkpoint failed:', err);
         persistFailed = true;
         publish();
+      });
+    },
+
+    /** Records how far the recording reached on an already stored batch (silence after a seal). */
+    async markRecordedUntil(seq: number, recordedUntil: number): Promise<void> {
+      await serialized(() => markRecordedUntil(meetingId, seq, recordedUntil)).catch((err: unknown) => {
+        console.error('[batch-queue] recording where the recording reached failed:', err);
       });
     },
 

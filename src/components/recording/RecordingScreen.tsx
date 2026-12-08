@@ -1107,7 +1107,16 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     const { pendingAudio, pendingIntervals, pendingWavDuration } = vadBatchStateRef.current;
     const utterance = utteranceInProgress();
     const parts = utterance ? [...pendingAudio, utterance.audio] : pendingAudio;
-    if (parts.length === 0) return;
+    if (parts.length === 0) {
+      // Nothing open since the last seal: carry how far the recording reached on the
+      // last stored batch instead, so silence after a seal is not lost on resume.
+      if (nextSeqRef.current > 0) {
+        const seq = nextSeqRef.current - 1;
+        const recordedUntil = currentElapsed();
+        writeBatch(() => queue.markRecordedUntil(seq, recordedUntil));
+      }
+      return;
+    }
     const samples = new Float32Array(parts.reduce((n, a) => n + a.length, 0));
     let offset = 0;
     for (const a of parts) { samples.set(a, offset); offset += a.length; }
@@ -1183,7 +1192,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   // The stop button: settles the recording and opens the review once it is saved.
   async function stopAndSave() {
-    if (await stopAndSettle() === 'saved') openReview();
+    // A second click gets the first stop's outcome; only the first opens the review.
+    const first = !stopRef.current;
+    if (await stopAndSettle() === 'saved' && first) openReview();
   }
 
   // Stops recording and settles what was recorded; a second call while the first is

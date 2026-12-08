@@ -283,6 +283,8 @@ beforeEach(async () => {
   mockPickRecordingMimeType.mockReturnValue('audio/webm;codecs=opus');
   fetchMock.mockReset().mockResolvedValue(ok());
   vi.mocked(MicVAD.new).mockClear();
+  // A test may make sealing behave like the real one; the rest expect the fake.
+  vi.mocked(sealCurrentBatch).mockImplementation((state) => { state.readyBatches.push(FAKE_BATCH); });
 
   // Install browser API stubs
   Object.defineProperty(window, 'MediaRecorder', {
@@ -1443,6 +1445,34 @@ describe('RecordingScreen — offline and start-up failures', () => {
     expect(mockSaveAudio).toHaveBeenCalledTimes(1);
   });
 
+  // Regression: both clicks of a double click got the shared stop's 'saved' and each
+  // opened the review.
+  it('opens the review once on a double click on stop', async () => {
+    // Seals like the real one, so with every batch transcribed before the stop the
+    // stop itself settles at once ('saved') rather than waiting for the queue.
+    vi.mocked(sealCurrentBatch).mockImplementation((state) => {
+      if (state.pendingAudio.length === 0) return;
+      state.readyBatches.push(FAKE_BATCH);
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speak(28);
+    await waitFor(async () => expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['done']));
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`), { timeout: 5000 });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(mockPush).toHaveBeenCalledTimes(1);
+  });
+
   it('leaves a recording waiting for transcription, not resumable, when leaving offline', async () => {
     renderScreen();
     await start();
@@ -1558,6 +1588,35 @@ describe('RecordingScreen — interrupted recording', () => {
     await speak(1);
     await waitFor(async () => expect((await listBatches(meetingId)).at(-1)?.session).toBe(1));
     expect((await listBatches(meetingId)).at(-1)?.intervals[0].originalStart).toBeGreaterThanOrEqual(120);
+  });
+
+  // Regression: with nothing open after a seal the tick wrote nothing, so silence
+  // after a sealed batch was lost and resuming went back to the last speech.
+  it('resumes where the recording stopped when it was silent after a sealed batch', async () => {
+    fetchMock.mockResolvedValue(ok(''));
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    // Seals like the real one: the open batch is empty afterwards.
+    vi.mocked(sealCurrentBatch).mockImplementationOnce((state) => {
+      state.readyBatches.push(FAKE_BATCH);
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    const first = renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    now += 60_000;
+    await speak(28);
+    await waitFor(async () => expect(await listBatches(meetingId)).toHaveLength(1));
+    now += 120_000;
+    await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(180));
+    first.unmount();
+
+    renderScreen({ isActiveRecording: true });
+    expect(await screen.findByText('03:00')).toBeInTheDocument();
   });
 
   // Regression: the earlier text was read once, at resume, when the interruption's
