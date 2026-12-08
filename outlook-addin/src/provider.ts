@@ -1,11 +1,11 @@
 /**
- * The add-in's menu command, "Teams-møde med referat" (manifest 1.1, the one
- * function command a meeting-provider add-in may have). It switches OS2taletiltekst
- * on without opening the pane:
+ * The add-in's command, "Teams-møde med referat" (manifest 1.1, the one function
+ * command a meeting-provider add-in may have; from 1.2 the only button current
+ * clients get). It switches OS2taletiltekst on without opening the pane:
  *
  *   - on a meeting with a Teams link (a sent invitation), it arms that meeting,
- *     exactly as the pane's "Slå til" does, and notes it on the appointment so the
- *     pane can switch it off;
+ *     exactly as the pane's "Slå til" does, and notes it on the appointment so a
+ *     second press says it is already on;
  *   - on a meeting with no link yet, it adds the server's invite address as a
  *     participant (invite.ts), once the server has said it could arm this user's
  *     meeting. The server arms it when the sent invitation reaches that mailbox.

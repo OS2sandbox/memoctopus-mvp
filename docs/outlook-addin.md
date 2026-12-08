@@ -45,8 +45,9 @@ then the recording stays where Teams put it, in the organizer's OneDrive. Openin
 starts the fetch with the user there to collect the transcript. As for any Teams
 meeting, the recording is then deleted from OneDrive once the user's browser has
 saved the transcript, unless `TEAMS_DELETE_RECORDING=false` or
-`TEAMS_ARTIFACT_MODE=transcript-only`, where it is never deleted. The pane's note
-says which applies (`deletesRecording` from `GET /api/outlook/config`). A meeting
+`TEAMS_ARTIFACT_MODE=transcript-only`, where it is never deleted. On clients that
+still get the pane (no `VersionOverridesV1_1`), its note says which applies
+(`deletesRecording` from `GET /api/outlook/config`); the 1.2 button does not. A meeting
 nobody opens within 30 days (`OUTLOOK_UNOPENED_GIVE_UP_MS`) is marked failed and is
 never fetched, even if it is opened later. Its recording is not deleted by us
 (nothing was downloaded to identify it by); it stays under the tenant's own Teams
@@ -106,9 +107,9 @@ der kommer en ny version af knappen" tells them how). `manifest.test.ts` pins a 
 the output to the version, so a change without a bump fails the tests. Changes to the
 pane itself (`outlook-addin/src/`) need only a deploy.
 
-Moving from 1.0 took about a day to reach Outlook. **Rolling back** to 1.0 means
-updating the add-in with a 1.0 manifest again: `buildManifest()` as of commit
-`98fd3ab`, for this host.
+Moving from 1.0 took about a day to reach Outlook. **Rolling back** means updating
+the add-in with an older manifest again, built for this host by `buildManifest()` as
+of commit `e595ba65` (1.1) or `98fd3ab` (1.0).
 
 ### Working on the pane
 
@@ -302,12 +303,14 @@ allowed`) are Outlook's own and unrelated.
 - The button is only on the organizer's meeting form (the manifest declares
   `AppointmentOrganizerCommandSurface` alone): an invitee never sees it. Someone
   who organizes the appointment in Outlook but not the Teams meeting behind its
-  link (a pasted link, a delegate) gets the meeting registered, and the pane says
-  the Teams organizer must start transcription.
+  link (a pasted link, a delegate) gets the meeting registered, and the button's
+  notice says the Teams organizer must start transcription.
 - A recurring series is one Teams meeting. Switching OS2taletiltekst on for any
   occurrence sets automatic recording on that meeting, so Teams records every
   occurrence; only the ones switched on are fetched, and the other recordings stay
-  in Teams. The pane says so on a recurring appointment, but does not refuse.
-- Classic Outlook older than build 2409 and Office LTSC have no NAA; the pane says
-  so, and the Mødelink box still works.
+  in Teams. The pane says so on a recurring appointment; the 1.2 button does not.
+  Neither refuses.
+- Classic Outlook older than build 2409 and Office LTSC have no NAA. The pane says
+  so, but these clients read `VersionOverridesV1_1` and so get the 1.2 button, which
+  has no such check and fails at sign-in. The Mødelink box still works.
 - A Conditional Access rule "Require approved client app" blocks NAA for its users.

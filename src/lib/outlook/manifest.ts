@@ -21,7 +21,10 @@
  * the command and the invite mailbox do not: removing the participant switches a
  * meeting off, and so does the dashboard. Clients without VersionOverridesV1_1
  * keep the pane button, the only command they have. To roll back, upload a 1.1
- * manifest again: buildManifest() as of the commit before this one.
+ * manifest again: buildManifest() as of commit e595ba65.
+ * shortcut: VersionOverridesV1_1 still carries the pane button's strings and
+ * URL (resources()), unused there since 1.2; drop them with the next
+ * ADDIN_VERSION bump, which needs a re-upload anyway.
  */
 
 /** The add-in's id unless OUTLOOK_ADDIN_ID says otherwise: the one it first shipped with. */
