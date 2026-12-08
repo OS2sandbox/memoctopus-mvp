@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // outlookAddinConfig() decides whether the add-in is on. When an operator sets
@@ -77,6 +78,8 @@ describe('outlookAddinConfig', () => {
     const [message] = warn.mock.calls[0] as [string];
     expect(message).toMatch(/OUTLOOK_ADDIN_ENABLED/);
     expect(message).toMatch(reason);
+    const guide = /See (\S+)\.$/.exec(message)?.[1];
+    expect(guide && existsSync(guide)).toBe(true);
     expect(message).not.toContain('secret');
   });
 });

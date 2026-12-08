@@ -511,7 +511,9 @@ arrangøren.
   læse kalenderen.
 - **OS2taletiltekst' database** gemmer for hver invitation kun id'er, tidspunkter,
   Teams-linket, arrangørens bruger-id og en status. Tekst og deltagere bliver ikke
-  gemt. Rækken slettes cirka et døgn efter mødet. Selve mødet gemmes hos arrangøren
+  gemt. Rækken slettes cirka et døgn efter mødet. En invitation, der er afvist som
+  videresendt, gemmes dog uden tidsgrænse (kun id'er og tidspunkter), så afvisningen
+  også gælder seriens senere forekomster. Selve mødet gemmes hos arrangøren
   med emne og tidspunkt, ligesom når et mødelink indsættes i OS2taletiltekst.
 - **Loggen** indeholder bruger-id, et forkortet møde-id og en årsag. Navne, emner og
   e-mailadresser bliver ikke logget.

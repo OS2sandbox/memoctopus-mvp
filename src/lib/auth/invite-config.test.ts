@@ -70,12 +70,8 @@ describe('teamsInviteConfig', () => {
     const [message] = warn.mock.calls[0] as [string];
     expect(message).toMatch(/^\[invite\] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: /);
     expect(message).toMatch(reason);
-    expect(message).toMatch(/See public\/docs\/setup-outlook-addin\.md\.$/);
+    const guide = /See (\S+)\.$/.exec(message)?.[1];
+    expect(guide && existsSync(guide)).toBe(true);
     expect(message).not.toContain('secret');
-  });
-
-  it('points the operator at a guide that exists', () => {
-    // Both "stays off" log lines (here and the add-in's in providers.ts) name it.
-    expect(existsSync('public/docs/setup-outlook-addin.md')).toBe(true);
   });
 });
