@@ -3,10 +3,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const mockGetTranscript = vi.hoisted(() => vi.fn());
 const mockSaveSegments = vi.hoisted(() => vi.fn());
 const mockNotify = vi.hoisted(() => vi.fn());
+const mockSaveChapters = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/storage', () => ({
   getTranscript: mockGetTranscript,
   saveTranscriptSegments: mockSaveSegments,
+  saveTranscriptChapters: mockSaveChapters,
+  transcriptText: (segments: { text: string }[]) => segments.map((s) => s.text).join('\n'),
 }));
 vi.mock('@/lib/transcript-events', () => ({ notifyTranscriptUpdated: mockNotify }));
 
@@ -16,7 +19,9 @@ import {
   finishDiarization,
   ensureDiarization,
   isDiarizationInFlight,
+  remapChapters,
 } from './diarize-client';
+import type { TranscriptChapter } from '@/lib/ai/chapters';
 import type { SpeakerTurn } from '@/lib/ai/diarization';
 
 // The diarize route answers with an NDJSON stream: pings while it waits, then a
@@ -50,6 +55,7 @@ beforeEach(() => {
   mockGetTranscript.mockReset();
   mockSaveSegments.mockReset().mockResolvedValue(undefined);
   mockNotify.mockReset();
+  mockSaveChapters.mockReset().mockResolvedValue(undefined);
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -288,5 +294,101 @@ describe('diarization lifecycle (start / finish / ensure)', () => {
     expect(mockFetch).not.toHaveBeenCalled();
     // clean up the lingering in-flight marker for other tests
     await finishDiarization('m-dup', []);
+  });
+});
+
+// ─── per-speaker re-transcription (OS2sandbox/memoctopus-mvp#130) ────────────────
+
+describe('applying the per-speaker re-transcription', () => {
+  const turns: SpeakerTurn[] = [
+    { speaker: 'SPEAKER_00', start: 0, end: 5 },
+    { speaker: 'SPEAKER_01', start: 5, end: 10 },
+  ];
+  // What the diarize route sends back: text cut at the speaker change, so each line's
+  // speaker is known.
+  const perSpeaker = [
+    { speaker: 'Taler 1', start: 0, end: 5, text: 'Hej med dig.' },
+    { speaker: 'Taler 2', start: 5, end: 10, text: 'Hej selv.' },
+  ];
+  // The first pass: one line spanning the change, default speaker.
+  const firstPass = [{ speaker: TALER1, start: 0, end: 10, text: 'Hej med dig. Hej selv.' }];
+  const stored = (over: Record<string, unknown> = {}) => ({
+    segments: firstPass,
+    chapters: [],
+    diarizationStatus: 'pending',
+    transcribedText: 'Hej med dig. Hej selv.',
+    ...over,
+  });
+
+  async function runWith(segments: unknown, transcript: unknown) {
+    mockFetch.mockResolvedValueOnce(ndjsonRawResponse([{ type: 'done', turns, segments }]));
+    const t = await startDiarization('m1', wav);
+    mockGetTranscript.mockResolvedValue(transcript);
+    await finishDiarization('m1', t);
+  }
+
+  it('replaces an untouched transcript with the per-speaker segments', async () => {
+    await runWith(perSpeaker, stored());
+    expect(mockSaveSegments).toHaveBeenCalledWith('m1', perSpeaker, 'done');
+    expect(mockNotify).toHaveBeenCalledWith('m1');
+  });
+
+  it('keeps an edited transcript and merges the turns onto it instead', async () => {
+    await runWith(perSpeaker, stored({ segments: [{ ...firstPass[0], text: 'Rettet af brugeren.' }] }));
+    const saved = mockSaveSegments.mock.calls[0][1];
+    expect(saved).toHaveLength(1);
+    expect(saved[0].text).toBe('Rettet af brugeren.');
+  });
+
+  it('keeps a transcript saved before the first-pass text was recorded', async () => {
+    await runWith(perSpeaker, stored({ transcribedText: undefined }));
+    expect(mockSaveSegments.mock.calls[0][1][0].text).toBe('Hej med dig. Hej selv.');
+  });
+
+  it('keeps manually relabelled speakers', async () => {
+    await runWith(perSpeaker, stored({ segments: [{ ...firstPass[0], speaker: 'Marianne' }] }));
+    expect(mockSaveSegments.mock.calls[0][1][0].speaker).toBe('Marianne');
+  });
+
+  it('ignores segments that are missing or malformed and merges the turns', async () => {
+    await runWith([{ nope: true }], stored());
+    expect(mockSaveSegments.mock.calls[0][1]).toHaveLength(1);
+    expect(mockSaveSegments.mock.calls[0][1][0].text).toBe('Hej med dig. Hej selv.');
+  });
+
+  it('re-points stored chapters at the new segments', async () => {
+    const chapters: TranscriptChapter[] = [
+      { id: 'ch-0', title: 'A', summary: '', startTime: 0, endTime: 5, segmentIndices: [0] },
+      { id: 'ch-1', title: 'B', summary: '', startTime: 5, endTime: 10, segmentIndices: [] },
+    ];
+    await runWith(perSpeaker, stored({ chapters }));
+    const saved = mockSaveChapters.mock.calls[0][1] as TranscriptChapter[];
+    expect(saved.map((c) => c.segmentIndices)).toEqual([[0], [1]]);
+  });
+
+  it('does not reuse one run\'s segments for a later run without them', async () => {
+    await runWith(perSpeaker, stored({ segments: [{ ...firstPass[0], speaker: 'Marianne' }] }));
+    mockSaveSegments.mockClear();
+    mockFetch.mockResolvedValueOnce(ndjsonRawResponse([{ type: 'done', turns }]));
+    const t = await startDiarization('m1', wav);
+    mockGetTranscript.mockResolvedValue(stored());
+    await finishDiarization('m1', t);
+    expect(mockSaveSegments.mock.calls[0][1]).not.toEqual(perSpeaker);
+  });
+});
+
+describe('remapChapters', () => {
+  const ch = (id: string, startTime: number): TranscriptChapter =>
+    ({ id, title: id, summary: '', startTime, endTime: startTime + 1, segmentIndices: [] });
+  const s = (start: number) => ({ speaker: TALER1, start, end: start + 1, text: 'x' });
+
+  it('gives every segment to the chapter it starts in', () => {
+    const out = remapChapters([ch('a', 0), ch('b', 10), ch('c', 20)], [s(1), s(9), s(10), s(25)]);
+    expect(out.map((c) => c.segmentIndices)).toEqual([[0, 1], [2], [3]]);
+  });
+
+  it('puts segments before the first chapter in the first, after the last in the last', () => {
+    const out = remapChapters([ch('a', 5), ch('b', 10)], [s(0), s(50)]);
+    expect(out.map((c) => c.segmentIndices)).toEqual([[0], [1]]);
   });
 });

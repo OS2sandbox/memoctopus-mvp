@@ -8,11 +8,12 @@ vi.mock('@/lib/ai/transcription', () => ({
   },
 }));
 
+const mockDecode = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/audio/decode-server', () => ({
-  decodeToMono16k: vi.fn(),
+  decodeToMono16k: mockDecode,
 }));
 
-import { transcribeVadBatches, type BatchEvent } from './vad-batch-server';
+import { transcribeVadBatches, transcribeBySpeaker, type BatchEvent } from './vad-batch-server';
 import type { ReadyBatch } from './vad-batch';
 
 function makeBatch(startSecond: number, durationS = 27): ReadyBatch {
@@ -150,5 +151,55 @@ describe('transcribeVadBatches', () => {
     });
     const { segments } = await transcribeVadBatches([makeBatch(0)]);
     expect(segments).toEqual([]);
+  });
+});
+
+// ─── transcribeBySpeaker (OS2sandbox/memoctopus-mvp#130) ─────────────────────────
+
+describe('transcribeBySpeaker', () => {
+  const SR = 16_000;
+  // 12 s of audio: a tone 0.5–4 s (first speaker) and 6–10 s (second), silence elsewhere.
+  function twoVoices(): Float32Array {
+    const x = new Float32Array(12 * SR);
+    for (const [a, b] of [[0.5, 4], [6, 10]]) {
+      for (let i = a * SR; i < b * SR; i++) x[i] = 0.2 * Math.sin((2 * Math.PI * 220 * i) / SR);
+    }
+    return x;
+  }
+  const turns = [
+    { speaker: 'SPEAKER_01', start: 0.5, end: 4 },
+    { speaker: 'SPEAKER_00', start: 6, end: 10 },
+  ];
+
+  beforeEach(() => mockDecode.mockReset().mockResolvedValue(twoVoices()));
+
+  it('transcribes each speaker region on its own and labels it with that speaker', async () => {
+    mockTranscribeRaw.mockResolvedValue({ text: 'Hej med dig.', latencyMs: 1 });
+
+    const segments = await transcribeBySpeaker(Buffer.from('x'), turns);
+
+    expect(mockTranscribeRaw).toHaveBeenCalledTimes(2);
+    expect(segments!.map((s) => s.speaker)).toEqual(['Taler 1', 'Taler 2']);
+    // the second region's text is placed in the second region, not spread across both
+    expect(segments![0].start).toBeLessThan(5);
+    expect(segments![1].start).toBeGreaterThanOrEqual(5);
+  });
+
+  it('numbers speakers by first appearance, not by the diarizer label', async () => {
+    mockTranscribeRaw.mockResolvedValue({ text: 'Ja.', latencyMs: 1 });
+    const segments = await transcribeBySpeaker(Buffer.from('x'), turns);
+    // SPEAKER_01 speaks first, so it is Taler 1
+    expect(segments![0].speaker).toBe('Taler 1');
+  });
+
+  it('returns null without turns, so the caller keeps its transcript', async () => {
+    expect(await transcribeBySpeaker(Buffer.from('x'), [])).toBeNull();
+    expect(mockDecode).not.toHaveBeenCalled();
+  });
+
+  it('returns null when a region could not be transcribed even after the retry', async () => {
+    mockTranscribeRaw.mockResolvedValueOnce({ text: 'Hej.', latencyMs: 1 }).mockRejectedValue(new Error('hviske down'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await transcribeBySpeaker(Buffer.from('x'), turns)).toBeNull();
   });
 });

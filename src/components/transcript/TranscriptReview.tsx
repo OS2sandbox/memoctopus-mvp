@@ -262,7 +262,12 @@ export function TranscriptReview({
       if (cancelled || !fresh) return;
       // Don't overwrite local text edits that haven't been autosaved yet — the
       // user's in-progress edit wins over a background diarization patch.
-      if (fresh.segments?.length && !segSaveTimer.current) setSegments(fresh.segments);
+      if (fresh.segments?.length && !segSaveTimer.current) {
+        setSegments(fresh.segments);
+        // A per-speaker re-transcription replaces the segments and re-points the
+        // chapters at them (finishDiarization); keep the two in step.
+        if (fresh.chapters?.length) setChapters(fresh.chapters);
+      }
       setDiarizing(fresh.diarizationStatus === 'pending');
       setDiarizationFailed(fresh.diarizationStatus === 'failed');
     };

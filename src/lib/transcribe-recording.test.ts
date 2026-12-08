@@ -5,9 +5,11 @@ const mockDiarize = vi.hoisted(() => vi.fn());
 const mockStoreTranscript = vi.hoisted(() => vi.fn());
 const mockEnsemble = vi.hoisted(() => vi.fn());
 const mockIsEnsemble = vi.hoisted(() => vi.fn(() => false));
+const mockBySpeaker = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/audio/vad-batch-server', () => ({
   transcribeWithVadBatches: mockTranscribe,
+  transcribeBySpeaker: mockBySpeaker,
   transcribeEnsemble: mockEnsemble,
   isEnsembleDiarization: mockIsEnsemble,
 }));
@@ -32,6 +34,8 @@ const TURNS = [
 ];
 
 beforeEach(() => {
+  // null = per-speaker pass unavailable, so the existing tests exercise the merge path.
+  mockBySpeaker.mockReset().mockResolvedValue(null);
   mockTranscribe.mockReset();
   mockDiarize.mockReset();
   mockStoreTranscript.mockReset().mockResolvedValue(undefined);
@@ -73,6 +77,34 @@ describe('transcribeRecording', () => {
     // Speaker turns merged in: the two segments overlap different turns.
     expect(transcript.segments).toHaveLength(2);
     expect(transcript.segments[0].speaker).not.toBe(transcript.segments[1].speaker);
+  });
+
+  it('uses the per-speaker re-transcription when it succeeds', async () => {
+    const perSpeaker = [
+      { speaker: 'Taler 1', start: 0, end: 3.5, text: 'hej med' },
+      { speaker: 'Taler 2', start: 3.5, end: 8, text: 'dig' },
+    ];
+    mockTranscribe.mockResolvedValueOnce(SEGMENTS);
+    mockDiarize.mockResolvedValueOnce(TURNS);
+    mockBySpeaker.mockResolvedValueOnce(perSpeaker);
+
+    await transcribeRecording('m1', Buffer.from('audio'), 'audio/webm');
+
+    expect(mockBySpeaker).toHaveBeenCalledWith(Buffer.from('audio'), TURNS);
+    expect(mockStoreTranscript.mock.calls[0][1].segments).toEqual(perSpeaker);
+  });
+
+  it('falls back to merging the turns when the per-speaker pass throws', async () => {
+    mockTranscribe.mockResolvedValueOnce(SEGMENTS);
+    mockDiarize.mockResolvedValueOnce(TURNS);
+    mockBySpeaker.mockRejectedValueOnce(new Error('decode failed'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await transcribeRecording('m1', Buffer.from('audio'), 'audio/webm');
+
+    const transcript = mockStoreTranscript.mock.calls[0][1];
+    expect(transcript.status).toBe('ready');
+    expect(transcript.segments.map((s: { text: string }) => s.text)).toEqual(['hej', 'med dig']);
   });
 
   it('runs transcription and diarization in parallel on the same buffer', async () => {

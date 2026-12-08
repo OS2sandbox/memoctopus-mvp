@@ -18,6 +18,8 @@ export type ReadyBatch = {
   wav: Blob;
   intervals: VadInterval[];
   totalWavDuration: number;
+  /** Set when the batch was cut from a single speaker region (transcribeBySpeaker). */
+  speaker?: string;
 };
 
 export type VadBatchState = {

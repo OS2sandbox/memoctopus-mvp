@@ -6,6 +6,13 @@ function newId(): string {
   return crypto.randomUUID();
 }
 
+// A transcript's text as one string (segment texts joined by newlines). Recorded as
+// `transcribedText` while diarization is pending and compared against later, so the
+// per-speaker re-transcription only replaces a transcript nobody has edited.
+export function transcriptText(segments: TranscriptSegment[]): string {
+  return segments.map((s) => s.text).join('\n');
+}
+
 export async function getTranscript(meetingId: string): Promise<StoredTranscript | null> {
   const db = await getDB();
   const results = await db.getAllFromIndex('transcripts', 'by-meeting', meetingId);
@@ -34,6 +41,9 @@ export async function saveTranscript(
     piiReplacements: data.piiReplacements,
     piiRemovedAt: data.piiRemovedAt ?? existing?.piiRemovedAt ?? null,
     diarizationStatus: data.diarizationStatus ?? existing?.diarizationStatus,
+    transcribedText: data.diarizationStatus === 'pending'
+      ? transcriptText(data.segments)
+      : existing?.transcribedText,
   };
   await db.put('transcripts', transcript);
   return transcript;
