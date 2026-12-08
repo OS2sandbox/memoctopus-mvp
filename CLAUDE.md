@@ -124,19 +124,26 @@ meeting with untranscribed batches stays `processing` and is settled when its qu
 drains, with the screen open or not. `RecordingRecovery` (mounted in the app layout)
 picks up what a closed tab left. A `recording` meeting with ledger rows is an
 interrupted recording: reopening it offers to resume (the timeline continues from
-where it stopped), finish or delete, and Arkiv and the dashboard list it. A resumed
-meeting keeps no playback audio and diarizes only its last session.
+where it stopped), finish or delete, and Arkiv and the dashboard list it. The open
+checkpoint also holds the utterance in progress, so a reload loses seconds, not a run
+of speech. Leaving deliberately through the top bar is not an interruption: TopBar
+runs the stop RecordingScreen registered in `leave-guard.ts` and the recording is
+settled like a press on stop. A resumed meeting keeps no playback audio and diarizes
+only its last session.
 
 **Notes** (`src/lib/storage/notes.ts`, `src/components/note/`, `/note/[id]`): personal
 dictation, started from the dashboard (shortcut N). A note is a `StoredMeeting` with
 `kind: 'note'` whose text is its transcript's `rawText`; it skips PII, speakers and the
 referat, is listed under Arkiv's "Noter" tab, and every meeting list filters it out.
-The audio is held in memory, transcribed on stop via `transcribe-batches`, and never
-stored. Text appears after stop, not live.
+The audio is held in memory and never stored. While dictating, utterances go through
+the same VAD and `/utterance` route as meeting captions and show as a draft; on stop
+`transcribe-batches` produces the final text, which replaces the draft.
 
 **Upload**: several files can be uploaded in a chosen order; `POST /api/audio/concat`
 (`src/lib/audio/concat-server.ts`) joins them with ffmpeg into one 16 kHz mono FLAC in a
 temp dir, and the single-file pipeline runs on that, so diarization stays one pass.
+A meeting made from an upload carries `deleteOriginalReminder`, and Gennemgang reminds
+the user, by the player, to delete the original file from their device.
 
 **Meeting status flow**: `awaiting_teams` (Teams/Graph) or `recording` (in person) →
 `processing` → `review` → `minutes` → `done` (also `redacted`, `failed`). The Postgres
