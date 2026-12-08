@@ -4,13 +4,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { transcribeBatchesOnServer } from '@/lib/audio/transcribe-batches-client';
 import { pickRecordingMimeType } from '@/lib/audio/recording-format';
 import { float32ToWavBlob } from '@/lib/audio/vad-batch';
+import { MIC_VAD_OPTIONS, MAX_UTTERANCE_SAMPLES } from '@/lib/audio/mic-vad';
 import type { TranscriptSegment } from '@/types';
 
 type NoteRecorderState = 'idle' | 'recording' | 'transcribing';
 
-// The most audio one utterance request carries (15 s at 16 kHz), the same cap as the
-// meeting recorder's (MAX_CHUNK_SAMPLES in RecordingScreen): hviske times out on more.
-const MAX_UTTERANCE_SAMPLES = 16_000 * 15;
 
 // Batches stream back in the order they finish, not the order they were spoken.
 function textOf(segments: TranscriptSegment[]): string {
@@ -62,19 +60,11 @@ async function listen(
 
   try {
     const { MicVAD } = await import('@ricky0123/vad-web');
-    // Asset paths and tuning as in RecordingScreen's loadVAD, which explains them.
     const vad = await MicVAD.new({
       getStream: () => Promise.resolve(stream),
       pauseStream: async () => {},
       resumeStream: async (s) => s,
-      baseAssetPath: '/',
-      onnxWASMBasePath: '/',
-      ortConfig: (ort) => { ort.env.wasm.numThreads = 1; },
-      model: 'v5',
-      redemptionMs: 1200,
-      preSpeechPadMs: 300,
-      positiveSpeechThreshold: 0.6,
-      negativeSpeechThreshold: 0.35,
+      ...MIC_VAD_OPTIONS,
       onSpeechEnd: (audio) => {
         queue = queue.then(() => transcribe(audio));
       },

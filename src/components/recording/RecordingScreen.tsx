@@ -19,6 +19,7 @@ import { OnboardingTooltip } from '@/components/onboarding/OnboardingTooltip';
 import { formatDuration, formatFileSize } from '@/lib/utils';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { pickRecordingMimeType } from '@/lib/audio/recording-format';
+import { MIC_VAD_OPTIONS, MAX_UTTERANCE_SAMPLES } from '@/lib/audio/mic-vad';
 import {
   saveAudio, updateMeeting, deleteMeeting, getMeeting, getTranscript, getAudio,
   getRecordingSummary, listBatches, deleteAudio,
@@ -137,14 +138,12 @@ type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
 const BYTES_PER_SECOND_ESTIMATE = 16_000;
 const SILENCE_THRESHOLD_SECONDS = 5;
 const SILENCE_VOLUME_THRESHOLD = 0.02;
-// 15 s at 16 kHz — max audio per hviske call, also the early-commit threshold.
-const MAX_CHUNK_SAMPLES = 16_000 * 15;
 // Minimum frames before triggering an auto-commit. The actual commit is adaptive —
 // all frames accumulated since the last commit (up to MAX_COMMIT_FRAMES) are sent
 // in one request so the window grows instead of queuing when the server is slow.
 const COMMIT_WINDOW_FRAMES = Math.ceil((16_000 * 4) / 1024);
 // Ceiling for one adaptive commit (9 s). Keeps the cascade damage of a single timeout
-// bounded: at most 9 s of audio is lost per timeout, not the full MAX_CHUNK_SAMPLES.
+// bounded: at most 9 s of audio is lost per timeout, not the full MAX_UTTERANCE_SAMPLES.
 const MAX_COMMIT_FRAMES = COMMIT_WINDOW_FRAMES * 3;
 // Partial interim uses a trailing 4 s lookback instead of the full growing window.
 // This means the partial only ever shows NEW audio — no hindsight re-transcription.
@@ -491,7 +490,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         try {
           if (remaining.length === 0) {
             // All audio was committed by window auto-commits.
-          } else if (remaining.length <= MAX_CHUNK_SAMPLES) {
+          } else if (remaining.length <= MAX_UTTERANCE_SAMPLES) {
             const text = await postWav(float32ToWavBlob(remaining));
             const networkElapsed = Date.now() - speechEndMs;
             const preRevealed = partialWords + Math.floor(networkElapsed / Math.round(1000 / WORDS_PER_SECOND));
@@ -506,7 +505,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             let sampleStart = 0, chunkTimeStart = remainingStart;
             let firstChunk = true;
             while (sampleStart < remaining.length) {
-              const sampleEnd = Math.min(sampleStart + MAX_CHUNK_SAMPLES, remaining.length);
+              const sampleEnd = Math.min(sampleStart + MAX_UTTERANCE_SAMPLES, remaining.length);
               const chunkDuration = ((sampleEnd - sampleStart) / remaining.length) * totalDuration;
               const chunkTimeEnd = chunkTimeStart + chunkDuration;
               const text = await postWav(float32ToWavBlob(remaining, sampleStart, sampleEnd));
@@ -643,23 +642,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         getStream: () => Promise.resolve(stream),
         pauseStream: async () => {},
         resumeStream: async (s) => s,
-        baseAssetPath: '/',
-        onnxWASMBasePath: '/',
-        // Force single-threaded ORT — no SharedArrayBuffer (COOP/COEP) required.
-        ortConfig: (ort: any) => { ort.env.wasm.numThreads = 1; },
-        model: 'v5',
-        // 1200ms silence before declaring speech end — patient enough to ride out
-        // natural mid-sentence pauses so the VAD doesn't chop utterances into short,
-        // imprecise fragments.
-        redemptionMs: 1200,
-        // 300ms pre-roll captures soft onsets; we also manually include pre-roll frames
-        // when recording pcmSpeechStartFrameRef below.
-        preSpeechPadMs: 300,
-        // Higher start threshold makes the VAD less twitchy — it won't fire on faint
-        // background noise, only on clear speech.
-        positiveSpeechThreshold: 0.6,
-        // Slightly higher threshold gives natural pauses more room before ending speech.
-        negativeSpeechThreshold: 0.35,
+        // The pre-roll (preSpeechPadMs) is also included by hand when
+        // pcmSpeechStartFrameRef is recorded below.
+        ...MIC_VAD_OPTIONS,
         onSpeechStart: () => {
           utteranceStartRef.current = currentElapsed();
           waveStartMsRef.current = null; // set when first real partial text appears
