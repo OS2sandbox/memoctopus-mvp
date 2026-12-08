@@ -247,6 +247,21 @@ that runs every five minutes from the app's start-up hook, independent of other
 meetings, so an uncollected transcript stays at most about an hour plus five minutes
 (the leftovers of a run that died mid-way are reaped after six hours; a run that is
 still working is never touched).
+
+### Outlook button and invite mailbox (optional)
+
+Two more ways in, both built on the Teams integration above and both **off** unless
+set: a button on Outlook's meeting form (`OUTLOOK_ADDIN_ENABLED=true`) and a shared
+mailbox that switches on any Teams meeting it is invited to
+(`TEAMS_INVITE_MAILBOX`). Both need `TEAMS_GRAPH_ENABLED=true` and a tenant-id
+`MICROSOFT_TENANT_ID`, and both are read at runtime: a restart is enough, no
+`--build`. A deployment that sets neither behaves exactly as without them.
+
+Turning them on also takes changes to the app registration, an upload in the
+Microsoft 365 admin center and, for the mailbox, Exchange PowerShell. The IT admin's
+step-by-step guide, with a check after each step and troubleshooting, is
+[`public/docs/setup-outlook-addin.md`](public/docs/setup-outlook-addin.md) (in
+Danish); how it works is in [`docs/outlook-addin.md`](docs/outlook-addin.md).
 The sweep runs even with `TEAMS_GRAPH_ENABLED` off, so leftovers do not linger. If
 the user returns after that, the meeting screen offers "Hent igen", which collects it
 from Teams again: for up to 30 days after the meeting while the recording is still in
