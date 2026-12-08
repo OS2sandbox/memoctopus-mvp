@@ -152,14 +152,17 @@ const SENTENCES: Record<EventType, (c: Ctx) => string> = {
   },
 
   'teams.meeting_register': (c) => {
-    if (c.failed) return `${c.actor} kunne ikke tilmelde et Teams-møde til automatisk referat`;
+    const how = c.details.trigger === 'invite' ? ' ved at invitere OS2taletiltekst' : '';
+    if (c.failed) return `${c.actor} kunne ikke tilmelde et Teams-møde til automatisk referat${how}`;
     const note = TEAMS_ARM_TEXT[String(c.details.armResult)] ?? '';
-    return `${c.actor} tilmeldte et Teams-møde til automatisk referat${note}`;
+    return `${c.actor} tilmeldte et Teams-møde til automatisk referat${how}${note}`;
   },
-  'teams.meeting_unregister': (c) =>
-    c.details.disarmed === false
-      ? `${c.actor} afmeldte et Teams-møde, men mødets indstillinger i Teams kunne ikke føres tilbage`
-      : `${c.actor} afmeldte et Teams-møde`,
+  'teams.meeting_unregister': (c) => {
+    const how = c.details.trigger === 'invite' ? ' ved at ændre eller aflyse invitationen til OS2taletiltekst' : '';
+    return c.details.disarmed === false
+      ? `${c.actor} afmeldte et Teams-møde${how}, men mødets indstillinger i Teams kunne ikke føres tilbage`
+      : `${c.actor} afmeldte et Teams-møde${how}`;
+  },
   'teams.artifacts_fetch': (c) => {
     const what = teamsArtifactsText(c.details);
     const manual = c.details.trigger === 'manual';

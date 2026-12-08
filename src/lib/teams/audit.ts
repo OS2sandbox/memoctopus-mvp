@@ -19,11 +19,26 @@ async function emit(label: string, write: () => Promise<unknown>): Promise<void>
   }
 }
 
-type Req = HeaderSource;
+/**
+ * Who registered or unregistered: a person's request (the Mødelink box, the
+ * Outlook add-in), or 'invite', the invite mailbox acting for the organizer
+ * without one (source system, `trigger: invite`).
+ */
+type From = HeaderSource | 'invite';
 
-/** Registration (Mødelink box or Outlook add-in); after a failure only `code` is certain. */
+/** The event as `from` reports it: a request's context, or the invite mailbox as the system. */
+function emitFrom<T extends 'teams.meeting_register' | 'teams.meeting_unregister'>(
+  from: From,
+  event: AuditEventOf<T>,
+): Promise<void> {
+  if (from !== 'invite') return emit(event.type, () => recordServerEvent(from, event));
+  const viaInvite = { ...event, source: 'system', details: { ...event.details, trigger: 'invite' } } as AuditEventOf<T>;
+  return emit(event.type, () => recordEvent(viaInvite));
+}
+
+/** Registration (Mødelink box, Outlook add-in or invite mailbox); after a failure only `code` is certain. */
 export function recordTeamsRegister(
-  req: Req,
+  from: From,
   run: {
     userId: string;
     meetingId: string;
@@ -46,12 +61,12 @@ export function recordTeamsRegister(
       ...(run.code ? { code: run.code } : {}),
     },
   };
-  return emit('teams.meeting_register', () => recordServerEvent(req, event));
+  return emitFrom(from, event);
 }
 
 /** Unregistration; `code` only when the options in Teams could not be put back. */
 export function recordTeamsUnregister(
-  req: Req,
+  from: From,
   run: { userId: string; meetingId: string; disarmed: boolean; code?: string },
 ): Promise<void> {
   const event: AuditEventOf<'teams.meeting_unregister'> = {
@@ -61,7 +76,7 @@ export function recordTeamsUnregister(
     entityId: asEntityUuid(run.meetingId),
     details: { disarmed: run.disarmed, ...(run.code ? { code: run.code } : {}) },
   };
-  return emit('teams.meeting_unregister', () => recordServerEvent(req, event));
+  return emitFrom(from, event);
 }
 
 /** A Graph fetch reached a verdict: the poller is 'system', a person asking is 'server'; the owner is the actor. */

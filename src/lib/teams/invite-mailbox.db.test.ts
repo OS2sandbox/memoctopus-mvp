@@ -14,6 +14,10 @@ vi.mock('@/lib/outlook/addin-auth', async (importActual) => ({
   assertAddinAllowed: vi.fn(),
 }));
 vi.mock('@/lib/authz/app-access', () => ({ appAccessForUser: vi.fn() }));
+vi.mock('@/lib/audit/record', async (importActual) => ({
+  ...(await importActual<typeof import('@/lib/audit/record')>()),
+  recordEvent: vi.fn(),
+}));
 
 import { usePgliteDb, pgliteSql } from '@/test/pglite';
 import { GraphError, graphAppJson } from '@/lib/teams/graph-client';
@@ -22,6 +26,7 @@ import { unregisterTeamsMeeting } from '@/lib/teams/register';
 import { getTeamsMeeting, refreshTeamsMeetingSchedule, type TeamsMeetingRow } from '@/lib/teams/store';
 import { AddinAuthError, assertAddinAllowed } from '@/lib/outlook/addin-auth';
 import { appAccessForUser } from '@/lib/authz/app-access';
+import { recordEvent } from '@/lib/audit/record';
 import { listInvites, saveInvite, type InviteRow } from './invite-store';
 import { processInvites } from './invite-mailbox';
 
@@ -34,6 +39,7 @@ const mockGetMeeting = vi.mocked(getTeamsMeeting);
 const mockRefresh = vi.mocked(refreshTeamsMeetingSchedule);
 const mockAllowed = vi.mocked(assertAddinAllowed);
 const mockAccess = vi.mocked(appAccessForUser);
+const mockRecord = vi.mocked(recordEvent);
 
 const MAILBOX = 'os2taletiltekst@syddjurs.dk';
 const CONFIG = { mailbox: MAILBOX };
@@ -126,6 +132,7 @@ beforeEach(async () => {
   mockUnregister.mockResolvedValue({ disarmed: true, keptForOtherOccurrences: false });
   mockAllowed.mockResolvedValue(undefined);
   mockAccess.mockResolvedValue({ userId: 'user-1' } as never);
+  mockRecord.mockResolvedValue({ status: 'stored' });
 
   vi.spyOn(console, 'info').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -148,7 +155,7 @@ describe('processInvites — a new invitation', () => {
     expect(mockUnregister).not.toHaveBeenCalled();
     expect(mockGetMeeting).not.toHaveBeenCalled();
     expect((await listInvites())[0].updatedAt).toEqual(updatedAt);
-    expect(mockArm).toHaveBeenCalledWith('user-1', { joinUrl: JOIN, occurrenceStart: START, occurrenceEnd: END });
+    expect(mockArm).toHaveBeenCalledWith('user-1', { joinUrl: JOIN, occurrenceStart: START, occurrenceEnd: END }, {});
     expect(await listInvites()).toEqual([
       expect.objectContaining({
         eventId: 'AAMkAGI2event0001',
@@ -191,7 +198,7 @@ describe('processInvites — a new invitation', () => {
     await processInvites(CONFIG, NOW);
 
     expect(mockGraph).toHaveBeenCalledWith('users/os2taletiltekst%40syddjurs.dk/events/AAMkAGI2event0001?$select=body');
-    expect(mockArm).toHaveBeenCalledWith('user-1', expect.objectContaining({ joinUrl: JOIN }));
+    expect(mockArm).toHaveBeenCalledWith('user-1', expect.objectContaining({ joinUrl: JOIN }), {});
     expect(await stored()).toEqual([{ eventId: 'AAMkAGI2event0001', status: 'armed', reason: 'armed' }]);
   });
 
@@ -291,6 +298,76 @@ describe('processInvites — refusals', () => {
   });
 });
 
+const REAUTH = () => new GraphError('reauth_required', 'expired', { status: 401 });
+
+describe('processInvites — audit', () => {
+  /** The audit events written, as the catalogue receives them. */
+  const events = () => mockRecord.mock.calls.map(([event]) => event);
+
+  it('records the arm as the system acting for the organizer, marked invite', async () => {
+    await processInvites(CONFIG, NOW);
+
+    expect(events()).toEqual([{
+      type: 'teams.meeting_register',
+      source: 'system',
+      actorUserId: 'user-1',
+      outcome: 'success',
+      details: { armed: true, isOrganizer: true, armResult: 'armed', trigger: 'invite' },
+    }]);
+  });
+
+  it('records a refusal once the registration was under way', async () => {
+    mockArm.mockImplementation(async (_userId, _input, progress) => {
+      progress!.meetingId = 'ol-1';
+      throw REAUTH();
+    });
+
+    await processInvites(CONFIG, NOW);
+
+    expect(events()).toEqual([{
+      type: 'teams.meeting_register',
+      source: 'system',
+      actorUserId: 'user-1',
+      outcome: 'error',
+      details: { code: 'reauth_required', trigger: 'invite' },
+    }]);
+  });
+
+  it.each([
+    { name: 'a retry, even once the registration was under way',
+      setup: () => {
+        mockArm.mockImplementation(async (_userId, _input, progress) => {
+          progress!.meetingId = 'ol-1';
+          throw new GraphError('unavailable', 'throttled', { status: 429 });
+        });
+      } },
+    { name: 'a refusal before any registration', setup: () => { mockArm.mockRejectedValue(REAUTH()); } },
+    { name: 'a meeting managed in the dashboard',
+      setup: () => { mockArm.mockResolvedValue({ ...armed(), alreadyRegistered: true, managedInDashboard: true }); } },
+  ])('records nothing for $name', async ({ setup }) => {
+    setup();
+
+    await processInvites(CONFIG, NOW);
+
+    expect(events()).toEqual([]);
+  });
+
+  it.each([
+    { result: { disarmed: true, keptForOtherOccurrences: false }, outcome: 'success', details: { disarmed: true, trigger: 'invite' } },
+    { result: { disarmed: false, keptForOtherOccurrences: false, failureCode: 'unavailable' }, outcome: 'error',
+      details: { disarmed: false, code: 'unavailable', trigger: 'invite' } },
+  ])('records the switch-off when the organizer cancels ($outcome)', async ({ result, outcome, details }) => {
+    await processInvites(CONFIG, NOW);
+    mockRecord.mockClear();
+    mockUnregister.mockResolvedValue(result);
+    calendar = [event({ changeKey: 'ck-2', isCancelled: true })];
+
+    await processInvites(CONFIG, later(MINUTE));
+
+    expect(events()).toEqual([{ type: 'teams.meeting_unregister', source: 'system', actorUserId: 'user-1', outcome, details }]);
+  });
+});
+
 describe('processInvites — changes to an armed meeting', () => {
   it('moves the schedule when the time changed and the link did not', async () => {
     await processInvites(CONFIG, NOW);
@@ -316,7 +393,7 @@ describe('processInvites — changes to an armed meeting', () => {
     await processInvites(CONFIG, later(MINUTE));
 
     expect(mockUnregister).toHaveBeenCalledWith('user-1', teamsRow(), later(MINUTE));
-    expect(mockArm).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ joinUrl: OTHER_JOIN }));
+    expect(mockArm).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ joinUrl: OTHER_JOIN }), {});
     expect(mockUnregister.mock.invocationCallOrder[0]).toBeLessThan(mockArm.mock.invocationCallOrder[1]);
     expect(await listInvites()).toEqual([
       expect.objectContaining({ status: 'armed', teamsMeetingId: 'ol-2', joinUrl: OTHER_JOIN }),
@@ -401,7 +478,7 @@ describe('processInvites — changes to an armed meeting', () => {
     mockArm.mockResolvedValueOnce(armed('ol-2'));
     await processInvites(CONFIG, later(2 * MINUTE));
 
-    expect(mockArm).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ joinUrl: OTHER_JOIN }));
+    expect(mockArm).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ joinUrl: OTHER_JOIN }), {});
     expect(await listInvites()).toEqual([
       expect.objectContaining({ status: 'armed', teamsMeetingId: 'ol-2', joinUrl: OTHER_JOIN }),
     ]);

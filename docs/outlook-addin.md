@@ -225,10 +225,15 @@ registration) and compares it with `public.teams_invites`
 - **Cancelled event, or a future one that has gone:** switched off, as long as
   nothing has been collected yet.
 - **Refused events** are stored with a reason (`forwarded`, `no_teams_link`,
-  `unknown_organizer`, `not_allowed`, `reauth_required`, `graph_error`) and tried
+  `unknown_organizer`, `not_allowed`, `forbidden` (disabled, or no role while
+  `REQUIRE_ROLE_TO_LOGIN` is on), `reauth_required`, `graph_error`) and tried
   again after an hour or when the event changes. The log line is
   `[invite] <user> refused <event> (<reason>)`; nothing personal is logged and
   nothing but ids, times and the link is stored.
+- **Audit log:** every arm and switch-off is a `teams.meeting_register` /
+  `teams.meeting_unregister` event with the organizer as actor, source `system` and
+  `trigger: invite` (docs/central-access/audit.md); a `forbidden` refusal is the
+  `authz.denied` row of the access check.
 
 **Forwarded invitations are refused.** An attendee who forwards the invitation to
 the mailbox must not be able to switch on someone else's meeting. The organizer's

@@ -51,6 +51,29 @@ describe('Teams audit events', () => {
     expect(sent()).toMatchObject({ outcome: 'error', details: { disarmed: false, code: 'forbidden' } });
   });
 
+  it('register / unregister by the invite mailbox are the system acting for the organizer, marked invite', async () => {
+    await recordTeamsRegister('invite', { userId: 'u1', meetingId: MEETING, outcome: 'success', armed: true, isOrganizer: true, armResult: 'armed' });
+    expect(mockServerEvent).not.toHaveBeenCalled();
+    expect(sent()).toEqual({
+      type: 'teams.meeting_register',
+      source: 'system',
+      actorUserId: 'u1',
+      outcome: 'success',
+      entityId: MEETING,
+      details: { armed: true, isOrganizer: true, armResult: 'armed', trigger: 'invite' },
+    });
+    await recordTeamsUnregister('invite', { userId: 'u1', meetingId: MEETING, disarmed: true });
+    expect(mockServerEvent).not.toHaveBeenCalled();
+    expect(sent()).toEqual({
+      type: 'teams.meeting_unregister',
+      source: 'system',
+      actorUserId: 'u1',
+      outcome: 'success',
+      entityId: MEETING,
+      details: { disarmed: true, trigger: 'invite' },
+    });
+  });
+
   it('a fetch by the poller is the system acting for the owner; a person pressing the button is the server', async () => {
     await recordTeamsArtifactsFetch({ userId: 'u1', meetingId: MEETING, trigger: 'poller', result: 'ready', transcript: true, recording: true });
     expect(sent()).toEqual({

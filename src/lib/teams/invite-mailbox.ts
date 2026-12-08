@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { appAccessForUser } from '@/lib/authz/app-access';
-import { armFromOutlook } from '@/lib/outlook/arm-from-outlook';
+import { armFromOutlook, type ArmProgress } from '@/lib/outlook/arm-from-outlook';
+import { auditOutlookArm, auditOutlookArmFailure } from '@/lib/outlook/arm-audit';
 import { AddinAuthError, assertAddinAllowed } from '@/lib/outlook/addin-auth';
 import { extractJoinLinkFromBody } from '@/lib/outlook/join-link-from-body';
 import { classifyGraphError, GraphError, graphAppJson } from './graph-client';
@@ -11,6 +12,7 @@ import {
   userIdForEmail,
   type InviteRow,
 } from './invite-store';
+import { recordTeamsUnregister } from './audit';
 import { ResolveError } from './meeting-resolver';
 import { unregisterTeamsMeeting } from './register';
 import { getTeamsMeeting, refreshTeamsMeetingSchedule } from './store';
@@ -219,8 +221,14 @@ async function switchOff(row: InviteRow, now: Date, why: string): Promise<void> 
   if (!row.userId || !row.teamsMeetingId) return;
   const meeting = await getTeamsMeeting(row.userId, row.teamsMeetingId);
   if (!meeting || meeting.origin !== 'outlook' || meeting.state !== 'awaiting_teams') return;
-  await unregisterTeamsMeeting(row.userId, meeting, now);
+  const { disarmed, failureCode } = await unregisterTeamsMeeting(row.userId, meeting, now);
   log('info', row.userId, 'switched off', row.eventId, why);
+  await recordTeamsUnregister('invite', {
+    userId: row.userId,
+    meetingId: meeting.id,
+    disarmed,
+    ...(failureCode ? { code: failureCode } : {}),
+  });
 }
 
 async function arm(tick: Tick, event: InviteEvent): Promise<Outcome> {
@@ -229,6 +237,7 @@ async function arm(tick: Tick, event: InviteEvent): Promise<Outcome> {
   }
   let userId: string | null = null;
   let joinUrl: string | null = null;
+  const progress: ArmProgress = {};
   try {
     joinUrl = event.joinUrl ?? (await linkFromBody(tick.mailbox, event.id));
     if (!joinUrl) return { status: 'refused', userId, joinUrl, reason: 'no_teams_link' };
@@ -248,7 +257,8 @@ async function arm(tick: Tick, event: InviteEvent): Promise<Outcome> {
       return { status: 'retry' };
     }
     if (access === 'forbidden') return { status: 'refused', userId, joinUrl, reason: 'forbidden' };
-    const result = await armFromOutlook(userId, { joinUrl, occurrenceStart: event.start, occurrenceEnd: event.end });
+    const result = await armFromOutlook(userId, { joinUrl, occurrenceStart: event.start, occurrenceEnd: event.end }, progress);
+    await auditOutlookArm('invite', userId, result);
     return { status: 'armed', userId, teamsMeetingId: result.id, joinUrl, reason: result.armResult ?? 'armed' };
   } catch (err) {
     const kind = classifyGraphError(err);
@@ -256,9 +266,10 @@ async function arm(tick: Tick, event: InviteEvent): Promise<Outcome> {
       log('warn', userId, 'will retry', event.id, err instanceof GraphError ? `${err.code} ${err.status}` : 'graph');
       return { status: 'retry' };
     }
-    if (kind === 'reauth_required') return { status: 'refused', userId, joinUrl, reason: 'reauth_required' };
-    if (err instanceof GraphError || err instanceof ResolveError) {
-      return { status: 'refused', userId, joinUrl, reason: 'graph_error' };
+    if (kind === 'reauth_required' || err instanceof GraphError || err instanceof ResolveError) {
+      // Audited only here, where the refusal is stored: a retry would write a row every tick.
+      if (userId) await auditOutlookArmFailure('invite', userId, progress, err);
+      return { status: 'refused', userId, joinUrl, reason: kind === 'reauth_required' ? 'reauth_required' : 'graph_error' };
     }
     throw err;
   }
