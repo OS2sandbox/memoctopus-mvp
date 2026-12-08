@@ -360,6 +360,9 @@ Kontrollér:
 
 ## Trin 8. Test med en invitation
 
+Brug Outlook på nettet eller det nye Outlook til testen. I klassisk Outlook tilføjer
+knappen ikke postkassen. Tilføj `os2taletiltekst@kommune.dk` som deltager i hånden dér.
+
 Pilotbrugeren gør følgende:
 
 1. Opretter et møde i Outlook og slår **Teams-møde** til.
