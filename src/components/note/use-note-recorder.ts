@@ -30,33 +30,86 @@ function startErrorMessage(err: unknown): string {
   return 'Optagelsen kunne ikke starte. Prøv igen.';
 }
 
+// How often the utterance in progress is sent for an interim caption, as in the
+// meeting recorder.
+const PARTIAL_INTERVAL_MS = 1500;
+// The pre-roll the VAD adds to an utterance, so an interim covers the same start as
+// the committed text that replaces it.
+const PRE_ROLL_SAMPLES = (16_000 * MIC_VAD_OPTIONS.preSpeechPadMs) / 1000;
+
 // Live text while recording: the VAD cuts the stream into utterances, each is sent
 // to the utterance route, and the text comes back in spoken order (one request at a
-// time). It is only a draft; the take's text is the batch pass run on stop. Aborting
-// `signal` stops listening and drops whatever is still in flight.
+// time). While an utterance is in progress, what has been said of it so far is sent
+// every PARTIAL_INTERVAL_MS for an interim caption, which the utterance's text
+// replaces. It is only a draft; the take's text is the batch pass run on stop.
+// Aborting `signal` stops listening and drops whatever is still in flight.
 async function listen(
   noteId: string,
   stream: MediaStream,
   signal: AbortSignal,
-  on: { text: (text: string) => void; unavailable: () => void },
+  on: { text: (text: string) => void; interim: (text: string) => void; unavailable: () => void },
 ) {
   let queue = Promise.resolve();
+  // The utterance in progress, pre-roll included; outside speech only the pre-roll.
+  let heard: Float32Array[] = [];
+  let heardSamples = 0;
+  let speaking = false;
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  let partial: AbortController | null = null;
+
+  async function post(wav: Blob, requestSignal: AbortSignal): Promise<string> {
+    const form = new FormData();
+    form.append('audio', wav, 'utterance.wav');
+    const res = await fetch(`/api/meetings/${noteId}/utterance`, { method: 'POST', body: form, signal: requestSignal });
+    if (!res.ok) throw new Error(`utterance route answered ${res.status}`);
+    return UtteranceReply.parse(await res.json()).text;
+  }
 
   async function transcribe(audio: Float32Array) {
     for (let from = 0; from < audio.length; from += MAX_UTTERANCE_SAMPLES) {
-      const form = new FormData();
-      form.append('audio', float32ToWavBlob(audio, from, from + MAX_UTTERANCE_SAMPLES), 'utterance.wav');
       try {
-        const res = await fetch(`/api/meetings/${noteId}/utterance`, { method: 'POST', body: form, signal });
-        if (!res.ok) throw new Error(`utterance route answered ${res.status}`);
-        const { text } = UtteranceReply.parse(await res.json());
-        if (!signal.aborted) on.text(text);
+        const text = await post(float32ToWavBlob(audio, from, from + MAX_UTTERANCE_SAMPLES), signal);
+        if (signal.aborted) return;
+        on.text(text);
       } catch (err) {
         if (signal.aborted) return;
         console.warn('[note] live text failed, the batch pass on stop still runs:', err);
         on.unavailable();
       }
+      // Once the next utterance has begun, the interim on screen is its own.
+      if (!speaking) on.interim('');
     }
+  }
+
+  // At most one partial in flight: a slow server skips ticks rather than queueing them
+  // in front of the committed text.
+  function sendPartial() {
+    if (partial) return;
+    const request = new AbortController();
+    partial = request;
+    const audio = new Float32Array(heardSamples);
+    let at = 0;
+    for (const frame of heard) {
+      audio.set(frame, at);
+      at += frame.length;
+    }
+    post(float32ToWavBlob(audio), request.signal)
+      .then((text) => {
+        if (!request.signal.aborted) on.interim(text.trim());
+      })
+      // A failed partial is only a missed caption: the utterance's committed text
+      // reports an outage, and the next tick tries again.
+      .catch(() => {})
+      .finally(() => {
+        if (partial === request) partial = null;
+      });
+  }
+
+  function endSpeech() {
+    speaking = false;
+    clearInterval(ticker);
+    partial?.abort();
+    partial = null;
   }
 
   try {
@@ -66,7 +119,24 @@ async function listen(
       pauseStream: async () => {},
       resumeStream: async (s) => s,
       ...MIC_VAD_OPTIONS,
+      onFrameProcessed: (_probabilities, frame) => {
+        heard.push(frame);
+        heardSamples += frame.length;
+        // During speech, the last 15 s: the most one request carries.
+        const keep = speaking ? MAX_UTTERANCE_SAMPLES : PRE_ROLL_SAMPLES;
+        while (heardSamples - heard[0].length >= keep) heardSamples -= heard.shift()!.length;
+      },
+      onSpeechStart: () => {
+        speaking = true;
+        on.interim('');
+        ticker = setInterval(sendPartial, PARTIAL_INTERVAL_MS);
+      },
+      onVADMisfire: () => {
+        endSpeech();
+        on.interim('');
+      },
       onSpeechEnd: (audio) => {
+        endSpeech();
         queue = queue.then(() => transcribe(audio));
       },
     });
@@ -75,7 +145,14 @@ async function listen(
       void vad.destroy();
       return;
     }
-    signal.addEventListener('abort', () => void vad.destroy(), { once: true });
+    signal.addEventListener(
+      'abort',
+      () => {
+        endSpeech();
+        void vad.destroy();
+      },
+      { once: true },
+    );
     await vad.start();
   } catch (err) {
     if (signal.aborted) return;
@@ -94,6 +171,8 @@ export function useNoteRecorder(noteId: string) {
   const [text, setText] = useState('');
   // The live text has stopped arriving; the final text still comes on stop.
   const [liveUnavailable, setLiveUnavailable] = useState(false);
+  // What has been said of the utterance in progress, until its text joins the draft.
+  const [interim, setInterim] = useState('');
   const [error, setError] = useState<string | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -120,6 +199,7 @@ export function useNoteRecorder(noteId: string) {
   const start = useCallback(async () => {
     setError(null);
     setText('');
+    setInterim('');
     setLiveUnavailable(false);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -143,6 +223,7 @@ export function useNoteRecorder(noteId: string) {
           const added = spoken.trim();
           if (added) setText((draft) => (draft ? `${draft} ${added}` : added));
         },
+        interim: setInterim,
         unavailable: () => setLiveUnavailable(true),
       });
     } catch (err) {
@@ -176,6 +257,7 @@ export function useNoteRecorder(noteId: string) {
     } finally {
       chunksRef.current = [];
       releaseMicrophone();
+      setInterim('');
     }
 
     // The draft stays on screen until the final text replaces it.
@@ -194,5 +276,5 @@ export function useNoteRecorder(noteId: string) {
     }
   }, [noteId, releaseMicrophone]);
 
-  return { state, text, liveUnavailable, error, start, stop };
+  return { state, text, interim, liveUnavailable, error, start, stop };
 }

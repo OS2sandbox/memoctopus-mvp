@@ -9,7 +9,7 @@ vi.mock('@/lib/storage/audio', async (importOriginal) => ({
 }));
 
 // The VAD needs a real microphone and WASM; the test plays its part by calling the
-// speech-end callback the hook handed it.
+// callbacks the hook handed it.
 const vad = vi.hoisted(() => ({ start: vi.fn(), destroy: vi.fn() }));
 vi.mock('@ricky0123/vad-web', () => ({ MicVAD: { new: vi.fn(async () => vad) } }));
 
@@ -71,6 +71,24 @@ async function speak(seconds = 1) {
   });
 }
 
+// The VAD's callbacks once it listens. From then on the partial tick runs on fake
+// time; waitFor polls on real intervals, so it is faked only now.
+async function listening() {
+  await waitFor(() => expect(vad.start).toHaveBeenCalled());
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  return vi.mocked(MicVAD.new).mock.calls.at(-1)![0]!;
+}
+
+// Starts an utterance and hears a frame of it.
+async function startSpeaking(options: Awaited<ReturnType<typeof listening>>) {
+  await act(async () => {
+    await options.onSpeechStart!();
+    await options.onFrameProcessed!({ isSpeech: 1, notSpeech: 0 }, new Float32Array(512));
+  });
+}
+
+const tick = () => act(() => vi.advanceTimersByTimeAsync(1500));
+
 const utteranceCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/utterance'));
 
 // Answers the utterance route with `utterance` and the batch pass with `batches`.
@@ -90,6 +108,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -219,6 +238,59 @@ describe('useNoteRecorder', () => {
     });
     expect(result.current.text).toBe('Hej');
     expect(result.current.liveUnavailable).toBe(false);
+  });
+
+  it('shows what is being said while speaking and replaces it with the utterance text when it ends', async () => {
+    const replies = [said('Hej med'), said('Hej med dig')];
+    route(() => replies.shift()!(), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    const options = await listening();
+
+    await startSpeaking(options);
+    await tick();
+    expect(result.current.interim).toBe('Hej med');
+    expect(result.current.text).toBe('');
+    const [url, init] = utteranceCalls()[0];
+    expect(url).toBe('/api/meetings/note-1/utterance');
+    expect(((init.body as FormData).get('audio') as Blob).type).toBe('audio/wav');
+
+    await act(async () => {
+      await options.onSpeechEnd!(new Float32Array(16_000));
+    });
+    expect(result.current.text).toBe('Hej med dig');
+    expect(result.current.interim).toBe('');
+  });
+
+  it('sends one partial at a time, ignores a failed one and clears the caption when stopped', async () => {
+    let pending!: AbortSignal;
+    const replies = [
+      async () => ({ ok: false, status: 502, json: async () => ({ error: 'Transcription failed' }) }),
+      said('Hej'),
+      (init: RequestInit) => {
+        pending = init.signal!;
+        return new Promise((_, reject) => pending.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError'))));
+      },
+    ];
+    route((init) => replies.shift()!(init), () => ndjsonResponse().response);
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    const options = await listening();
+    await startSpeaking(options);
+
+    await tick();
+    expect(result.current.liveUnavailable).toBe(false);
+    await tick();
+    expect(result.current.interim).toBe('Hej');
+    await tick();
+    await tick();
+    expect(utteranceCalls()).toHaveLength(3);
+
+    await act(async () => {
+      void result.current.stop();
+    });
+    expect(pending.aborted).toBe(true);
+    expect(result.current.interim).toBe('');
   });
 
   it('reports a failed transcription and hands back no text', async () => {
