@@ -15,6 +15,9 @@ export async function register() {
     console.log('[instrumentation] register() running on the nodejs runtime');
     const { startPoller } = await import('@/lib/teams/poller');
     startPoller();
+    // Invitations to TEAMS_INVITE_MAILBOX switch meetings on; see invite-mailbox.ts.
+    const { startInvitePoller } = await import('@/lib/teams/invite-poller');
+    startInvitePoller();
     // Bounds how long an uncollected transcript stays on disk; see pending-sweeper.ts.
     const { startPendingSweeper } = await import('@/lib/pending-sweeper');
     startPendingSweeper();

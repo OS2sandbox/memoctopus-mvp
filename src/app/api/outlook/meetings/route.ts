@@ -1,40 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { authenticateAddinRequest } from '@/lib/outlook/addin-auth';
+import { armFromOutlook } from '@/lib/outlook/arm-from-outlook';
 import { addinErrorResponse } from '@/lib/outlook/http';
-import { resolveJoinUrl } from '@/lib/teams/meeting-resolver';
-import { registerTeamsMeeting } from '@/lib/teams/register';
-import { listTeamsMeetingsByGraphId, type TeamsMeetingRow } from '@/lib/teams/store';
 import { validateTeamsUrl } from '@/lib/teams/url';
 
-/**
- * Arms a Teams meeting from the Outlook add-in: the same registration as the
- * dashboard's "Mødelink" box, authenticated by the add-in's Entra token instead
- * of a session cookie (see addin-auth.ts), and marked `origin = 'outlook'` so the
- * storage rule applies: the recording stays in Teams until the user opens the
- * meeting in OS2taletiltekst.
- *
- * There is no browser meeting yet, so the id is minted here, and the dashboard
- * imports the meeting from GET /api/teams/meetings the next time it loads.
- *
- * Pressing the button again finds the earlier Outlook row for the same
- * occurrence and re-arms it in place. A meeting already registered in the
- * dashboard is left exactly as it is: it lives in that browser, and turning it
- * into an Outlook row would defer it and hand its "Slå fra" to the add-in.
- */
-
-const ACTIVE = (row: TeamsMeetingRow) => row.state !== 'ready' && row.state !== 'failed';
-
 /** An ISO instant from the pane, or null. Anything unparseable is ignored. */
-function instant(value: unknown): Date | null {
-  if (typeof value !== 'string' || value.length > 40) return null;
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
+const instant = z.string().max(40).pipe(z.coerce.date()).nullable().catch(null);
 
-function sameInstant(a: Date | null, b: Date | null): boolean {
-  return a == null || b == null ? a === b : a.getTime() === b.getTime();
-}
+/**
+ * The pane's request. The appointment's start and end count only as a pair that
+ * is a window; otherwise neither does. They are the occurrence's own times: a
+ * recurring series has one onlineMeeting whose window is the series', and without
+ * the occurrence, occurrence 2+ falls outside the window the pipeline accepts
+ * artifacts in.
+ */
+const armRequest = z
+  .object({ joinUrl: z.string().trim(), start: instant, end: instant })
+  .catch({ joinUrl: '', start: null, end: null })
+  .transform(({ joinUrl, start, end }) =>
+    start && end && end > start ? { joinUrl, start, end } : { joinUrl, start: null, end: null },
+  );
 
+/**
+ * Arms a Teams meeting from the Outlook add-in, by the join link the pane read
+ * from the invitation. Authenticated by the add-in's Entra token instead of a
+ * session cookie (see addin-auth.ts); the registration itself is
+ * armFromOutlook() (src/lib/outlook/arm-from-outlook.ts).
+ */
 export async function POST(req: NextRequest) {
   let userId: string;
   try {
@@ -43,10 +36,7 @@ export async function POST(req: NextRequest) {
     return addinErrorResponse(err);
   }
 
-  const body = (await req.json().catch(() => null)) as
-    | { joinUrl?: unknown; start?: unknown; end?: unknown }
-    | null;
-  const joinUrl = typeof body?.joinUrl === 'string' ? body.joinUrl.trim() : '';
+  const { joinUrl, start, end } = armRequest.parse(await req.json().catch(() => null));
   const check = validateTeamsUrl(joinUrl);
   if (!check.ok) {
     return NextResponse.json(
@@ -54,65 +44,8 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
-  // The appointment's own times. A recurring series has one onlineMeeting whose
-  // window is the series'; without the occurrence, occurrence 2+ falls outside
-  // the window the pipeline accepts artifacts in.
-  let occurrenceStart = instant(body?.start);
-  let occurrenceEnd = instant(body?.end);
-  if (!occurrenceStart || !occurrenceEnd || occurrenceEnd <= occurrenceStart) {
-    occurrenceStart = null;
-    occurrenceEnd = null;
-  }
-
   try {
-    const resolved = await resolveJoinUrl(userId, joinUrl);
-    const rows = (await listTeamsMeetingsByGraphId(userId, resolved.graphMeetingId)).filter(ACTIVE);
-
-    const fromDashboard = rows.find((r) => r.origin !== 'outlook');
-    if (fromDashboard) {
-      return NextResponse.json({
-        id: fromDashboard.id,
-        subject: fromDashboard.subject,
-        scheduledStart: fromDashboard.scheduledStart?.toISOString() ?? null,
-        scheduledEnd: fromDashboard.scheduledEnd?.toISOString() ?? null,
-        isOrganizer: fromDashboard.isOrganizer,
-        armed: fromDashboard.armed,
-        armResult: fromDashboard.armResult,
-        alreadyRegistered: true,
-        managedInDashboard: true,
-      });
-    }
-
-    // The same occurrence: same start, or no start known on either side.
-    const reuse = rows.find(
-      (r) => r.origin === 'outlook' && (occurrenceStart == null || sameInstant(r.scheduledStart, occurrenceStart)),
-    ) ?? null;
-    const meetingId = reuse?.id ?? `ol-${crypto.randomUUID()}`;
-
-    const { row, armResult } = await registerTeamsMeeting(userId, {
-      meetingId,
-      joinUrl,
-      resolved,
-      occurrenceStart,
-      occurrenceEnd,
-      origin: 'outlook',
-      // A re-arm must not reset a row that is being fetched right now.
-      keepState: reuse != null,
-    });
-
-    console.log(`[outlook] ${userId} ${reuse ? 're-armed' : 'armed'} ${row.id} (${armResult})`);
-
-    return NextResponse.json({
-      id: row.id,
-      subject: row.subject,
-      scheduledStart: row.scheduledStart ? row.scheduledStart.toISOString() : null,
-      scheduledEnd: row.scheduledEnd ? row.scheduledEnd.toISOString() : null,
-      isOrganizer: row.isOrganizer,
-      armed: row.armed,
-      armResult,
-      alreadyRegistered: reuse != null,
-      managedInDashboard: false,
-    });
+    return NextResponse.json(await armFromOutlook(userId, { joinUrl, occurrenceStart: start, occurrenceEnd: end }));
   } catch (err) {
     return addinErrorResponse(err);
   }

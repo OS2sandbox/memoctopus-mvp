@@ -24,10 +24,32 @@ describe('buildManifest', () => {
     expect(xml).toContain('<AppDomain>https://taletiltekst.example.dk</AppDomain>');
   });
 
-  it('keeps the fixed id and the lowest permission', () => {
+  it('keeps the fixed id, so the admin updates the add-in instead of adding a second one', () => {
+    expect(DEFAULT_ADDIN_ID).toBe('3b8720fe-bdc3-4a89-ab8b-f35412c768bd');
     expect(xml).toContain(`<Id>${DEFAULT_ADDIN_ID}</Id>`);
-    expect(xml).toContain('<Permissions>ReadItem</Permissions>');
+    expect(xml).toContain(`<Version>${ADDIN_VERSION}</Version>`);
+    expect(ADDIN_VERSION).toBe('1.2.0.0');
+    expect(xml).toContain('<DisplayName DefaultValue="OS2taletiltekst"/>');
+  });
+
+  it('gives current clients the one function command alone, and older clients the pane button', () => {
+    const [older, current] = xml.split('xsi:type="VersionOverridesV1_1"');
+    expect(current).toBeDefined();
+    // One control, so Outlook shows one button rather than a menu of two.
+    expect(current.match(/<Control /g)).toHaveLength(1);
+    expect(current).toContain('<FunctionName>insertOs2Meeting</FunctionName>');
+    expect(current).toContain('<FunctionFile resid="Commands.Url"/>');
+    expect(current).toContain('DefaultValue="https://taletiltekst.example.dk/outlook-addin/commands.html"');
+    expect(current).not.toContain('os2taletiltekst.armButton');
+    expect(older.match(/<Control /g)).toHaveLength(1);
+    expect(older).toContain('id="os2taletiltekst.armButton"');
     expect(xml).toContain('AppointmentOrganizerCommandSurface');
+    expect(xml).not.toContain('LaunchEvent');
+  });
+
+  it('may write to the item it is opened on, and no more', () => {
+    expect(xml).toContain('<Permissions>ReadWriteItem</Permissions>');
+    expect(xml).not.toContain('ReadWriteMailbox');
   });
 
   it('drops a trailing slash but refuses anything that is not a bare https origin', () => {
@@ -43,8 +65,8 @@ describe('buildManifest', () => {
   // ADDIN_VERSION in manifest.ts, then set both values below to the new ones.
   // Never update the hash alone.
   const PINNED = {
-    version: '1.0.0.0',
-    sha256: '17b95c1efaaca16c1edfd28d4e6a0f9c2cad4005cf27900462283fec3c34f1fe',
+    version: '1.2.0.0',
+    sha256: '1d13097fd0cdfae415cd8742d15714796997894b53a1e971be51c0f5701819f1',
   };
 
   it('changes only together with ADDIN_VERSION', () => {

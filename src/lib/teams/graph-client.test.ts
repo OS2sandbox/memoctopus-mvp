@@ -851,3 +851,79 @@ describe('graphFetch — Retry-After', () => {
     expect(err).toMatchObject({ code: 'unavailable', status: 500 });
   });
 });
+
+describe('graphAppJson — Graph as the app itself', () => {
+  const TOKEN_HOST = 'login.microsoftonline.com';
+  // app-token.ts caches its token in module state, so every test gets fresh modules.
+  let client: typeof import('./graph-client');
+  let issued: string[];
+
+  /** Answers the token endpoint with `values` in turn, the last one repeated. */
+  function appTokens(...values: string[]) {
+    issued = [];
+    const queue = [...values];
+    return () => {
+      const token = queue.length > 1 ? queue.shift()! : queue[0];
+      issued.push(token);
+      return jsonResponse(200, { token_type: 'Bearer', access_token: token, expires_in: 3600 });
+    };
+  }
+  function route(token: () => Response, graph: (call: number) => Response) {
+    let n = 0;
+    fetchMock.mockImplementation(async (url: string) => (String(url).includes(TOKEN_HOST) ? token() : graph(n++)));
+  }
+  const graphCalls = () => fetchMock.mock.calls.filter(([url]) => !String(url).includes(TOKEN_HOST));
+  const bearer = (call: number) => (graphCalls()[call][1].headers as Headers).get('Authorization');
+
+  beforeEach(async () => {
+    process.env.MICROSOFT_CLIENT_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    process.env.MICROSOFT_CLIENT_SECRET = 'secret';
+    process.env.MICROSOFT_TENANT_ID = '11111111-2222-3333-4444-555555555555';
+    vi.resetModules();
+    client = await import('./graph-client');
+  });
+
+  afterEach(() => {
+    delete process.env.MICROSOFT_CLIENT_ID;
+    delete process.env.MICROSOFT_CLIENT_SECRET;
+    delete process.env.MICROSOFT_TENANT_ID;
+  });
+
+  it("sends the app's token to the Graph origin and parses the body", async () => {
+    route(appTokens('app-1'), () => jsonResponse(200, { value: [1] }));
+
+    await expect(client.graphAppJson('/users/m@x.dk/calendarView')).resolves.toEqual({ value: [1] });
+
+    expect(String(graphCalls()[0][0])).toBe('https://graph.microsoft.com/v1.0/users/m@x.dk/calendarView');
+    expect(bearer(0)).toBe('Bearer app-1');
+    expect(getAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the token once on a 401 and repeats the call', async () => {
+    route(appTokens('stale', 'fresh'), (call) =>
+      call === 0 ? jsonResponse(401, { error: { code: 'InvalidAuthenticationToken' } }) : jsonResponse(200, {}),
+    );
+
+    await client.graphAppJson('/x');
+
+    expect(issued).toEqual(['stale', 'fresh']);
+    expect([bearer(0), bearer(1)]).toEqual(['Bearer stale', 'Bearer fresh']);
+  });
+
+  it('retries only once: a second 401 is reauth_required', async () => {
+    route(appTokens('stale', 'fresh'), () => jsonResponse(401, {}));
+    await expect(client.graphAppJson('/x')).rejects.toMatchObject({ code: 'reauth_required' });
+    expect(graphCalls()).toHaveLength(2);
+  });
+
+  it('maps a 404 to not_found', async () => {
+    route(appTokens('app-1'), () => jsonResponse(404, { error: { code: 'ErrorItemNotFound', message: 'gone' } }));
+    await expect(client.graphAppJson('/x')).rejects.toMatchObject({ name: 'GraphError', code: 'not_found' });
+  });
+
+  it('carries the bearer onto an absolute Graph @odata.nextLink', async () => {
+    route(appTokens('app-1'), () => jsonResponse(200, {}));
+    await client.graphAppJson('https://graph.microsoft.com/v1.0/users/m/calendarView?$skiptoken=abc');
+    expect(bearer(0)).toBe('Bearer app-1');
+  });
+});

@@ -14,6 +14,7 @@
 //
 // Server-only: must not import @/lib/db (it opens a pg.Pool at module scope).
 
+import { z } from 'zod';
 import { artifactMode, deleteRecordingEnabled } from '../teams/artifact-mode';
 
 /** Crosses the server→client boundary as a prop — must carry no secrets. */
@@ -150,28 +151,45 @@ const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * must be a real tenant id: the add-in's tokens are accepted from that tenant
  * alone, so `common` or `organizations` would mean any Microsoft tenant.
  *
+ * Two ways to sign in (src/lib/outlook/addin-auth.ts has the checks):
+ *  - `api` (default): on the dashboard's own app registration, an access token
+ *    for its exposed API `api://<client id>/access_as_user`.
+ *  - `id`: with OUTLOOK_ADDIN_CLIENT_ID set to another app registration in the
+ *    same tenant, typically the one the Microsoft 365 admin center creates when
+ *    the add-in is deployed. The add-in sends that app's ID token, and the user
+ *    is found by their Entra object id. Needs no exposed API on either app, only
+ *    the add-in's redirect URIs on that one.
+ * A malformed OUTLOOK_ADDIN_CLIENT_ID switches the add-in off rather than
+ * quietly falling back to the other mode.
+ *
  * When the flag is set but the rest is not, the add-in stays off and the only
  * symptom is a 404 on its manifest, so the reason is logged, once per process.
  */
-export function outlookAddinConfig(): { clientId: string; tenantId: string } | null {
+interface OutlookAddinConfig {
+  /** The app registration the add-in signs in with. */
+  clientId: string;
+  tenantId: string;
+  token: 'api' | 'id';
+}
+
+export function outlookAddinConfig(): OutlookAddinConfig | null {
   if (env('OUTLOOK_ADDIN_ENABLED')?.toLowerCase() !== 'true') return null;
-  if (!teamsGraphEnabled()) return outlookAddinOff('it needs TEAMS_GRAPH_ENABLED=true');
-  const microsoft = microsoftConfig();
-  if (!microsoft) {
-    return outlookAddinOff(
-      'it needs Microsoft sign-in (MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET set, MICROSOFT_ENABLED not "false")',
-    );
-  }
-  if (!GUID_RE.test(microsoft.clientId)) {
+  const graph = graphInOneTenant("the add-in's tokens are checked against that one tenant id");
+  if ('off' in graph) return outlookAddinOff(graph.off);
+  if (!GUID_RE.test(graph.clientId)) {
     return outlookAddinOff("MICROSOFT_CLIENT_ID must be the app registration's client id, a GUID");
   }
-  if (!GUID_RE.test(microsoft.tenantId)) {
-    return outlookAddinOff(
-      `MICROSOFT_TENANT_ID must be the tenant id, a GUID, not "${microsoft.tenantId}": ` +
-        "the add-in's tokens are checked against that one tenant id",
-    );
+  const { tenantId } = graph;
+  const dashboardClient = graph.clientId.toLowerCase();
+
+  const addinClient = env('OUTLOOK_ADDIN_CLIENT_ID')?.toLowerCase();
+  if (!addinClient || addinClient === dashboardClient) {
+    return { clientId: dashboardClient, tenantId, token: 'api' };
   }
-  return { clientId: microsoft.clientId.toLowerCase(), tenantId: microsoft.tenantId.toLowerCase() };
+  if (!GUID_RE.test(addinClient)) {
+    return outlookAddinOff(`OUTLOOK_ADDIN_CLIENT_ID must be an app registration's client id, a GUID, not "${addinClient}"`);
+  }
+  return { clientId: addinClient, tenantId, token: 'id' };
 }
 
 let outlookAddinOffLogged = false;
@@ -179,9 +197,64 @@ let outlookAddinOffLogged = false;
 function outlookAddinOff(reason: string): null {
   if (!outlookAddinOffLogged) {
     outlookAddinOffLogged = true;
-    console.warn(`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: ${reason}. See docs/outlook-addin.md.`);
+    console.warn(`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: ${reason}. See public/docs/setup-outlook-addin.md.`);
   }
   return null;
+}
+
+/**
+ * The invite mailbox: a shared mailbox (TEAMS_INVITE_MAILBOX, e.g.
+ * os2taletiltekst@syddjurs.dk) that people invite to a Teams meeting to have it
+ * switched on. The app reads its calendar with an app-only Graph token and arms
+ * each meeting with the organizer's own delegated grant, so it needs everything
+ * the Graph integration needs, and a tenant id: app-only tokens are issued by
+ * one named tenant, never by `common`.
+ *
+ * Returns the mailbox lower-cased, or null when it is off. When the variable is
+ * set but the rest is not, invitations to the mailbox silently do nothing, so
+ * the reason is logged, once per process.
+ */
+export function teamsInviteConfig(): { mailbox: string } | null {
+  const value = env('TEAMS_INVITE_MAILBOX');
+  if (!value) return null;
+  const graph = graphInOneTenant('app-only Graph tokens are issued by that one tenant');
+  if ('off' in graph) return teamsInviteOff(graph.off);
+  if (!z.string().email().safeParse(value).success) {
+    return teamsInviteOff(`TEAMS_INVITE_MAILBOX must be the mailbox's e-mail address, not "${value}"`);
+  }
+  return { mailbox: value.toLowerCase() };
+}
+
+let teamsInviteOffLogged = false;
+
+function teamsInviteOff(reason: string): null {
+  if (!teamsInviteOffLogged) {
+    teamsInviteOffLogged = true;
+    console.warn(
+      `[invite] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: ${reason}. See public/docs/setup-outlook-addin.md.`,
+    );
+  }
+  return null;
+}
+
+/**
+ * What the features built on the Graph integration in one named tenant (the
+ * Outlook add-in, the invite mailbox) both require: Graph on, Microsoft sign-in
+ * configured, and MICROSOFT_TENANT_ID a tenant id. `tenantUse` says why the
+ * feature needs that one tenant. The tenant id comes back lower-cased.
+ */
+function graphInOneTenant(tenantUse: string): { clientId: string; tenantId: string } | { off: string } {
+  if (!teamsGraphEnabled()) return { off: 'it needs TEAMS_GRAPH_ENABLED=true' };
+  const microsoft = microsoftConfig();
+  if (!microsoft) {
+    return {
+      off: 'it needs Microsoft sign-in (MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET set, MICROSOFT_ENABLED not "false")',
+    };
+  }
+  if (!GUID_RE.test(microsoft.tenantId)) {
+    return { off: `MICROSOFT_TENANT_ID must be the tenant id, a GUID, not "${microsoft.tenantId}": ${tenantUse}` };
+  }
+  return { clientId: microsoft.clientId, tenantId: microsoft.tenantId.toLowerCase() };
 }
 
 /**

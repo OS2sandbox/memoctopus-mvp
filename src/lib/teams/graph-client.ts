@@ -4,6 +4,7 @@ import {
   teamsGraphEnabled,
   teamsGraphScopes,
 } from '@/lib/auth/providers';
+import { getAppAccessToken } from './app-token';
 
 // ─── Microsoft Graph, called as the signed-in user ────────────────────────────
 // Delegated auth, not application permissions: better-auth already stores the
@@ -11,7 +12,8 @@ import {
 // every Graph call here rides on the user's own consent. That is what lets a
 // customer set this up with one "Grant admin consent" click instead of the
 // per-user `New-CsApplicationAccessPolicy` PowerShell dance that application
-// permissions require.
+// permissions require. The one exception is reading the invite mailbox's
+// calendar, which belongs to no user: graphAppJson, with app-token.ts.
 
 /** Scopes an OIDC login gives us for free — never part of a consent gap. */
 const OIDC_SCOPES = new Set(['openid', 'profile', 'email', 'offline_access']);
@@ -447,10 +449,17 @@ async function discard(res: Response): Promise<void> {
   await res.body?.cancel().catch(() => {});
 }
 
+/** Where a Graph call gets its bearer: once up front, and anew after a 401. */
+type TokenSource = (options?: { forceRefresh?: boolean }) => Promise<string>;
+
+function delegatedToken(userId: string): TokenSource {
+  return ({ forceRefresh } = {}) => (forceRefresh ? forceRefreshToken(userId) : getGraphAccessToken(userId));
+}
+
 /**
- * One Graph call. Returns the raw Response on 2xx so callers can stream a
- * recording body straight to disk (and on a 3xx when the caller follows
- * redirects itself); every other status becomes a typed GraphError.
+ * One Graph call as the signed-in user. Returns the raw Response on 2xx so
+ * callers can stream a recording body straight to disk (and on a 3xx when the
+ * caller follows redirects itself); every other status becomes a typed GraphError.
  *
  * Three things are repeated here so no caller has to: a 401 once with a forced
  * token refresh, a 429/503 that says how long to wait (see the constants), and
@@ -462,9 +471,18 @@ export async function graphFetch(
   init: RequestInit = {},
   options: { timeoutMs?: number } = {},
 ): Promise<Response> {
+  return fetchWithToken(delegatedToken(userId), path, init, options);
+}
+
+async function fetchWithToken(
+  tokenFor: TokenSource,
+  path: string,
+  init: RequestInit,
+  options: { timeoutMs?: number },
+): Promise<Response> {
   const { url, isGraph } = resolveUrl(path);
   const timeoutMs = options.timeoutMs ?? GRAPH_TIMEOUT_MS;
-  let token = isGraph ? await getGraphAccessToken(userId) : null;
+  let token = isGraph ? await tokenFor() : null;
   let refreshed = false;
   let retries = 0;
   let waitedMs = 0;
@@ -481,9 +499,9 @@ export async function graphFetch(
       refreshed = true;
       await discard(res);
       // Someone else may have refreshed since this call took its token; only
-      // force one when better-auth still hands back the token that was refused.
-      const current = await getGraphAccessToken(userId);
-      token = current !== token ? current : await forceRefreshToken(userId);
+      // force one when the source still hands back the token that was refused.
+      const current = await tokenFor();
+      token = current !== token ? current : await tokenFor({ forceRefresh: true });
       continue;
     }
 
@@ -542,7 +560,18 @@ export async function graphJson<T>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const res = await graphFetch(userId, path, init);
+  return readJson<T>(await graphFetch(userId, path, init));
+}
+
+/**
+ * {@link graphJson} as the app itself (app-token.ts), for the invite mailbox.
+ * Paging (`@odata.nextLink`) is the caller's business.
+ */
+export async function graphAppJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return readJson<T>(await fetchWithToken(getAppAccessToken, path, init, {}));
+}
+
+async function readJson<T>(res: Response): Promise<T> {
   try {
     return (await res.json()) as T;
   } catch (err) {
