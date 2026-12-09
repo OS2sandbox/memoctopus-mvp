@@ -259,6 +259,21 @@ OneDrive, and for 24 hours once it has been deleted. The OneDrive delete is queu
 when the browser acknowledges the transcript, and never when the app fell back to
 Teams' own transcript, so a failed or abandoned hand-off never costs the recording.
 
+### Outlook button and invite mailbox (optional)
+
+Two more ways in, both built on the Teams integration above and both **off** unless
+set: a button on Outlook's meeting form (`OUTLOOK_ADDIN_ENABLED=true`) and a shared
+mailbox that switches on any Teams meeting it is invited to
+(`TEAMS_INVITE_MAILBOX`). Both need `TEAMS_GRAPH_ENABLED=true` and a tenant-id
+`MICROSOFT_TENANT_ID`, and both are read at runtime: a restart is enough, no
+`--build`. A deployment that sets neither behaves exactly as without them.
+
+Turning them on also takes changes to the app registration, an upload in the
+Microsoft 365 admin center and, for the mailbox, Exchange PowerShell. The IT admin's
+step-by-step guide, with a check after each step and troubleshooting, is
+[`public/docs/setup-outlook-addin.md`](public/docs/setup-outlook-addin.md) (in
+Danish); how it works is in [`docs/outlook-addin.md`](docs/outlook-addin.md).
+
 ## Login, roles and audit: where the facts live
 
 Nothing about login methods, roles or the audit log is repeated here. Each fact has one home:

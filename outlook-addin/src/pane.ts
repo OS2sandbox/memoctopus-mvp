@@ -18,6 +18,7 @@ import {
   readIsRecurring,
   readJoinLink,
   readTimes,
+  SIGN_IN_UNSUPPORTED,
   writeArmedId,
 } from './meeting';
 import { getOffice, type OfficeApi, type OrganizerItem } from './office';
@@ -188,11 +189,7 @@ export async function start(): Promise<void> {
     return;
   }
   if (!office.context.requirements.isSetSupported('NestedAppAuth', '1.1')) {
-    say(
-      'Denne version af Outlook understøtter ikke det login, OS2taletiltekst bruger. ' +
-        'Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst.',
-      'error',
-    );
+    say(SIGN_IN_UNSUPPORTED, 'error');
     return;
   }
 

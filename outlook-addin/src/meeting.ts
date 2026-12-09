@@ -36,6 +36,14 @@ export async function readJoinLink(office: OfficeApi, item: OrganizerItem): Prom
   }
 }
 
+/**
+ * For an Outlook without nested app authentication (classic Outlook before build
+ * 2409, Office LTSC), where no sign-in can work. Shown by the pane and by the
+ * command, so it fits the notification bar's 150 characters.
+ */
+export const SIGN_IN_UNSUPPORTED =
+  'Denne Outlook-version kan ikke logge ind i OS2taletiltekst. Brug Outlook på nettet eller det nye Outlook, eller indsæt mødelinket i OS2taletiltekst.';
+
 /** Danish text for a body without one usable Teams link. */
 export function noLinkMessage(result: Exclude<JoinLinkFromBody, { ok: true }>): string {
   switch (result.reason) {

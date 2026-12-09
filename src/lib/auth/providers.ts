@@ -244,7 +244,7 @@ let outlookAddinOffLogged = false;
 function outlookAddinOff(reason: string): null {
   if (!outlookAddinOffLogged) {
     outlookAddinOffLogged = true;
-    console.warn(`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: ${reason}. See docs/outlook-addin.md.`);
+    console.warn(`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: ${reason}. See public/docs/setup-outlook-addin.md.`);
   }
   return null;
 }
@@ -278,7 +278,7 @@ function teamsInviteOff(reason: string): null {
   if (!teamsInviteOffLogged) {
     teamsInviteOffLogged = true;
     console.warn(
-      `[invite] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: ${reason}. See docs/outlook-addin.md.`,
+      `[invite] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: ${reason}. See public/docs/setup-outlook-addin.md.`,
     );
   }
   return null;

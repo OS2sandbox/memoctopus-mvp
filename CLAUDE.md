@@ -283,8 +283,10 @@ Recordings folder (recording cleanup, above), and it is dropped with
 start/end off the `onlineMeeting` itself, so nothing is lost. Danish copy for the route's error codes
 lives in `src/components/dashboard/arm-error-message.ts`.
 
-**Outlook add-in** (docs/outlook-addin.md): a second entry point. The task pane
-(`outlook-addin/src/`, built into `public/outlook-addin/` by `npm run build`) reads the
+**Outlook add-in** (docs/outlook-addin.md; the admin's setup guide is
+public/docs/setup-outlook-addin.md, keep the two in step): a second entry point. The add-in's
+command, "Teams-møde med referat" (the task pane on clients without `VersionOverridesV1_1`;
+`outlook-addin/src/`, built into `public/outlook-addin/` by `npm run build`), reads the
 join link from the meeting body and calls `POST /api/outlook/meetings` with an NAA
 bearer token, verified in `src/lib/outlook/addin-auth.ts` and mapped to the user by
 `sub` (or, with `OUTLOOK_ADDIN_CLIENT_ID`, an ID token of the add-in's own app

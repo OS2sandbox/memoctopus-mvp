@@ -9,6 +9,7 @@ vi.mock('./api', async (importOriginal) => ({
 
 import { ApiError, armMeeting, checkReady } from './api';
 import { getBearerToken, loadConfig } from './auth';
+import { SIGN_IN_UNSUPPORTED } from './meeting';
 import { insertMeeting } from './provider';
 import type { AsyncResult, CustomProperties, EmailAddressDetails, OfficeApi, ProviderItem } from './office';
 
@@ -24,7 +25,7 @@ const note = (id: string, joinUrl = JOIN, start = START) => JSON.stringify({ id,
 /** An appointment on Outlook's form. `saveAsync` is there to prove it is never called. */
 function fake(
   body: string,
-  { armedNote = null as string | null, required = [] as EmailAddressDetails[], optional = [] as EmailAddressDetails[] } = {},
+  { armedNote = null as string | null, required = [] as EmailAddressDetails[], optional = [] as EmailAddressDetails[], naa = true } = {},
 ) {
   const notices: { type: string; message: string }[] = [];
   const store = new Map<string, unknown>(armedNote ? [['os2taletiltekstMeetingId', armedNote]] : []);
@@ -60,7 +61,10 @@ function fake(
   const office = {
     CoercionType: { Html: 'html', Text: 'text' },
     AsyncResultStatus: { Succeeded: 'succeeded', Failed: 'failed' },
-    context: { mailbox: { item, userProfile: { emailAddress: 'anna@syddjurs.dk' } } },
+    context: {
+      mailbox: { item, userProfile: { emailAddress: 'anna@syddjurs.dk' } },
+      requirements: { isSetSupported: (name: string) => name !== 'NestedAppAuth' || naa },
+    },
   } as unknown as OfficeApi;
   return { item, office, notices, saveAsync, store, attendees };
 }
@@ -78,6 +82,19 @@ beforeEach(() => {
 });
 
 describe('insertMeeting ("Teams-møde med referat")', () => {
+  it('says the Outlook version cannot sign in, and touches nothing, without NAA', async () => {
+    vi.mocked(loadConfig).mockResolvedValue({ inviteAddress: INVITE } as never);
+    vi.mocked(getBearerToken).mockClear();
+    const { office, item, notices, attendees } = fake('', { naa: false });
+
+    expect(await insertMeeting(office, item)).toBe('failed');
+
+    expect(notices).toEqual([{ type: 'errorMessage', message: SIGN_IN_UNSUPPORTED }]);
+    expect(getBearerToken).not.toHaveBeenCalled();
+    expect(armMeeting).not.toHaveBeenCalled();
+    expect(attendees.optional).toEqual([]);
+  });
+
   it('arms the Teams meeting already in the invitation, without saving', async () => {
     const { item, office, notices, saveAsync, store } = fake(OUTLOOK_TEAMS_BODY);
     expect(await insertMeeting(office, item)).toBe('armed');

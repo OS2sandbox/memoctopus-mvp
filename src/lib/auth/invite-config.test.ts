@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // teamsInviteConfig() decides whether the invite mailbox is read. When an operator
@@ -69,7 +70,8 @@ describe('teamsInviteConfig', () => {
     const [message] = warn.mock.calls[0] as [string];
     expect(message).toMatch(/^\[invite\] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: /);
     expect(message).toMatch(reason);
-    expect(message).toMatch(/See docs\/outlook-addin\.md\.$/);
+    const guide = /See (\S+)\.$/.exec(message)?.[1];
+    expect(guide && existsSync(guide)).toBe(true);
     expect(message).not.toContain('secret');
   });
 });

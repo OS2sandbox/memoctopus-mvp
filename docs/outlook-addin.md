@@ -1,6 +1,7 @@
 # The Outlook add-in
 
-A button on Outlook's meeting form, **OS2taletiltekst**, that switches the Teams
+A button on Outlook's meeting form, **Teams-møde med referat** (**OS2taletiltekst**
+on clients without `VersionOverridesV1_1`), that switches the Teams
 integration on for a meeting, so nobody has to paste the join link into the
 dashboard. Everything after the button is the existing Graph pipeline
 (`src/lib/teams/`).
@@ -14,12 +15,12 @@ from 1.2 the button does it directly, see [Manifest 1.2](#manifest-12-one-button
 
 ## How it works
 
-1. The organizer opens a Teams meeting in Outlook and presses the button. The task
-   pane (`outlook-addin/src/`, served from `/outlook-addin/taskpane.html` on this
-   host) reads the meeting text and finds the Teams link with
+1. The organizer opens a Teams meeting in Outlook and presses the button. The button
+   (the pane on clients without `VersionOverridesV1_1`; `outlook-addin/src/`, served
+   from `/outlook-addin/` on this host) reads the meeting text and finds the Teams link with
    `src/lib/outlook/join-link-from-body.ts`. In new Outlook and Outlook on the web
    the link is only in the text once the invitation has been sent.
-2. The pane signs in with **nested app authentication (NAA)**: Outlook brokers an
+2. It signs in with **nested app authentication (NAA)**: Outlook brokers an
    Entra access token for this app's own API (`api://<client-id>/access_as_user`),
    silently, or with a Microsoft pop-up the first time.
 3. It calls `POST /api/outlook/meetings` with that token. The server verifies it
@@ -45,8 +46,9 @@ then the recording stays where Teams put it, in the organizer's OneDrive. Openin
 starts the fetch with the user there to collect the transcript. As for any Teams
 meeting, the recording is then deleted from OneDrive once the user's browser has
 saved the transcript, unless `TEAMS_DELETE_RECORDING=false` or
-`TEAMS_ARTIFACT_MODE=transcript-only`, where it is never deleted. The pane's note
-says which applies (`deletesRecording` from `GET /api/outlook/config`). A meeting
+`TEAMS_ARTIFACT_MODE=transcript-only`, where it is never deleted. On clients that
+still get the pane (no `VersionOverridesV1_1`), its note says which applies
+(`deletesRecording` from `GET /api/outlook/config`); the 1.2 button does not. A meeting
 nobody opens within 30 days (`OUTLOOK_UNOPENED_GIVE_UP_MS`) is marked failed and is
 never fetched, even if it is opened later. Its recording is not deleted by us
 (nothing was downloaded to identify it by); it stays under the tenant's own Teams
@@ -55,74 +57,60 @@ retention. See `isDeferred()` in `src/lib/teams/store.ts` and the top of
 
 ## Turning it on
 
-### 1. The app registration (Entra admin, once)
+**The IT admin's step-by-step guide is
+[`public/docs/setup-outlook-addin.md`](../public/docs/setup-outlook-addin.md)** (in
+Danish, like the Teams guide; the app serves it at `/docs/setup-outlook-addin.md`). It
+covers the app registration, the server, deploying the add-in, the invite mailbox, how
+to check each step, troubleshooting and turning it off again. Keep the steps there;
+this section is only the outline.
 
-On the **existing** app registration the dashboard signs in with (the one in
-`MICROSOFT_CLIENT_ID`). All three are additive; the dashboard's sign-in is unaffected.
+1. **The app registration** the dashboard signs in with (`MICROSOFT_CLIENT_ID`) gets
+   two redirect URIs under *Single-page application*, `brk-multihub://<this host>` and
+   `brk-9199bf20-a13f-4107-85dc-02114787ef48://<this host>` (the host only, the second
+   being Outlook on the web's own broker), an exposed API `api://<client-id>` with the
+   scope `access_as_user`, and admin consent for that scope. All of it is additive; the
+   dashboard's sign-in is unaffected.
+2. **The server:** `OUTLOOK_ADDIN_ENABLED=true` (needs `TEAMS_GRAPH_ENABLED=true` and a
+   tenant-id `MICROSOFT_TENANT_ID`), optionally `OUTLOOK_ADDIN_ALLOWED_USERS`, then a
+   restart. The manifest is served at `https://<this host>/outlook-addin/manifest.xml`,
+   built from `BETTER_AUTH_URL`. A 404 there means the add-in stayed off, and the log
+   says why, once per start
+   (`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: …`).
+3. **Microsoft 365 admin center → Integrated apps → Upload custom apps**, as the manifest
+   **file** (the URL option needs the server to be reachable from Microsoft's cloud),
+   assigned to users or a group. Up to 24 hours before the button shows.
+4. Optionally the **invite mailbox**, below.
 
-| Where | What |
-|---|---|
-| Authentication → Add a platform → Single-page application | Two redirect URIs, both under *Single-page application* (not *Web*): `brk-multihub://<this host>` and `brk-9199bf20-a13f-4107-85dc-02114787ef48://<this host>`, e.g. `brk-multihub://taletiltekst.example.dk`. The host only: no `https://`, no path. The second is Outlook on the web's own broker; without it sign-in there fails with AADSTS700046 |
-| Expose an API | Application ID URI `api://<client-id>`; add scope `access_as_user` (who can consent: admins and users; enabled) |
-| API permissions → Add → My APIs → this app | Delegated `access_as_user`, then **Grant admin consent** |
-| Manifest | `"requestedAccessTokenVersion": 2` (v2 tokens; v1 is accepted too) |
+`OUTLOOK_ADDIN_ID` gives a deployment its own add-in id, for when two deployments
+(staging and production) share a tenant. Changing it on a deployment users already
+have makes a new add-in, which the admin uploads and assigns again.
 
-#### Alternative: the add-in's own app registration (`OUTLOOK_ADDIN_CLIENT_ID`)
+### The add-in's own app registration (`OUTLOOK_ADDIN_CLIENT_ID`)
 
-When the Microsoft 365 admin center deploys the add-in, it creates a second app
-registration of its own, usually with the add-in's name (created by "Office 365
-Portal", with the add-in listed under `addIns` in its manifest). If the dashboard's
-registration cannot be changed, the add-in can sign in with that one instead:
+When the Microsoft 365 admin center deploys the add-in, it creates an app registration
+of its own, usually with the add-in's name. If the dashboard's registration cannot be
+changed, the add-in can sign in with that one instead: it gets the two `brk-…://`
+redirect URIs and nothing else, and `OUTLOOK_ADDIN_CLIENT_ID` is set to its client id.
 
-| Where (on the add-in's registration) | What |
-|---|---|
-| Authentication → Single-page application | The same two `brk-…://<this host>` redirect URIs as above. If the page refuses them, the *Microsoft Graph App Manifest* tab takes them under `"spa"` → `"redirectUris"` |
-| API permissions | Nothing to add. If the tenant does not let users consent, **Grant admin consent** for sign-in (`openid`, `profile`) when the pop-up asks for approval |
+The add-in then asks for that app's **ID token** instead of an access token, and the
+server (`verifyAddinIdToken()`) checks its signature, issuer and `tid` (our tenant),
+audience (that app), that it is an ID token, and that it carries an `oid`. `sub`
+differs per app registration, so the user is found by **object id** instead: the `oid`
+in the ID token better-auth stored at their dashboard sign-in. Nothing about Graph
+changes; every Graph call still uses the user's dashboard grant. Leave the variable
+empty to go back to the dashboard's registration.
 
-Then set `OUTLOOK_ADDIN_CLIENT_ID=<that app's client id>` on the server. The add-in
-asks for that app's **ID token** instead of an access token, and the server
-(`verifyAddinIdToken()`) checks its signature, issuer and `tid` (our tenant), audience
-(that app), that it is an ID token, and that it carries an `oid`. `sub` differs per
-app registration, so the user is found by **object id** instead: the `oid` in the ID
-token better-auth stored at their dashboard sign-in. Nothing about Graph changes;
-every Graph call still uses the user's dashboard grant. Leave the variable empty to go
-back to the dashboard's registration.
+### Changing the manifest
 
-### 2. The server
+When `src/lib/outlook/manifest.ts` changes, bump `ADDIN_VERSION`; the admin uploads
+the new file, because the admin center keeps the file it was given (the guide's "Når
+der kommer en ny version af knappen" tells them how). `manifest.test.ts` pins a hash of
+the output to the version, so a change without a bump fails the tests. Changes to the
+pane itself (`outlook-addin/src/`) need only a deploy.
 
-```bash
-OUTLOOK_ADDIN_ENABLED=true   # needs TEAMS_GRAPH_ENABLED=true and a tenant-id MICROSOFT_TENANT_ID
-OUTLOOK_ADDIN_ALLOWED_USERS=someone@example.dk   # optional: only these users; empty = everyone
-OUTLOOK_ADDIN_CLIENT_ID=     # optional: the add-in's own app registration (see above)
-docker compose … up -d app   # a restart is enough; the add-in is built into the image
-```
-
-The manifest is then served at `https://<this host>/outlook-addin/manifest.xml`.
-If it answers 404 although the flag is set, the server log says why, once per
-start (`[outlook] OUTLOOK_ADDIN_ENABLED=true, but the add-in stays off: …`).
-
-Outlook and the admin center tell add-ins apart by the manifest's id. Every
-deployment uses the same one unless told otherwise, so when two deployments share
-a tenant (staging and production), give all but one its own:
-
-```bash
-OUTLOOK_ADDIN_ID=<a new GUID>   # e.g. from `uuidgen`; must be a GUID, or the manifest is refused
-```
-
-Leave it unset on the deployment users already have: changing the id makes a new
-add-in, which the admin uploads and assigns again (and removes the old one).
-
-### 3. Deploying the add-in (Exchange or Global admin)
-
-Microsoft 365 admin center → **Settings → Integrated apps → Upload custom apps** →
-app type *Office Add-in* → upload the manifest **file** (the URL option needs the
-server to be reachable from Microsoft's cloud). Assign it to specific users or a
-group. It can take up to 24 hours before the button appears in Outlook.
-
-When `src/lib/outlook/manifest.ts` changes, bump `ADDIN_VERSION` and upload the new
-file: the admin center keeps the file it was given. `manifest.test.ts` pins a hash
-of the output to the version, so a change without a bump fails the tests. Changes
-to the pane itself (`outlook-addin/src/`) need only a deploy.
+Moving from 1.0 took about a day to reach Outlook. **Rolling back** means updating
+the add-in with an older manifest again, built for this host by `buildManifest()` as
+of commit `e595ba65` (1.1) or `98fd3ab` (1.0).
 
 ### Working on the pane
 
@@ -168,20 +156,22 @@ Tried and dropped (2026-11-06), so nobody tries them again:
 - **Outlook putting the add-in in place of its Teams toggle**, as Microsoft documents
   for online-meeting providers: on the web it shows up as a menu beside the pane button.
 
+Arming before send without the reopen would take `Calendars.Read` on the users'
+calendars, which is ruled out. The invite mailbox below gets the same result by
+reading one shared mailbox's calendar instead.
+
 ### Manifest 1.2: one button
 
 Manifest 1.2.0.0 drops the pane button for current clients (`VersionOverridesV1_1`),
 so **Teams-møde med referat** is the add-in's only button. Next to the pane button,
 Outlook showed the two as a menu under the add-in's name, and users had to guess
 which one to press. Clients without `VersionOverridesV1_1` keep the pane button, the
-only command they have. Nothing is lost: a meeting is switched off by removing
-OS2taletiltekst as a participant (the invite mailbox), or with **Slå fra** in the
-dashboard. The admin must upload the new manifest, and Outlook can take up to 24 hours
-to show the change; the 1.1 manifest keeps working until then.
-
-Arming before send without the reopen would take `Calendars.Read` on the users'
-calendars, which is ruled out. The invite mailbox below gets the same result by
-reading one shared mailbox's calendar instead.
+only command they have. Switching off is still covered: removing OS2taletiltekst as a
+participant (the invite mailbox), or **Slå fra** in the dashboard. The pane's
+recording note and its recurring-series notice are not (see
+[The storage rule](#the-storage-rule) and the Limits at the end). The admin must upload
+the new manifest, and Outlook can take up to 24 hours to show the change; the 1.1
+manifest keeps working until then.
 
 ## The invite mailbox
 
@@ -244,36 +234,27 @@ the organizer's next update would otherwise pass. An organizer whose meeting was
 refused this way can still press **Teams-møde med referat** on the sent meeting, which
 switches it on directly from the Teams link.
 
-### Setting it up (Exchange admin, about 15 minutes)
+### Setting it up
 
-In Exchange Online PowerShell (`Connect-ExchangeOnline`), with the dashboard app's
-client id as `<APP-ID>` and its **Enterprise application** Object ID (not the one
-under App registrations) as `<OBJECT-ID>`:
+Step by step, with the PowerShell, in the guide's *Del B*
+([`public/docs/setup-outlook-addin.md`](../public/docs/setup-outlook-addin.md)). In
+outline, the Exchange admin:
 
-```powershell
-# A shared mailbox: no licence, internal senders only, invitations go into its calendar
-New-Mailbox -Shared -Name "OS2taletiltekst" -DisplayName "OS2taletiltekst" -Alias os2taletiltekst -PrimarySmtpAddress os2taletiltekst@<kommune>.dk
-Set-Mailbox os2taletiltekst@<kommune>.dk -RequireSenderAuthenticationEnabled $true
-Set-CalendarProcessing os2taletiltekst@<kommune>.dk -AutomateProcessing AutoUpdate
-
-# Nobody sees its calendar (its busy times would skew the Scheduling Assistant)
-$cal = (Get-MailboxFolderStatistics os2taletiltekst@<kommune>.dk -FolderScope Calendar | Select-Object -First 1).FolderPath -replace '/','\'
-Set-MailboxFolderPermission "os2taletiltekst@<kommune>.dk:$cal" -User Default -AccessRights None
-
-# The app may read this one calendar, and no other (RBAC for Applications)
-New-ServicePrincipal -AppId <APP-ID> -ObjectId <OBJECT-ID> -DisplayName "OS2taletiltekst"
-New-ManagementScope -Name "OS2taletiltekst-kalender" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'os2taletiltekst@<kommune>.dk'"
-New-ManagementRoleAssignment -Name "OS2taletiltekst-kalender-laes" -App <APP-ID> -Role "Application Calendars.Read" -CustomResourceScope "OS2taletiltekst-kalender"
-
-# Check: InScope True for the mailbox, False for anyone else
-Test-ServicePrincipalAuthorization -Identity <APP-ID> -Resource os2taletiltekst@<kommune>.dk
-```
+1. creates a **shared mailbox** (no licence), internal senders only, with
+   `AutomateProcessing AutoUpdate` so invitations land in its calendar;
+2. locks it down: calendar default permission `None` (its busy times would skew the
+   Scheduling Assistant), **no FullAccess holders**, and an MRM retention policy that
+   deletes its items after 30 days. MRM ages a calendar item from the meeting's **end**,
+   which matters: a rule that counted from arrival would delete meetings booked more
+   than 30 days ahead, and the poller switches a future meeting off when it vanishes;
+3. grants the dashboard app Exchange's **Application Calendars.Read** role scoped to that
+   one mailbox (RBAC for Applications: `New-ServicePrincipal`, `New-ManagementScope`,
+   `New-ManagementRoleAssignment`), checked with `Test-ServicePrincipalAuthorization`.
+   It can take up to two hours to take effect.
 
 **Never grant `Calendars.Read` under API permissions in Entra**: that is every
-calendar in the tenant and bypasses the scope. The role assignment can take up to two
-hours to take effect. Give nobody FullAccess to the mailbox, and delete its items
-after 30 days with a retention policy: it holds the subject, text and attendee list
-of every meeting switched on this way.
+calendar in the tenant and bypasses the scope. The mailbox holds the subject, text and
+attendee list of every meeting switched on this way, hence the lock-down.
 
 Then on the server:
 
@@ -285,6 +266,7 @@ With it unset, nothing new runs and the add-in behaves as before. If it is set b
 stays off, the log says why, once per start
 (`[invite] TEAMS_INVITE_MAILBOX is set, but the invite mailbox stays off: …`). The
 manifest does not change, so Outlook needs no new upload.
+`scripts/invite-mailbox-check.mjs` shows what the app sees in the calendar.
 
 ### Limits
 
@@ -306,28 +288,20 @@ manifest does not change, so Outlook needs no new upload.
   Microsoft (the calendar entry, `onlineMeeting.joinUrl` on an attendee's copy, the
   attendee list of a forwarded copy). The first deployment is a pilot that checks it.
 
-**It must be admin-installed.** Moving from 1.0: Integrated Apps → *OS2taletiltekst*
-→ update it with the new `manifest.xml`; it took about a day to reach Outlook.
-**Rolling back** to 1.0 = updating it with a 1.0 manifest again: `buildManifest()` as
-of commit `98fd3ab`, for this host.
-
 ## When it does not work
 
 **"Mødet har endnu intet Teams-link."** In new Outlook and Outlook on the web the
 Teams link only lands in the meeting text once the invitation is sent. Send it, open
 the meeting again from the calendar, and press the button.
 
-**"Microsoft-login mislykkedes … Fejlkode: …"** The pane shows the code Entra or
-MSAL gave. The full error is in the browser console (F12), on the line starting
-`[os2taletiltekst]`; its Correlation ID finds the attempt in Entra's sign-in logs.
+**"Microsoft-login mislykkedes … Fejlkode: …"** The button (the pane on clients
+without `VersionOverridesV1_1`) shows the code Entra or MSAL gave. The full error is
+in the browser console (F12), on the line starting `[os2taletiltekst]`; its
+Correlation ID finds the attempt in Entra's sign-in logs.
 
-| Code | Cause | Fix (app registration) |
-|---|---|---|
-| `AADSTS700046` "Reply Address must have scheme brk-…://" | The redirect URI for that Outlook's broker is missing, or registered as *Web* | Add the URI the message names, `brk-<id>://<this host>`, under *Single-page application* |
-| `AADSTS50011` | Redirect URI does not match the host | Check the host in both `brk-…://` URIs is exactly the one the add-in loads from |
-| `AADSTS500011` "resource principal … not found" | Application ID URI is not `api://<client-id>` | Expose an API → set it to `api://<client-id>` |
-| `AADSTS65001` | No consent for `access_as_user` | API permissions → Grant admin consent |
-| `AADSTS53003` | Conditional Access blocks the sign-in | An exception for the app, or for NAA |
+The codes and their fixes (AADSTS700046, 50011, 500011, 65001, 53003), and what the
+invite mailbox's log reasons mean, are in the guide's *Fejlsøgning*
+([`public/docs/setup-outlook-addin.md`](../public/docs/setup-outlook-addin.md)).
 
 Lines in the console from Outlook itself (`owa.*.js`, `[Violation] … unload is not
 allowed`) are Outlook's own and unrelated.
@@ -338,12 +312,15 @@ allowed`) are Outlook's own and unrelated.
 - The button is only on the organizer's meeting form (the manifest declares
   `AppointmentOrganizerCommandSurface` alone): an invitee never sees it. Someone
   who organizes the appointment in Outlook but not the Teams meeting behind its
-  link (a pasted link, a delegate) gets the meeting registered, and the pane says
-  the Teams organizer must start transcription.
+  link (a pasted link, a delegate) gets the meeting registered, and the button's
+  notice says the Teams organizer must start transcription.
 - A recurring series is one Teams meeting. Switching OS2taletiltekst on for any
   occurrence sets automatic recording on that meeting, so Teams records every
   occurrence; only the ones switched on are fetched, and the other recordings stay
-  in Teams. The pane says so on a recurring appointment, but does not refuse.
-- Classic Outlook older than build 2409 and Office LTSC have no NAA; the pane says
-  so, and the Mødelink box still works.
+  in Teams. The pane says so on a recurring appointment; the 1.2 button does not.
+  Neither refuses.
+- Classic Outlook older than build 2409 and Office LTSC have no NAA. These clients
+  read `VersionOverridesV1_1` and so get the 1.2 button; it checks for NAA before
+  anything else, as the pane does, and says so (`SIGN_IN_UNSUPPORTED` in
+  `outlook-addin/src/meeting.ts`). The Mødelink box still works.
 - A Conditional Access rule "Require approved client app" blocks NAA for its users.
