@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, waitFor, act } from '@testing-library/react';
+import { screen, waitFor, act, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { TranscriptReview } from './TranscriptReview';
 import { renderWithOnboarding } from '@/test/onboarding';
@@ -644,6 +644,138 @@ describe('TranscriptReview', () => {
     });
   });
 
+  // ── Copy transcript ────────────────────────────────────────────────────────
+
+  describe('copy transcript', () => {
+    function stubClipboard(writeText: (text: string) => Promise<void>) {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    it('copies the displayed transcript, with ticked PII replaced, and confirms', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      stubClipboard(writeText);
+      setup({
+        initialSegments: [{ ...SEG1, text: 'Hej Lars Jensen' }, SEG2, SEG3],
+        piiReplacements: [{ original: 'Lars Jensen', replacement: '[NAVN_1]', type: 'NAVN', segmentIndex: 0 }],
+      });
+
+      // fireEvent, not userEvent: userEvent intercepts navigator.clipboard.
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(
+          'Taler 1: Hej [NAVN_1]\n\nTaler 2: God morgen\n\nTaler 1: Tak for det',
+        );
+      });
+      expect(await screen.findByText('kopieret')).toHaveAttribute('role', 'status');
+    });
+
+    it('shows a visible label beside a larger icon', () => {
+      setup();
+      const button = screen.getByRole('button', { name: 'kopiér transskription' });
+      expect(within(button).getByText('kopiér')).toBeVisible();
+      expect(button.querySelector('svg')).toHaveAttribute('width', '18');
+    });
+
+    it('names the icon button on hover too', () => {
+      setup();
+      expect(screen.getByRole('button', { name: 'kopiér transskription' })).toHaveAttribute('title', 'kopiér transskription');
+    });
+
+    it('says so when the clipboard refuses', async () => {
+      stubClipboard(vi.fn().mockRejectedValue(new Error('denied')));
+      setup();
+
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      expect(await screen.findByText('kunne ikke kopiere')).toHaveAttribute('role', 'status');
+    });
+
+    it('disables the copy button when segments are empty', () => {
+      setup({ initialSegments: [] });
+      expect(screen.getByRole('button', { name: 'kopiér transskription' })).toBeDisabled();
+    });
+  });
+
+  // ── A meeting joined from several uploaded files ──────────────────────────
+
+  describe('several uploaded files', () => {
+    // Taler 1 talks across the boundary between the two files, at 6 s.
+    const SEGMENTS: TranscriptSegment[] = [
+      { speaker: 'Taler 1', start: 0, end: 5, text: 'Hej alle' },
+      { speaker: 'Taler 1', start: 6, end: 12, text: 'Vi fortsætter' },
+      { speaker: 'Taler 2', start: 13, end: 20, text: 'Tak for det' },
+    ];
+    const TWO_PARTS = [{ name: 'formøde.m4a', start: 0 }, { name: 'møde - 893.mp3', start: 5.5 }];
+
+    async function storeParts(audioParts?: { name: string; start: number }[]) {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue({ id: 'meeting-abc', ...(audioParts && { audioParts }) } as never);
+    }
+
+    afterEach(async () => {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+    });
+
+    it('marks where the second file begins and names the speaker again after it', async () => {
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      const before = screen.getByTestId('speaker-row-0');
+      const after = screen.getByTestId('speaker-row-1');
+      expect(before.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(divider.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(after).toHaveAttribute('data-continues', 'false');
+      expect(screen.queryByText(/^del 1/)).toBeNull();
+    });
+
+    it('marks it inside an open chapter too', async () => {
+      await storeParts(TWO_PARTS);
+      setup({
+        initialSegments: SEGMENTS,
+        initialChapters: [{ id: 'ch-1', title: 'Alt', summary: 'Alt', startTime: 0, endTime: 20, segmentIndices: [0, 1, 2] }],
+      });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      expect(divider.compareDocumentPosition(screen.getByTestId('speaker-row-1')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'false');
+    });
+
+    it('shows no divider for a meeting from one file', async () => {
+      await storeParts();
+      setup({ initialSegments: SEGMENTS });
+
+      await waitFor(async () => {
+        const { getMeeting } = await import('@/lib/storage');
+        expect(getMeeting).toHaveBeenCalled();
+      });
+      expect(screen.queryByText(/^del \d/)).toBeNull();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'true');
+    });
+
+    it('copies the divider with the transcript', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, writable: true, configurable: true });
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+      await screen.findByText('del 2 · møde - 893.mp3');
+
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(
+          'Taler 1: Hej alle\n\n– Del 2 · møde - 893.mp3 –\n\nTaler 1: Vi fortsætter\n\nTaler 2: Tak for det',
+        );
+      });
+    });
+  });
+
   // ── PII replacements ───────────────────────────────────────────────────────
 
   describe('PII replacements', () => {
@@ -856,6 +988,54 @@ describe('TranscriptReview', () => {
       await waitFor(() => {
         expect(screen.getByText('02:05')).toBeInTheDocument();
       });
+    });
+  });
+
+  // ── Reminder to delete an uploaded original ───────────────────────────────
+
+  describe('delete-original reminder', () => {
+    const REMINDER = /Husk at slette den oprindelige optagelse/;
+
+    afterEach(async () => {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+      vi.mocked(updateMeeting).mockResolvedValue(undefined);
+    });
+
+    // Backs getMeeting/updateMeeting with one stored record, so a dismissal is
+    // read back by the next mount the way IndexedDB would serve it.
+    async function storeMeeting(fields: Record<string, unknown>) {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      let stored = { id: 'meeting-abc', ...fields };
+      vi.mocked(getMeeting).mockImplementation(async () => ({ ...stored }) as never);
+      vi.mocked(updateMeeting).mockImplementation(async (_id, patch) => { stored = { ...stored, ...patch }; });
+    }
+
+    it('shows on the player of a meeting made from an uploaded file', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      setup({ audioUrl: '/audio/test.webm' });
+      expect(await screen.findByRole('note')).toHaveTextContent(REMINDER);
+    });
+
+    it('is not shown for a recorded meeting', async () => {
+      await storeMeeting({});
+      setup({ audioUrl: '/audio/test.webm' });
+      // Let the meeting load before asserting the absence.
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
+    });
+
+    it('stays dismissed for the meeting once acknowledged', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      const first = setup({ audioUrl: '/audio/test.webm' });
+      // Within the note: an onboarding hint has a "forstået" button of its own.
+      fireEvent.click(within(await screen.findByRole('note')).getByRole('button', { name: 'forstået' }));
+      expect(screen.queryByRole('note')).toBeNull();
+      first.unmount();
+
+      setup({ audioUrl: '/audio/test.webm' });
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
     });
   });
 

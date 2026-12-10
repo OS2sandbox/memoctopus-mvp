@@ -4,10 +4,13 @@ import React, { useMemo, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { DeleteAudioDialog } from '@/components/meeting/DeleteAudioDialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { signOut, useSession } from '@/lib/auth-client';
 import { clearPendingUploads } from '@/lib/pending-upload';
 import { useReviewAudio } from '@/lib/review-audio-context';
+import { useLeaveGuard, stopBeforeLeaving } from '@/lib/recording/leave-guard';
 import { useOnboarding } from '@/lib/onboarding/context';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 
@@ -19,6 +22,10 @@ export function TopBar() {
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const { data: session } = useSession();
   const { hasAudio } = useReviewAudio();
+  const recording = useLeaveGuard();
+  const [leaveHref, setLeaveHref] = useState<string | null>(null);
+  // The recording is being stopped before leaving; the dialog stays until it is stored.
+  const [stoppingToLeave, setStoppingToLeave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const { openWelcome } = useOnboarding();
 
@@ -43,8 +50,28 @@ export function TopBar() {
     });
   }
 
+  // Navigates only once the recording is stopped and stored, so it is settled like
+  // pressing stop rather than left interrupted.
+  async function stopAndLeave() {
+    if (!leaveHref) return;
+    setStoppingToLeave(true);
+    try {
+      await stopBeforeLeaving();
+      navigate(leaveHref);
+    } catch (err) {
+      console.error('[TopBar] stopping the recording before leaving failed, staying on it:', err);
+    } finally {
+      setStoppingToLeave(false);
+      setLeaveHref(null);
+    }
+  }
+
   function handleNavClick(e: React.MouseEvent, href: string) {
     e.preventDefault();
+    if (recording) {
+      setLeaveHref(href);
+      return;
+    }
     if (reviewMeetingId && hasAudio) {
       setPendingHref(href);
       setShowConfirm(true);
@@ -68,6 +95,23 @@ export function TopBar() {
           onDeleted={() => navigate(pendingHref ?? '/dashboard')}
         />
       )}
+
+      <Dialog open={leaveHref !== null} onOpenChange={(open) => { if (!open && !stoppingToLeave) setLeaveHref(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Forlad optagelsen?</DialogTitle>
+            <DialogDescription>
+              Optagelsen stoppes og gemmes, før du forlader siden. Du kan ikke fortsætte den bagefter.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" disabled={stoppingToLeave} onClick={() => setLeaveHref(null)}>Bliv</Button>
+            <Button disabled={stoppingToLeave} onClick={() => void stopAndLeave()}>
+              {stoppingToLeave ? 'Stopper optagelsen…' : 'Forlad og stop optagelse'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <header style={{
         position: 'sticky', top: 0, zIndex: 40,

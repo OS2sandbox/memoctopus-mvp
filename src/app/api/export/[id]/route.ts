@@ -59,17 +59,41 @@ function parseLines(markdown: string): Line[] {
       const heading = l.match(/^#{1,6}\s+(.*)$/);
       if (heading) return { kind: 'heading', text: heading[1].trim() };
       const bullet = l.match(/^\s*[-*]\s+(.*)$/);
-      if (bullet) return { kind: 'bullet', text: stripInline(bullet[1]) };
+      if (bullet) return { kind: 'bullet', text: bullet[1] };
       const ordered = l.match(/^\s*\d+\.\s+(.*)$/);
-      if (ordered) return { kind: 'bullet', text: stripInline(ordered[1]) };
-      return { kind: 'text', text: stripInline(l) };
+      if (ordered) return { kind: 'bullet', text: ordered[1] };
+      return { kind: 'text', text: l };
     });
 }
 
-// Strip the most common inline markdown emphasis markers for plain-text outputs.
-function stripInline(s: string): string {
-  return s.replace(/\*\*(.*?)\*\*/g, '$1').replace(/\*(.*?)\*/g, '$1').replace(/`(.*?)`/g, '$1');
+type Run = { text: string; bold: boolean; italic: boolean };
+
+// Splits a line's inline markdown into styled runs: ***bold italic***, **bold**,
+// *italic* (also nested, as the note's tools make them), and `code` as plain text
+// (neither Word nor the PDF has a code style here).
+function inlineRuns(s: string, outer: { bold: boolean; italic: boolean } = { bold: false, italic: false }): Run[] {
+  const runs: Run[] = [];
+  // Bold may hold *italic* and italic may hold **bold**, so a closing marker is not
+  // mistaken for the inner one's (`**helt *straks***`). The inner groups are greedy:
+  // a lazy one would close `*a **b** c*` at the first star of `**b**`.
+  const pattern = /\*\*\*(.+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+)\*|`(.+?)`/g;
+  let last = 0;
+  for (const m of s.matchAll(pattern)) {
+    if (m.index > last) runs.push({ text: s.slice(last, m.index), ...outer });
+    if (m[1] !== undefined) runs.push(...inlineRuns(m[1], { bold: true, italic: true }));
+    else if (m[2] !== undefined) runs.push(...inlineRuns(m[2], { ...outer, bold: true }));
+    else if (m[3] !== undefined) runs.push(...inlineRuns(m[3], { ...outer, italic: true }));
+    else runs.push({ text: m[4], ...outer });
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) runs.push({ text: s.slice(last), ...outer });
+  return runs;
 }
+
+// A heading is already bold; its emphasis markers are dropped.
+const plain = (s: string) => inlineRuns(s).map((r) => r.text).join('');
+
+const pdfStyle = (r: Run) => (r.bold && r.italic ? 'bolditalic' : r.bold ? 'bold' : r.italic ? 'italic' : 'normal');
 
 function exportMarkdown(title: string, date: string | null, markdown: string): NextResponse {
   const lines = [
@@ -128,7 +152,7 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(11);
       doc.setTextColor(15, 15, 14);
-      const wrapped = doc.splitTextToSize(line.text, contentWidth) as string[];
+      const wrapped = doc.splitTextToSize(plain(line.text), contentWidth) as string[];
       for (const w of wrapped) {
         if (y > 270) { doc.addPage(); y = 20; }
         doc.text(w, marginLeft, y);
@@ -138,17 +162,34 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
       continue;
     }
 
-    doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
     doc.setTextColor(61, 61, 58);
-    const prefix = line.kind === 'bullet' ? '•  ' : '';
     const indent = line.kind === 'bullet' ? 3 : 0;
-    const wrapped = doc.splitTextToSize(prefix + line.text, contentWidth - indent) as string[];
-    for (const w of wrapped) {
-      if (y > 270) { doc.addPage(); y = 20; }
-      doc.text(w, marginLeft + indent, y);
-      y += 5.5;
+    const runs = inlineRuns(line.text);
+    if (line.kind === 'bullet') runs.unshift({ text: '•  ', bold: false, italic: false });
+    // jsPDF wraps only single-style text, so styled runs are laid out word by word.
+    const left = marginLeft + indent;
+    let x = left;
+    for (const run of runs) {
+      doc.setFont('helvetica', pdfStyle(run));
+      // A word wider than the line (a pasted link) is broken into line-wide pieces.
+      const words = run.text.split(/(?<=\s)/).flatMap((word) =>
+        doc.getTextWidth(word.trimEnd()) > contentWidth - indent
+          ? (doc.splitTextToSize(word, contentWidth - indent) as string[])
+          : [word]);
+      for (const word of words) {
+        const width = doc.getTextWidth(word);
+        if (x > left && x + doc.getTextWidth(word.trimEnd()) > left + contentWidth - indent) {
+          x = left;
+          y += 5.5;
+          if (y > 270) { doc.addPage(); y = 20; }
+        }
+        if (x === left && !word.trim()) continue;
+        doc.text(word, x, y);
+        x += width;
+      }
     }
+    y += 5.5;
   }
 
   const pdfBuffer = Buffer.from(doc.output('arraybuffer'));
@@ -183,10 +224,11 @@ async function exportDocx(title: string, date: string | null, markdown: string):
 
   for (const line of lines) {
     if (line.kind === 'heading') {
-      children.push(new Paragraph({ text: line.text, heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } }));
+      children.push(new Paragraph({ text: plain(line.text), heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } }));
     } else {
       children.push(new Paragraph({
-        children: [new TextRun({ text: line.text, size: 22, color: '3d3d3a' })],
+        children: inlineRuns(line.text).map((r) =>
+          new TextRun({ text: r.text, bold: r.bold, italics: r.italic, size: 22, color: '3d3d3a' })),
         spacing: { after: 120 },
         ...(line.kind === 'bullet' ? { bullet: { level: 0 } } : {}),
       }));

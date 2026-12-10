@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { getMeeting, getMinutes } from '@/lib/storage';
+import { downloadExport } from '@/lib/export-client';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 import { OnboardingTooltip } from '@/components/onboarding/OnboardingTooltip';
 
@@ -31,22 +32,13 @@ export function ExportTab({ meetingId }: { meetingId: string }) {
       const [meeting, minutes] = await Promise.all([getMeeting(meetingId), getMinutes(meetingId)]);
       if (!minutes) throw new Error('Ingen referat fundet');
 
-      const res = await fetch(`/api/export/${meetingId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: meeting?.title ?? 'Referat', content: minutes.content, format: selected }),
+      await downloadExport({
+        meetingId,
+        title: meeting?.title ?? 'Referat',
+        content: minutes.content,
+        format: selected,
+        filename: fmt.file,
       });
-      if (!res.ok) {
-        const d = await res.json();
-        throw new Error(d.error ?? 'Eksport fejlede');
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fmt.file;
-      a.click();
-      URL.revokeObjectURL(url);
       setDownloaded(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Noget gik galt');

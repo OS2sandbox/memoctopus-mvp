@@ -7,6 +7,7 @@ import { renderWithOnboarding } from '@/test/onboarding';
 import { OnboardingProvider } from '@/lib/onboarding/context';
 import { getStep } from '@/lib/onboarding/steps';
 import { WelcomeTour } from '@/components/onboarding/WelcomeTour';
+import { setLeaveGuard } from '@/lib/recording/leave-guard';
 
 // Onboarding hints wrap the Arkiv nav link and, on a review page with unsaved
 // audio, the nav links themselves; mark them already-seen (for every meeting
@@ -377,6 +378,79 @@ describe('TopBar — leaving review with audio prompts DeleteAudioDialog', () =>
     renderTopBar();
     // Dialog component is not mounted at all since condition is reviewMeetingId && hasAudio
     expect(screen.queryByTestId('delete-audio-dialog')).toBeNull();
+  });
+});
+
+// ── Leaving a recording ───────────────────────────────────────────────────
+
+describe('TopBar — leaving a recording asks first', () => {
+  let stop: ReturnType<typeof vi.fn<() => Promise<void>>>;
+  beforeEach(() => {
+    mockPathname = '/meeting/abc/record';
+    stop = vi.fn(() => Promise.resolve());
+    setLeaveGuard(stop);
+  });
+  afterEach(() => {
+    setLeaveGuard(null);
+  });
+
+  it('opens a confirm dialog that promises no resuming instead of navigating', () => {
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Forlad optagelsen?' });
+    expect(dialog).toHaveTextContent('Du kan ikke fortsætte den bagefter.');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('stops the recording and navigates only once the stop is stored', async () => {
+    let stored = () => {};
+    stop.mockImplementation(() => new Promise<void>((resolve) => { stored = resolve; }));
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Stopper optagelsen…' })).toBeDisabled();
+    expect(mockPush).not.toHaveBeenCalled();
+
+    await act(async () => { stored(); });
+    expect(mockPush).toHaveBeenCalledWith('/arkiv');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  // The recording screen's guard rejects like this when the stop fails or finds no
+  // speech ('keeps the user on the recording with its message…' in RecordingScreen.test.tsx).
+  it('stays on the recording when stopping it fails', async () => {
+    stop.mockRejectedValue(new Error("stopping the recording ended 'failed'"));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+    });
+
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it('stays on the recording when the user chooses to stay', async () => {
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Optag' }));
+
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Bliv' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('navigates at once when nothing is recording', () => {
+    setLeaveGuard(null);
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mockPush).toHaveBeenCalledWith('/arkiv');
   });
 });
 

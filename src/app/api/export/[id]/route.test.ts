@@ -8,6 +8,7 @@ vi.mock('@/lib/auth', () => ({
   auth: { api: { getSession: vi.fn() } },
 }));
 
+import JSZip from 'jszip';
 import { POST } from './route';
 import { auth } from '@/lib/auth';
 import { FAKE_SESSION, makeJsonReq } from '@/test/helpers';
@@ -126,6 +127,37 @@ describe('POST /api/export/[id]', () => {
     expect(res.headers.get('Content-Type')).toContain('wordprocessingml.document');
     expect(res.headers.get('Content-Disposition')).toContain('referat.docx');
     expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+  });
+
+  // Regression: emphasis markers were stripped, so a note's bold and italic came out
+  // as plain text in Word.
+  it('keeps bold and italic in a docx document', async () => {
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+      content: { body: 'Vi **besluttede** at gå *videre*, ***nu*** og **helt *straks***, *ifølge **Mette** i går*.' }, format: 'docx',
+    }));
+    const zip = await JSZip.loadAsync(await res.arrayBuffer());
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*besluttede/);
+    expect(xml).toMatch(/<w:i\/>(?:(?!<\/w:r>)[\s\S])*videre/);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>nu</);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>straks</);
+    expect(xml).toMatch(/<w:b\/>(?:(?!<\/w:r>)[\s\S])*<w:i\/>(?:(?!<\/w:r>)[\s\S])*>Mette</);
+    expect(xml).not.toContain('*');
+  });
+
+  it('sets italic text in the italic face in a PDF', async () => {
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content: { body: 'Vi går *videre*.' }, format: 'pdf' }));
+    const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1');
+    // jsPDF registers the standard fonts in a fixed order; F3 is Helvetica-Oblique.
+    expect(pdf).toMatch(/\/F3 10 Tf[^()]*\(videre\) Tj/);
+  });
+
+  it('breaks a word wider than the line across lines in a PDF', async () => {
+    const link = 'https://teams.microsoft.com/' + 'x'.repeat(200);
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content: { body: link }, format: 'pdf' }));
+    const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1');
+    expect(pdf).not.toContain(`(${link}) Tj`);
+    expect(pdf.match(/\(https:\/\/teams|\(x+\) Tj/g)!.length).toBeGreaterThan(1);
   });
 
   it('returns a parseable JSON 500 when the PDF renderer throws', async () => {
