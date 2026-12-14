@@ -5,6 +5,7 @@ import { TranscriptSegment, PiiReplacement } from '@/types';
 import { SpeakerRow } from './SpeakerRow';
 import { SpeakerAssignment, type ParticipantRow } from './SpeakerAssignment';
 import { WaveformPlayer } from './WaveformPlayer';
+import { TranscriptExportMenu } from './TranscriptExportMenu';
 import { getTranscript, getAudio, saveTranscriptChapters, saveTranscriptSegments, appendMinutesVersion, deleteAudio, updateMeeting, getMeeting } from '@/lib/storage';
 import { onTranscriptUpdated } from '@/lib/transcript-events';
 import { isDiarizationInFlight, ensureDiarization, finishDiarization } from '@/lib/audio/diarize-client';
@@ -35,6 +36,8 @@ interface TranscriptReviewProps {
   participants?: string[];
   initialDiarizing?: boolean;
   onDataChange?: () => void;
+  /** The meeting title; used for the heading of a copied/downloaded transcript and its file name. */
+  meetingTitle?: string | null;
 }
 
 interface TranscriptChapter {
@@ -192,6 +195,7 @@ export function TranscriptReview({
   participants,
   initialDiarizing = false,
   onDataChange,
+  meetingTitle,
 }: TranscriptReviewProps) {
   const isMobile = useIsMobile();
   const [segments, setSegments] = useState(initialSegments);
@@ -1019,11 +1023,14 @@ export function TranscriptReview({
         <div style={{ padding: isMobile ? '24px 20px 0' : '32px 40px 0', display: 'flex', flexDirection: 'column', overflow: isMobile ? 'visible' : 'hidden' }}>
 
           {/* Header */}
-          <div>
-            <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)', letterSpacing: 0.4 }}>02 · gennemgang</div>
-            <h1 style={{ fontWeight: 300, fontSize: isMobile ? 28 : 36, lineHeight: 1.04, letterSpacing: '-0.025em', margin: '6px 0 0' }}>
-              Tjek og <em style={{ fontStyle: 'italic', color: 'var(--accent)' }}>godkend</em>.
-            </h1>
+          <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16, flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)', letterSpacing: 0.4 }}>02 · gennemgang</div>
+              <h1 style={{ fontWeight: 300, fontSize: isMobile ? 28 : 36, lineHeight: 1.04, letterSpacing: '-0.025em', margin: '6px 0 0' }}>
+                Tjek og <em style={{ fontStyle: 'italic', color: 'var(--accent)' }}>godkend</em>.
+              </h1>
+            </div>
+            <TranscriptExportMenu segments={displaySegments} title={meetingTitle} />
           </div>
 
           {/* Search + Replace */}
