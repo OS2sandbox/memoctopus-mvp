@@ -303,6 +303,7 @@ export function MeetingPageClient({ meetingId, initialTab }: MeetingPageClientPr
           audioDiscarded={!!meeting.graphManaged && !meeting.audioDeleted}
           initialChapters={transcript.chapters}
           participants={meeting.participants}
+          meetingTitle={meeting.title}
           initialDiarizing={transcript.diarizationStatus === 'pending'}
           onDataChange={loadData}
         />
