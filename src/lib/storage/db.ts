@@ -42,6 +42,11 @@ export interface StoredTranscript {
   // speaker recognition is unavailable. Absent (legacy transcripts, or paths that
   // arrive already diarized) is treated as 'done'.
   diarizationStatus?: 'pending' | 'done' | 'failed';
+  // The transcript text as first saved while diarization was pending (segment texts
+  // joined by newlines). finishDiarization swaps in the per-speaker re-transcription
+  // only while the segments still hold exactly this text, so it never overwrites an
+  // edit or a redaction made during the wait.
+  transcribedText?: string;
 }
 
 // A single referat version with a stable, human-facing number (`label`). Labels

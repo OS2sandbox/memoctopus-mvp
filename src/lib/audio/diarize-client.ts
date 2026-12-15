@@ -1,8 +1,22 @@
 import type { SpeakerTurn } from '@/lib/ai/diarization';
 import { assignSpeakers } from './merge-speakers';
 import { DEFAULT_SPEAKER_LABEL } from './speaker-labels';
-import { getTranscript, saveTranscriptSegments } from '@/lib/storage';
+import { getTranscript, saveTranscriptChapters, saveTranscriptSegments, transcriptText } from '@/lib/storage';
 import { notifyTranscriptUpdated } from '@/lib/transcript-events';
+import type { TranscriptChapter } from '@/lib/ai/chapters';
+import type { TranscriptSegment } from '@/types';
+
+// The recording re-transcribed one speaker region at a time, as returned with the
+// turns by the diarize route (transcribeBySpeaker, OS2sandbox/memoctopus-mvp#130),
+// keyed by meeting until finishDiarization applies it. Kept beside the turns rather
+// than in the return value so every caller that just passes the turns on is unchanged.
+const retranscribed = new Map<string, TranscriptSegment[]>();
+
+function isSegment(x: unknown): x is TranscriptSegment {
+  const s = x as TranscriptSegment;
+  return !!s && typeof s.speaker === 'string' && typeof s.text === 'string'
+    && typeof s.start === 'number' && typeof s.end === 'number';
+}
 
 // Client-side helpers for the speaker-diarization pass. Diarization runs once over
 // the WHOLE recording (speaker identity is global) and the returned turns are merged
@@ -50,8 +64,15 @@ export async function fetchDiarizationTurns(meetingId: string, audio: Blob): Pro
         const line = buffered.slice(0, nl).trim();
         buffered = buffered.slice(nl + 1);
         if (!line) continue;
-        const event = JSON.parse(line) as { type: string; turns?: SpeakerTurn[] };
-        if (event.type === 'done') return Array.isArray(event.turns) ? event.turns : [];
+        const event = JSON.parse(line) as { type: string; turns?: SpeakerTurn[]; segments?: unknown[] };
+        if (event.type === 'done') {
+          if (Array.isArray(event.segments) && event.segments.length > 0 && event.segments.every(isSegment)) {
+            retranscribed.set(meetingId, event.segments);
+          } else {
+            retranscribed.delete(meetingId);
+          }
+          return Array.isArray(event.turns) ? event.turns : [];
+        }
         if (event.type === 'error') return null;
         // 'ping' and unknown events: keep reading.
       }
@@ -116,9 +137,23 @@ export async function finishDiarization(meetingId: string, turns: SpeakerTurn[] 
       notifyTranscriptUpdated(meetingId);
       return;
     }
-    const segments = (turns.length > 0 && current.segments.every((s) => s.speaker === DEFAULT_SPEAKER_LABEL))
-      ? assignSpeakers(current.segments, turns)
-      : current.segments;
+    const unlabelled = turns.length > 0 && current.segments.every((s) => s.speaker === DEFAULT_SPEAKER_LABEL);
+    const fresh = retranscribed.get(meetingId);
+    // Replace the whole transcript with the per-speaker one only if the user has not
+    // touched it: same text as the first pass saved (no edits, no redaction) and no
+    // manual speaker labels. Otherwise their work wins and the turns are merged onto
+    // it by time as before.
+    if (unlabelled && fresh && untouchedSinceTranscription(current)) {
+      await saveTranscriptSegments(meetingId, fresh, 'done');
+      // Chapters point at segments by index; the new segments are different ones.
+      if (current.chapters?.length) {
+        await saveTranscriptChapters(meetingId, remapChapters(current.chapters, fresh));
+      }
+      notifyTranscriptUpdated(meetingId);
+      return;
+    }
+
+    const segments = unlabelled ? assignSpeakers(current.segments, turns) : current.segments;
 
     await saveTranscriptSegments(meetingId, segments, 'done');
     notifyTranscriptUpdated(meetingId);
@@ -138,7 +173,27 @@ export async function finishDiarization(meetingId: string, turns: SpeakerTurn[] 
     }
   } finally {
     diarizationInFlight.delete(meetingId);
+    retranscribed.delete(meetingId);
   }
+}
+
+// True when the stored segments still hold exactly the text the first transcription
+// saved (saveTranscript records it while diarization is pending). A transcript saved
+// before that field existed has none, and is treated as possibly edited.
+function untouchedSinceTranscription(t: { segments: TranscriptSegment[]; transcribedText?: string }): boolean {
+  return t.transcribedText !== undefined && t.transcribedText === transcriptText(t.segments);
+}
+
+// Re-point chapters at new segments by time: a chapter keeps its start time and takes
+// every segment that starts before the next chapter does. Times stay as they were.
+export function remapChapters(chapters: TranscriptChapter[], segments: TranscriptSegment[]): TranscriptChapter[] {
+  const sorted = [...chapters].sort((a, b) => a.startTime - b.startTime);
+  return sorted.map((ch, i) => {
+    const from = i === 0 ? -Infinity : ch.startTime;
+    const to = i === sorted.length - 1 ? Infinity : sorted[i + 1].startTime;
+    const segmentIndices = segments.flatMap((s, j) => (s.start >= from && s.start < to ? [j] : []));
+    return { ...ch, segmentIndices };
+  });
 }
 
 // Start and finish in one place (the safety net below).

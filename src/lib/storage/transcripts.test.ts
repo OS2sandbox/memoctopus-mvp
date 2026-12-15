@@ -554,3 +554,47 @@ describe('cross-function interactions', () => {
     expect(fetched!.rawText).toBe('v2');
   });
 });
+
+// ─── first-pass snapshot (transcribedText) ────────────────────────────────────
+// Kept only while diarization is pending: it is an unredacted copy of the text.
+
+describe('transcribedText snapshot', () => {
+  const base = { rawText: 'Hello World', segments: [SEG1, SEG2], chapters: [], piiReplacements: [] };
+  const row = () => [...store.values()][0];
+
+  it('is recorded when the transcript is saved with diarization pending', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'pending' });
+    expect(row().transcribedText).toBe('Hello\nWorld');
+  });
+
+  it('is not recorded when diarization is not pending', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'done' });
+    expect(row()).not.toHaveProperty('transcribedText');
+  });
+
+  it('survives an edit while diarization is still pending', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'pending' });
+    await saveTranscriptSegments(MEETING_ID, [{ ...SEG1, text: 'Edited' }]);
+    expect(row().transcribedText).toBe('Hello\nWorld');
+  });
+
+  it('is dropped once diarization resolves to done', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'pending' });
+    await saveTranscriptSegments(MEETING_ID, [SEG1, SEG2], 'done');
+    expect(row()).not.toHaveProperty('transcribedText');
+  });
+
+  it('is dropped once diarization resolves to failed', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'pending' });
+    await saveTranscriptSegments(MEETING_ID, [SEG1, SEG2], 'failed');
+    expect(row()).not.toHaveProperty('transcribedText');
+  });
+
+  it('is dropped by a redaction, even while diarization is pending', async () => {
+    await saveTranscript(MEETING_ID, { ...base, diarizationStatus: 'pending' });
+    await saveTranscript(MEETING_ID, {
+      rawText: '', segments: [], chapters: [], piiReplacements: [], piiRemovedAt: new Date().toISOString(),
+    });
+    expect(row()).not.toHaveProperty('transcribedText');
+  });
+});

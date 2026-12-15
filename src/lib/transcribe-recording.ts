@@ -1,4 +1,4 @@
-import { transcribeWithVadBatches, transcribeEnsemble, isEnsembleDiarization } from '@/lib/audio/vad-batch-server';
+import { transcribeWithVadBatches, transcribeEnsemble, isEnsembleDiarization, transcribeBySpeaker } from '@/lib/audio/vad-batch-server';
 import { getDiarizationProvider } from '@/lib/ai/diarization';
 import { assignSpeakers } from '@/lib/audio/merge-speakers';
 import { storePendingTranscript } from '@/lib/pending-artifacts';
@@ -42,7 +42,16 @@ export async function transcribeRecording(
       console.error(`[transcribe-recording] ${meetingId} diarization failed:`, diarization.reason);
     }
 
-    const segments = assignSpeakers(transcription.value, turns);
+    // Re-transcribe per speaker region so each line's speaker is known rather than
+    // guessed from estimated timestamps (#130); fall back to merging the turns onto the
+    // first pass if that cannot give a complete transcript.
+    let bySpeaker: Awaited<ReturnType<typeof transcribeBySpeaker>> = null;
+    try {
+      bySpeaker = await transcribeBySpeaker(buffer, turns);
+    } catch (err) {
+      console.error(`[transcribe-recording] ${meetingId} re-transcription by speaker failed:`, err);
+    }
+    const segments = bySpeaker ?? assignSpeakers(transcription.value, turns);
     await storePendingTranscript(meetingId, {
       status: 'ready',
       segments,

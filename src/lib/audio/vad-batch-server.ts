@@ -11,6 +11,9 @@ import {
 } from '@/lib/audio/vad-batch';
 import { decodeToMono16k } from '@/lib/audio/decode-server';
 import { cleanTranscribedText } from '@/lib/audio/hallucinations';
+import { speakerRegions } from '@/lib/audio/speaker-regions';
+import { speakerLabel } from '@/lib/audio/speaker-labels';
+import type { SpeakerTurn } from '@/lib/ai/diarization';
 import type { TranscriptSegment } from '@/types';
 
 const SAMPLE_RATE = 16_000;
@@ -65,15 +68,16 @@ export interface VadBatchResult {
   failedSeconds: number;
 }
 
-// Decode + VAD only — exposed so callers can report batch counts before fan-out.
-export async function prepareVadBatches(buffer: Buffer): Promise<ReadyBatch[]> {
-  const samples = await decodeToMono16k(buffer);
+// VAD over samples[from, to) packed into <=27 s batches. Interval times are recording
+// seconds (offset by `from`), so batches cut from a region line up with the whole file.
+function packVadBatches(samples: Float32Array, from = 0, to = samples.length): ReadyBatch[] {
   const state = newVadBatchState();
+  const offset = from / SAMPLE_RATE;
 
-  for (const seg of energyVAD(samples, SAMPLE_RATE)) {
+  for (const seg of energyVAD(samples.subarray(from, to), SAMPLE_RATE)) {
     const interval: VadInterval = {
-      originalStart: seg.start,
-      originalEnd: seg.end,
+      originalStart: offset + seg.start,
+      originalEnd: offset + seg.end,
       wavOffset: state.pendingWavDuration,
       wavDuration: seg.audio.length / SAMPLE_RATE,
     };
@@ -86,6 +90,11 @@ export async function prepareVadBatches(buffer: Buffer): Promise<ReadyBatch[]> {
   return state.readyBatches;
 }
 
+// Decode + VAD only — exposed so callers can report batch counts before fan-out.
+export async function prepareVadBatches(buffer: Buffer): Promise<ReadyBatch[]> {
+  return packVadBatches(await decodeToMono16k(buffer));
+}
+
 async function transcribeOneBatch(batch: ReadyBatch): Promise<TranscriptSegment[]> {
   const wavBuf = Buffer.from(await batch.wav.arrayBuffer());
   const { text } = await getProvider().transcribeRaw(wavBuf, 'audio/wav', { timeoutMs: BATCH_TIMEOUT_MS });
@@ -93,7 +102,9 @@ async function transcribeOneBatch(batch: ReadyBatch): Promise<TranscriptSegment[
   // old guard dropped the whole batch and lost them with the loop.
   const cleaned = cleanTranscribedText(text ?? '');
   if (!cleaned) return [];
-  return splitTextWithIntervals(cleaned, batch.intervals, batch.totalWavDuration);
+  const segments = splitTextWithIntervals(cleaned, batch.intervals, batch.totalWavDuration);
+  // A batch cut from one speaker region (transcribeBySpeaker) carries its speaker.
+  return batch.speaker ? segments.map((s) => ({ ...s, speaker: batch.speaker! })) : segments;
 }
 
 // Server-side equivalent of the VAD batch pipeline in upload-confirm.client.tsx.
@@ -163,4 +174,50 @@ export async function transcribeWithVadBatches(buffer: Buffer): Promise<Transcri
   const batches = await prepareVadBatches(buffer);
   const { segments } = await transcribeVadBatches(batches);
   return segments;
+}
+
+/**
+ * Transcribe a recording one speaker region at a time, so every segment's speaker is
+ * known rather than guessed (see speaker-regions.ts, OS2sandbox/memoctopus-mvp#130).
+ * The audio is cut at the diarizer's speaker changes, each region is VAD-batched as
+ * usual, and every batch is labelled with its region's speaker. Raw diarizer labels
+ * become 'Taler 1', 'Taler 2', … in order of first appearance, as in assignSpeakers.
+ *
+ * Returns null when it cannot give a trustworthy answer — no turns, a batch failed even
+ * after its retry (a region would be missing), or no text at all — so the caller keeps
+ * the transcript it already has and merges the turns onto it the old way. Never [].
+ *
+ * Cost: the recording is transcribed a second time (the first pass is discarded when
+ * this one is used), so hviske load per meeting roughly doubles — measured at ~12 s of
+ * hviske time per 30 min of speech. It also decodes the whole recording in memory
+ * (~230 MB of Float32 per hour of audio).
+ */
+export async function transcribeBySpeaker(
+  buffer: Buffer,
+  turns: SpeakerTurn[],
+): Promise<TranscriptSegment[] | null> {
+  if (turns.length === 0) return null;
+  const samples = await decodeToMono16k(buffer);
+  const regions = speakerRegions(turns, samples.length / SAMPLE_RATE);
+
+  const labels = new Map<string, string>();
+  const batches: ReadyBatch[] = [];
+  for (const region of regions) {
+    const from = Math.max(0, Math.floor(region.start * SAMPLE_RATE));
+    const to = Math.min(samples.length, Math.ceil(region.end * SAMPLE_RATE));
+    if (to <= from) continue;
+    if (!labels.has(region.speaker)) labels.set(region.speaker, speakerLabel(labels.size + 1));
+    for (const batch of packVadBatches(samples, from, to)) {
+      batches.push({ ...batch, speaker: labels.get(region.speaker) });
+    }
+  }
+
+  const { segments, failedSeconds } = await transcribeVadBatches(batches);
+  if (failedSeconds > 0) {
+    console.error(`[vad-batch-server] transcribeBySpeaker: ${failedSeconds.toFixed(0)} s failed; keeping the merged transcript`);
+    return null;
+  }
+  // Nothing came out (every turn was flicker, or the hallucination filter emptied it
+  // all). An empty transcript is never better than the first pass, so say so.
+  return segments.length > 0 ? segments : null;
 }

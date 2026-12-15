@@ -3,6 +3,7 @@ import { headers } from 'next/headers';
 import { auth } from '@/lib/auth';
 import { getDiarizationProvider } from '@/lib/ai/diarization';
 import { DIARIZE_PING_INTERVAL_MS } from '@/lib/audio/diarize-stream';
+import { transcribeBySpeaker } from '@/lib/audio/vad-batch-server';
 
 interface Params {
   params: Promise<{ id: string }>;
@@ -18,7 +19,9 @@ interface Params {
 // transcribe-batches route streams.
 type DiarizeEvent =
   | { type: 'ping' }
-  | { type: 'done'; turns: unknown[] }
+  // `segments`: the recording re-transcribed one speaker region at a time (see
+  // transcribeBySpeaker). Absent when that pass failed — the client then merges `turns`.
+  | { type: 'done'; turns: unknown[]; segments?: unknown[] }
   | { type: 'error' };
 
 function ndjsonLine(event: DiarizeEvent): Uint8Array {
@@ -46,8 +49,9 @@ function singleEventStream(event: DiarizeEvent): Response {
 
 // Speaker diarization for the batch processing pass. Stateless compute: takes the
 // full recording (the original compressed file of the whole meeting), runs the
-// self-hosted pyannote service, and streams back the speaker turns. No persistence —
-// the client merges the turns onto its transcript segments (see merge-speakers.ts)
+// self-hosted pyannote service, and streams back the speaker turns plus the recording
+// re-transcribed per speaker region. No persistence — the client applies them to its
+// transcript (see finishDiarization in diarize-client.ts)
 // and stores the result in IndexedDB. Diarization must run over the WHOLE recording
 // in one pass because speaker identity is global, so this is a single request, not
 // per-utterance. The time limit is DIARIZATION_TIMEOUT_MS, enforced by the provider
@@ -76,7 +80,17 @@ export async function POST(req: NextRequest, { params }: Params) {
       try {
         const turns = await getDiarizationProvider().diarize(buffer, audioFile.type || 'audio/wav');
         console.log(`[diarize] ${buffer.length} bytes → ${turns.length} turns in ${Date.now() - t0} ms`);
-        send({ type: 'done', turns });
+        // Re-transcribe per speaker so each line's speaker is known, not guessed from
+        // estimated timestamps (#130). Fail-soft: the turns alone are still useful.
+        const t1 = Date.now();
+        let segments: unknown[] | undefined;
+        try {
+          segments = (await transcribeBySpeaker(buffer, turns)) ?? undefined;
+          if (segments) console.log(`[diarize] re-transcribed by speaker → ${segments.length} segments in ${Date.now() - t1} ms`);
+        } catch (err) {
+          console.error(`[diarize] re-transcription by speaker failed after ${Date.now() - t1} ms:`, err);
+        }
+        send({ type: 'done', turns, segments });
       } catch (err) {
         // Non-fatal: the client falls back to manual speaker assignment.
         console.error(`[diarize] failed after ${Date.now() - t0} ms:`, err);
