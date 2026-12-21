@@ -64,7 +64,7 @@ describe('POST /api/audio/concat', () => {
     const body = new ReadableStream<Uint8Array>({ pull() { read = true; } }, { highWaterMark: 0 });
     const req = new NextRequest('http://localhost/api/audio/concat', {
       method: 'POST', body, headers: { 'content-length': '1001' }, duplex: 'half',
-    } as RequestInit & { duplex: 'half' });
+    } as ConstructorParameters<typeof NextRequest>[1]);
     const res = await POST(req);
     expect(res.status).toBe(413);
     expect((await res.json()).error).toBe(CONCAT_TOO_LARGE_MESSAGE);
@@ -82,7 +82,7 @@ describe('POST /api/audio/concat', () => {
     });
     const req = new NextRequest('http://localhost/api/audio/concat', {
       method: 'POST', body, headers: { 'content-type': 'multipart/form-data; boundary=x' }, duplex: 'half',
-    } as RequestInit & { duplex: 'half' });
+    } as ConstructorParameters<typeof NextRequest>[1]);
     const res = await POST(req);
     expect(res.status).toBe(413);
     expect((await res.json()).error).toBe(CONCAT_TOO_LARGE_MESSAGE);

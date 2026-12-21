@@ -353,6 +353,13 @@ function withPcmWorklet(): (seconds: number) => void {
   };
 }
 
+// A closed tab: the page hides first, so the unmount is not navigation in the app.
+// (A real closed tab never unmounts at all.)
+function closeTab(rendered: { unmount: () => void }) {
+  window.dispatchEvent(new Event('pagehide'));
+  rendered.unmount();
+}
+
 function renderScreen(props: Partial<React.ComponentProps<typeof RecordingScreen>> = {}) {
   return render(
     <RecordingScreen
@@ -1567,7 +1574,9 @@ describe('RecordingScreen — offline and start-up failures', () => {
     expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
   });
 
-  it('keeps what was recorded when the screen is left mid-recording', async () => {
+  // Regression: leaving through the browser's back button or a meeting tab left the
+  // recording running in the ledger as interrupted, to be resumed or finished later.
+  it('stops and saves the recording when the screen is left inside the app', async () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
     const { unmount } = renderScreen();
     await start();
@@ -1576,6 +1585,22 @@ describe('RecordingScreen — offline and start-up failures', () => {
     unmount();
 
     expect(isLeaveGuarded()).toBe(false);
+    await waitFor(async () => {
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'processing' });
+    });
+    expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it('keeps what was recorded as interrupted when the tab is closed mid-recording', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    const screenUnderTest = renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    closeTab(screenUnderTest);
+
     await waitFor(async () => {
       expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
     });
@@ -1612,6 +1637,23 @@ describe('RecordingScreen — interrupted recording', () => {
     expect(screen.getByText('01:05')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
     expect(mockReplace).not.toHaveBeenCalledWith('/dashboard');
+  });
+
+  // Regression: a double click on "fortsæt optagelse" started two recordings.
+  it('starts one recording when "fortsæt optagelse" is clicked twice', async () => {
+    mockReport.mockClear();
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockClear();
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1);
+    expect(mockReport.mock.calls.filter((c) => c[0] === 'meeting.recording_start')).toHaveLength(1);
   });
 
   it('resumes with the earlier text, the clock going on and the next batch numbers', async () => {
@@ -1653,7 +1695,7 @@ describe('RecordingScreen — interrupted recording', () => {
     await speak(1);
     now += 60_000;
     await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(120));
-    first.unmount();
+    closeTab(first);
 
     renderScreen({ isActiveRecording: true });
     const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
@@ -1692,7 +1734,7 @@ describe('RecordingScreen — interrupted recording', () => {
     await waitFor(async () => expect(await listBatches(meetingId)).toHaveLength(1));
     now += 120_000;
     await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(180));
-    first.unmount();
+    closeTab(first);
 
     renderScreen({ isActiveRecording: true });
     expect(await screen.findByText('03:00')).toBeInTheDocument();

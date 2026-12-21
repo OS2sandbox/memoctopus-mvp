@@ -301,6 +301,11 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const stopRef = useRef<Promise<StopOutcome> | null>(null);
   // Stopped by the app's own navigation, which decides where to go next.
   const leavingRef = useRef(false);
+  // The page itself is going away (tab closed, reloaded, left for another site). It
+  // never unmounts this screen then, so an unmount without it is navigation in the app.
+  const pageHidingRef = useRef(false);
+  // A resume of an interrupted recording is starting; a second click must not start another.
+  const resumingRef = useRef(false);
   // PCM accumulation for live transcription (16 kHz Int16 frames from the AudioWorklet).
   const pcmFramesRef = useRef<Int16Array[]>([]);
   // Frame index into pcmFramesRef where the current utterance started (with pre-roll).
@@ -1010,14 +1015,20 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // Continues an interrupted recording as a new session: batches the interruption
   // left untranscribed are sent again, and the earlier text is shown (see below).
   async function resumeInterrupted(summary: RecordingSummary) {
+    if (resumingRef.current) return;
+    resumingRef.current = true;
     try {
-      await queue.adoptPersisted();
-    } catch (err) {
-      console.error('[RecordingScreen] loading the interrupted recording failed:', err);
-      setError(SAVED_RECORDING_UNREADABLE);
-      return;
+      try {
+        await queue.adoptPersisted();
+      } catch (err) {
+        console.error('[RecordingScreen] loading the interrupted recording failed:', err);
+        setError(SAVED_RECORDING_UNREADABLE);
+        return;
+      }
+      await startRecording({ nextSeq: summary.nextSeq, session: summary.nextSession, timelineEnd: summary.timelineEnd });
+    } finally {
+      resumingRef.current = false;
     }
-    await startRecording({ nextSeq: summary.nextSeq, session: summary.nextSession, timelineEnd: summary.timelineEnd });
   }
 
   // Shows what the earlier sessions of a resumed recording said above this session's
@@ -1445,20 +1456,43 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     router.push('/dashboard');
   }
 
-  // Leaving mid-recording other than through the guard above (the browser's back
-  // button, say) keeps what was recorded: the open batch, with the
-  // utterance in progress, is sealed and queued (the queue outlives this screen),
-  // and the meeting stays `recording` with ledger rows, i.e. interrupted. Only a
-  // recording that left nothing behind — no transcript, no saved audio and no
-  // ledger rows — is deleted, so it doesn't clutter the Arkiv. The async read also
-  // doubles as a StrictMode guard: dev's mount→cleanup→mount remounts before the
-  // read resolves, so instanceMountedRef is true again and we skip.
+  useEffect(() => {
+    const onPageHide = () => { pageHidingRef.current = true; };
+    // Back from the browser's page cache: the page is in use again.
+    const onPageShow = () => { pageHidingRef.current = false; };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, []);
+
+  // Leaving mid-recording inside the app other than through the guard above (the
+  // browser's back button, a meeting tab) stops and saves the recording, as the
+  // guard does; the leaver goes where it was headed. Only when the page itself goes
+  // away (a closed tab: it unmounts nothing, but tests and a dying page may) is the
+  // recording kept as interrupted: the open batch, with the utterance in progress,
+  // is sealed and queued (the queue outlives this screen), and the meeting stays
+  // `recording` with ledger rows. A recording that left nothing behind — no
+  // transcript, no saved audio and no ledger rows — is deleted, so it doesn't
+  // clutter the Arkiv. The async read also doubles as a StrictMode guard: dev's
+  // mount→cleanup→mount remounts before the read resolves, so instanceMountedRef is
+  // true again and we skip.
   const instanceMountedRef = useRef(false);
   useEffect(() => {
     instanceMountedRef.current = true;
     return () => {
       instanceMountedRef.current = false;
       const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive' && !pageHidingRef.current) {
+        setLeaveGuard(null);
+        leavingRef.current = true;
+        void stopAndSettle().catch((err: unknown) => {
+          console.error('[RecordingScreen] stopping on leave failed, the recording stays interrupted:', err);
+        });
+        return;
+      }
       if (recorder && recorder.state !== 'inactive') {
         flushUtteranceInProgress();
         sealCurrentBatch(vadBatchStateRef.current);

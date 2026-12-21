@@ -164,9 +164,11 @@ picks up what a closed tab left. A `recording` meeting with ledger rows is an
 interrupted recording: reopening it offers to resume (the timeline continues from
 where it stopped), finish or delete, and Arkiv and the dashboard list it. The open
 checkpoint also holds the utterance in progress, so a reload loses seconds, not a run
-of speech. Leaving deliberately through the top bar is not an interruption: TopBar
-runs the stop RecordingScreen registered in `leave-guard.ts` and the recording is
-settled like a press on stop. A resumed meeting keeps no playback audio and diarizes
+of speech. Leaving inside the app is not an interruption: TopBar asks first and runs
+the stop RecordingScreen registered in `leave-guard.ts`, and any other unmount while
+recording (the browser's back button, a meeting tab) stops the same way; the recording
+is settled like a press on stop. Only a page that goes away (`pagehide`: a closed tab,
+a reload) leaves it interrupted. A resumed meeting keeps no playback audio and diarizes
 only its last session.
 
 **Notes** (`src/lib/storage/notes.ts`, `src/components/note/`, `/note/[id]`): personal
