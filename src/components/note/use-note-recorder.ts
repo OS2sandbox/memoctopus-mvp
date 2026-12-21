@@ -178,8 +178,8 @@ async function listen(
 
 // Records a note in memory, shows live text while recording and transcribes the
 // whole take when stopped. The audio exists only in this hook's refs until the
-// transcription is back, and is never stored.
-// shortcut: a failed transcription loses the take, revisit if users report lost dictations.
+// transcription is back, and is never stored. If that final transcription fails, the
+// take is the live text instead, so what was transcribed while speaking is kept.
 export function useNoteRecorder(noteId: string) {
   const [state, setState] = useState<NoteRecorderState>('idle');
   // The take's text: the live draft while recording, the final text once transcribed.
@@ -193,6 +193,8 @@ export function useNoteRecorder(noteId: string) {
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const liveRef = useRef<AbortController | null>(null);
+  // The live text so far, for `stop` to fall back on.
+  const draftRef = useRef('');
 
   const releaseMicrophone = useCallback(() => {
     liveRef.current?.abort();
@@ -214,6 +216,7 @@ export function useNoteRecorder(noteId: string) {
   const start = useCallback(async () => {
     setError(null);
     setText('');
+    draftRef.current = '';
     setInterim('');
     setLiveUnavailable(false);
     try {
@@ -236,7 +239,9 @@ export function useNoteRecorder(noteId: string) {
         text: (spoken) => {
           setLiveUnavailable(false);
           const added = spoken.trim();
-          if (added) setText((draft) => (draft ? `${draft} ${added}` : added));
+          if (!added) return;
+          draftRef.current = draftRef.current ? `${draftRef.current} ${added}` : added;
+          setText(draftRef.current);
         },
         interim: setInterim,
         unavailable: () => setLiveUnavailable(true),
@@ -247,8 +252,9 @@ export function useNoteRecorder(noteId: string) {
     }
   }, [noteId, releaseMicrophone]);
 
-  // Resolves with the take's text: '' when nothing was said or the transcription
-  // failed (then `error` says so).
+  // Resolves with the take's text: '' when nothing was said, the live text when the
+  // final transcription failed, '' when that failed with no live text either (then
+  // `error` says so).
   const stop = useCallback(async (): Promise<string> => {
     const recorder = recorderRef.current;
     if (!recorder) return '';
@@ -284,8 +290,11 @@ export function useNoteRecorder(noteId: string) {
       return final;
     } catch (err) {
       console.error('[note] transcription failed:', err);
-      setError('Optagelsen kunne ikke transskriberes og er ikke gemt. Optag igen.');
-      return '';
+      const draft = draftRef.current;
+      setError(draft
+        ? 'Den samlede transskription mislykkedes, så noten har fået teksten, der blev vist under optagelsen. Den kan mangle enkelte ord.'
+        : 'Optagelsen kunne ikke transskriberes og er ikke gemt. Optag igen.');
+      return draft;
     } finally {
       setState('idle');
     }

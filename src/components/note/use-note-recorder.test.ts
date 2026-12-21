@@ -366,6 +366,24 @@ describe('useNoteRecorder', () => {
     expect(result.current.error).toMatch(/kunne ikke transskriberes/);
   });
 
+  // Regression: a failed final transcription lost the whole take, live text included.
+  it('hands back the live text, and says so, when the final transcription fails', async () => {
+    route(said('Husk at ringe til Bo'), async () => ({ ok: false, status: 502, body: null }));
+    const { result } = renderHook(() => useNoteRecorder('note-1'));
+    await act(() => result.current.start());
+    await speak();
+    expect(result.current.text).toBe('Husk at ringe til Bo');
+
+    let text: string | undefined;
+    await act(async () => {
+      text = await result.current.stop();
+    });
+
+    expect(text).toBe('Husk at ringe til Bo');
+    expect(result.current.text).toBe('Husk at ringe til Bo');
+    expect(result.current.error).toMatch(/kan mangle enkelte ord/);
+  });
+
   it('transcribes what was recorded when the recorder stopped by itself because the microphone went away', async () => {
     const stream = ndjsonResponse();
     fetchMock.mockResolvedValue(stream.response);

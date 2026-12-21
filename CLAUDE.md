@@ -178,7 +178,8 @@ referat, is listed under Arkiv's "Noter" tab, and every meeting list filters it 
 The audio is held in memory and never stored. While dictating, utterances go through
 the same VAD (`src/lib/audio/mic-vad.ts`) and `/utterance` route as meeting captions:
 the utterance in progress rolls in as interim text, finished ones show as a draft, and
-on stop `transcribe-batches` produces the final text, which replaces the draft. A note
+on stop `transcribe-batches` produces the final text, which replaces the draft (if it
+fails, the draft is kept as the take, and the note says it may miss words). A note
 has an editable title and markdown formatting (heading, bold, italic, list), which the
 export route renders in Word and PDF.
 
