@@ -1035,10 +1035,13 @@ describe('MeetingPageClient — audit reporting', () => {
     mockGetAudio.mockResolvedValue({ blob: mockAudioBlob, mimeType: 'audio/webm' });
     const { unmount } = renderClient({ initialTab: 'review' });
     mockGetTranscript.mockResolvedValue(makeTranscript());
-    await waitFor(() => expect(mockCreateObjectURL).toHaveBeenCalled());
-
-    window.dispatchEvent(new Event('pagehide'));
-    expect(mockDeleteAudio).toHaveBeenCalledWith(MEETING_ID, { trigger: 'auto_pagehide' });
+    // The pagehide listener is attached by an effect after the render that sets the
+    // audio URL, so the URL alone is no sign it exists yet (CI flaked on that). The
+    // tab is closed until the listener answers; without one this times out.
+    await waitFor(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      expect(mockDeleteAudio).toHaveBeenCalledWith(MEETING_ID, { trigger: 'auto_pagehide' });
+    });
 
     mockDeleteAudio.mockClear();
     unmount();
