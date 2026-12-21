@@ -173,6 +173,18 @@ describe('POST /api/export/[id]', () => {
     expect(xml).not.toContain('*');
   });
 
+  // Regression: plain runs carried <w:b w:val="false"/> and <w:i w:val="false"/>, which
+  // Pages, Quick Look and some other readers show as bold italic: the whole referat was.
+  it('gives plain text in a docx document no bold or italic markup at all', async () => {
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+      content: { body: 'Almindelig tekst.\n\n- Et punkt' }, format: 'docx',
+    }), PARAMS);
+    const zip = await JSZip.loadAsync(await res.arrayBuffer());
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain('Almindelig tekst.');
+    expect(xml).not.toMatch(/<w:(b|bCs|i|iCs)[ />]/);
+  });
+
   it('sets italic text in the italic face in a PDF', async () => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { content: { body: 'Vi går *videre*.' }, format: 'pdf' }), PARAMS);
     const pdf = Buffer.from(await res.arrayBuffer()).toString('latin1');

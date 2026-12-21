@@ -252,8 +252,12 @@ async function exportDocx(title: string, date: string | null, markdown: string):
       children.push(new Paragraph({ text: plain(line.text), heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } }));
     } else {
       children.push(new Paragraph({
-        children: inlineRuns(line.text).map((r) =>
-          new TextRun({ text: r.text, bold: r.bold, italics: r.italic, size: 22, color: '3d3d3a' })),
+        // Bold and italic only when on: `bold: false` writes <w:b w:val="false"/>, which
+        // Pages, Quick Look and some other readers show as bold.
+        children: inlineRuns(line.text).map((r) => new TextRun({
+          text: r.text, size: 22, color: '3d3d3a',
+          ...(r.bold && { bold: true }), ...(r.italic && { italics: true }),
+        })),
         spacing: { after: 120 },
         ...(line.kind === 'bullet' ? { bullet: { level: 0 } } : {}),
       }));
