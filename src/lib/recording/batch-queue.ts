@@ -26,6 +26,9 @@ export type SealedBatch = {
   totalWavDuration: number;
 };
 
+// A batch whose text is in the ledger; the live view fills its missing captions from it.
+export type Transcribed = { intervals: VadInterval[]; segments: TranscriptSegment[] };
+
 type QueueState = {
   // Batches this queue holds that have no text yet, in flight or waiting to retry.
   waiting: number;
@@ -67,6 +70,7 @@ function createQueue(meetingId: string) {
   let persistFailed = false;
   let state: QueueState = { waiting: 0, authRequired, persistFailed };
   const listeners = new Set<() => void>();
+  const transcribedListeners = new Set<(batch: Transcribed) => void>();
   // Ledger writes run one after another, so a checkpoint cannot land after the
   // write that sealed the same batch.
   let writes: Promise<unknown> = Promise.resolve();
@@ -142,6 +146,7 @@ function createQueue(meetingId: string) {
     }
     settled.add(entry.seq);
     entries.delete(entry.seq);
+    for (const listener of transcribedListeners) listener({ intervals: entry.intervals, segments });
   }
 
   async function send(entry: Entry): Promise<void> {
@@ -276,6 +281,14 @@ function createQueue(meetingId: string) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+
+    /** Calls `listener` with each batch whose text has been stored, as it is stored. */
+    onTranscribed(listener: (batch: Transcribed) => void): () => void {
+      transcribedListeners.add(listener);
+      return () => {
+        transcribedListeners.delete(listener);
       };
     },
   };

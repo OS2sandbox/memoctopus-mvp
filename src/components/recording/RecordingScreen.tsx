@@ -36,6 +36,7 @@ import {
 } from '@/lib/audio/vad-batch';
 import { getBatchQueue } from '@/lib/recording/batch-queue';
 import { connectivity, useConnectivity } from '@/lib/recording/connectivity';
+import { addMissedSlice, fillGaps, spanOf, type CaptionGap, type TimeRange, type TranscribedSpan } from '@/lib/recording/caption-gaps';
 import { setLeaveGuard } from '@/lib/recording/leave-guard';
 import { finishRecording } from '@/lib/recording/finish';
 
@@ -170,6 +171,12 @@ const IN_PROGRESS_CHECKPOINT_MS = 5_000;
 const CLARIFY_INTERVAL_MS = 25_000;
 // Tick cadence for the countdown bar to the next clarification refresh.
 const CLARIFY_TICK_MS = 250;
+// A live caption is a few seconds of audio that hviske answers in one or two. Waiting
+// longer only delays the captions, and the batches carry the transcript anyway.
+const LIVE_CAPTION_TIMEOUT_MS = 8_000;
+// While captions are paused after a failure, one caption is sent this often to find
+// out whether transcription answers again; the others wait for the batch text.
+const CAPTION_PROBE_INTERVAL_MS = 10_000;
 const SAVED_RECORDING_UNREADABLE = 'Den gemte optagelse kunne ikke indlæses. Genindlæs siden, og prøv igen.';
 
 export function RecordingScreen({ meetingId, existingRecording, isActiveRecording, onNavigateToReview, onRecordingComplete }: RecordingScreenProps) {
@@ -213,10 +220,18 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // connection is reported by connectivity instead.
   const [liveCaptionsUnavailable, setLiveCaptionsUnavailable] = useState(false);
   const online = useConnectivity();
-  // Stretches of this session without a connection, on the meeting's timeline. The
-  // live view marks each where it began, since no live text comes for it; `to` is null
-  // while the connection is still gone.
-  const [offlineGaps, setOfflineGaps] = useState<Array<{ from: number; to: number | null }>>([]);
+  // Speech of this session whose live caption never came, filled from the batch text
+  // as the queue transcribes it (`transcribedSpans`).
+  const [captionGaps, setCaptionGaps] = useState<CaptionGap[]>([]);
+  const [transcribedSpans, setTranscribedSpans] = useState<TranscribedSpan[]>([]);
+  // The last caption failed or was not sent: a further miss extends the same gap.
+  const lastCaptionMissedRef = useRef(false);
+  // A caption failed, so captions are paused: no requests but a probe every
+  // CAPTION_PROBE_INTERVAL_MS, until one gets text, a batch is transcribed or the
+  // browser comes back online.
+  const [captionsPaused, setCaptionsPaused] = useState(false);
+  const captionsPausedRef = useRef(false);
+  const lastProbeAtRef = useRef(0);
   // One queue per meeting, outliving this screen; it owns sending the sealed batches.
   const queue = getBatchQueue(meetingId);
   const queueState = useSyncExternalStore(queue.subscribe, queue.getState, queue.getState);
@@ -377,7 +392,22 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     setLiveCaptionsUnavailable(false);
     setClarifications([]);
     setClarifyRemaining(1);
-    setOfflineGaps([]);
+    setCaptionGaps([]);
+    setTranscribedSpans([]);
+    lastCaptionMissedRef.current = false;
+    pauseCaptions(false);
+  }
+
+  function pauseCaptions(paused: boolean) {
+    captionsPausedRef.current = paused;
+    setCaptionsPaused(paused);
+  }
+
+  // A caption that never came; the live view shows the gap until the batch text fills it.
+  function missCaption(slice: TimeRange) {
+    const continuesLast = lastCaptionMissedRef.current;
+    lastCaptionMissedRef.current = true;
+    setCaptionGaps((gaps) => addMissedSlice(gaps, slice, continuesLast));
   }
 
   // ── Live transcription (Silero VAD + hviske) ─────────────────────────────────
@@ -451,16 +481,33 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       }
 
       // POST a WAV blob to the utterance endpoint and return the transcribed text.
-      // Offline, live captions pause: nothing is sent and the text is empty.
-      async function postWav(blob: Blob, externalSignal?: AbortSignal): Promise<string> {
-        if (!connectivity.isOnline()) return '';
+      // Offline or with captions paused, nothing is sent (but a probe) and the text is
+      // empty. `slice` is the speech the request carries, for a final caption; a
+      // caption that does not come for it leaves a gap. Partials pass none: the
+      // final caption of the same speech covers them.
+      async function postWav(blob: Blob, slice?: TimeRange, externalSignal?: AbortSignal): Promise<string> {
+        const probe = captionsPausedRef.current;
+        if (!connectivity.isOnline() || (probe && (!slice || Date.now() - lastProbeAtRef.current < CAPTION_PROBE_INTERVAL_MS))) {
+          if (slice) missCaption(slice);
+          return '';
+        }
+        if (probe) lastProbeAtRef.current = Date.now();
         const formData = new FormData();
         formData.append('audio', blob, 'utterance.wav');
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 22_000);
+        let timedOut = false;
+        const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, LIVE_CAPTION_TIMEOUT_MS);
         if (externalSignal) {
           externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
         }
+        // The caption is not coming: pause captions, so the next ones do not each wait
+        // for the same failure, and mark the gap.
+        const failed = (): string => {
+          if (!captionsPausedRef.current) lastProbeAtRef.current = Date.now();
+          pauseCaptions(true);
+          if (slice) missCaption(slice);
+          return '';
+        };
         try {
           const res = await fetch(`/api/meetings/${meetingId}/utterance`, {
             method: 'POST',
@@ -468,30 +515,33 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             signal: controller.signal,
           });
           connectivity.reportSuccess();
-          if (res.ok) {
-            const data = await res.json() as { text: string; latencyMs?: number };
-            if (data.latencyMs != null) {
-              console.log(`[hviske] server latency: ${data.latencyMs}ms`);
-            }
-            const text = data.text ?? '';
-            if (text.trim()) {
-              emptyTranscriptCountRef.current = 0;
-              setLiveCaptionsUnavailable(false);
-            } else {
-              emptyTranscriptCountRef.current += 1;
-              if (emptyTranscriptCountRef.current >= 5) setLiveCaptionsUnavailable(true);
-            }
-            return text;
+          if (!res.ok) return failed();
+          const data = await res.json() as { text: string; latencyMs?: number };
+          if (data.latencyMs != null) {
+            console.log(`[hviske] server latency: ${data.latencyMs}ms`);
           }
+          const text = data.text ?? '';
+          if (slice) lastCaptionMissedRef.current = false;
+          if (captionsPausedRef.current) pauseCaptions(false);
+          if (text.trim()) {
+            emptyTranscriptCountRef.current = 0;
+            setLiveCaptionsUnavailable(false);
+          } else {
+            emptyTranscriptCountRef.current += 1;
+            if (emptyTranscriptCountRef.current >= 5) setLiveCaptionsUnavailable(true);
+          }
+          return text;
         } catch (err) {
-          if (err instanceof Error && err.name !== 'AbortError') {
+          // Aborted by the caller: the request was given up, not failed.
+          if (!timedOut && err instanceof Error && err.name === 'AbortError') return '';
+          if (!timedOut) {
             console.error('[vad] utterance transcription failed:', err);
             connectivity.reportNetworkFailure();
           }
+          return failed();
         } finally {
           clearTimeout(timeout);
         }
-        return '';
       }
 
       // Finalize one utterance. skipSamples/wsTime are captured at speech-end so that a
@@ -508,7 +558,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           if (remaining.length === 0) {
             // All audio was committed by window auto-commits.
           } else if (remaining.length <= MAX_UTTERANCE_SAMPLES) {
-            const text = await postWav(float32ToWavBlob(remaining));
+            const text = await postWav(float32ToWavBlob(remaining), { from: remainingStart, to: uEnd });
             const networkElapsed = Date.now() - speechEndMs;
             const preRevealed = partialWords + Math.floor(networkElapsed / Math.round(1000 / WORDS_PER_SECOND));
             // Absorb any idle overshoot between speech-end and API return so the wave
@@ -525,7 +575,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
               const sampleEnd = Math.min(sampleStart + MAX_UTTERANCE_SAMPLES, remaining.length);
               const chunkDuration = ((sampleEnd - sampleStart) / remaining.length) * totalDuration;
               const chunkTimeEnd = chunkTimeStart + chunkDuration;
-              const text = await postWav(float32ToWavBlob(remaining, sampleStart, sampleEnd));
+              const text = await postWav(float32ToWavBlob(remaining, sampleStart, sampleEnd), { from: chunkTimeStart, to: chunkTimeEnd });
               if (text.trim()) {
                 const networkElapsed = Date.now() - speechEndMs;
                 const preRevealed = firstChunk
@@ -597,7 +647,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             const t0 = Date.now();
             const audioDurS = (commitFrames * 1024 / 16_000).toFixed(1);
             windowCommitControllerRef.current = ctl;
-            postWav(wav, ctl.signal).then((text) => {
+            postWav(wav, { from: commitStart, to: commitEnd }, ctl.signal).then((text) => {
               console.log(`[window-commit] ${audioDurS}s audio → ${Date.now() - t0}ms round-trip`);
               if (text.trim()) {
                 const waveElapsed = waveStartMsRef.current !== null ? Date.now() - waveStartMsRef.current : 0;
@@ -618,6 +668,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           // the same hviske GPU capacity, and concurrent requests are the primary cause
           // of latency spikes. The '…' placeholder shown during commit is enough UX.
           if (partialInFlightRef.current || framesInWindow === 0 || windowCommitControllerRef.current) return;
+          if (captionsPausedRef.current) return;
           const partialStart = Math.max(windowStartFrameRef.current, currentFrame - PARTIAL_LOOKBACK_FRAMES);
           const capturedWindowStart = windowStartFrameRef.current;
           const wav = buildWavBlob(partialStart, currentFrame);
@@ -1398,17 +1449,18 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recordingNow]);
 
+  // Back online, the next caption is sent at once rather than at the next probe.
   useEffect(() => {
-    if (!recordingNow) return;
-    setOfflineGaps((gaps) => {
-      const last = gaps.at(-1);
-      const open = last !== undefined && last.to === null;
-      if (!online && !open) return [...gaps, { from: currentElapsed(), to: null }];
-      if (online && open) return [...gaps.slice(0, -1), { from: last.from, to: currentElapsed() }];
-      return gaps;
-    });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [online, recordingNow]);
+    if (online && captionsPausedRef.current) pauseCaptions(false);
+  }, [online]);
+
+  // Each transcribed batch fills the caption gaps it covers, and shows that
+  // transcription answers again.
+  useEffect(() => queue.onTranscribed(({ intervals, segments }) => {
+    const span = spanOf(intervals, segments);
+    if (span) setTranscribedSpans((spans) => [...spans, span]);
+    if (captionsPausedRef.current) pauseCaptions(false);
+  }), [queue]);
 
   // A hidden tab may be closed or discarded without warning; store the open batch first.
   useEffect(() => {
@@ -1646,10 +1698,18 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     const m = Math.floor(s / 60), sec = Math.floor(s % 60);
     return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
   };
-  // The live text with the offline stretches marked where they began.
+  // The live text, with each caption gap filled from the batch text so far and marked
+  // where speech is still waiting for it.
+  const filledGaps = fillGaps(captionGaps, transcribedSpans);
   const liveRows = [
-    ...liveSegments.map((seg) => ({ kind: 'text' as const, at: seg.start, seg })),
-    ...offlineGaps.map((gap) => ({ kind: 'gap' as const, at: gap.from, ...gap })),
+    ...liveSegments.map((seg) => ({ kind: 'text' as const, at: seg.start, key: `live-${seg.start}`, seg })),
+    ...filledGaps.flatMap(({ segments }) => segments.map((s) => ({
+      kind: 'text' as const, at: s.start, key: `filled-${s.start}`,
+      seg: { ...s, speaker: '—', preRevealedWords: 0, waveElapsedAtCommitMs: Number.MAX_SAFE_INTEGER, waveIntervalMs: LIVE_WAVE_INTERVAL_MS },
+    }))),
+    ...filledGaps.flatMap(({ gap, missingFrom }) => missingFrom === null ? [] : [
+      { kind: 'gap' as const, at: missingFrom, key: `gap-${gap.from}`, from: missingFrom, to: gap.to },
+    ]),
   ].sort((a, b) => a.at - b.at);
 
   return (
@@ -1718,6 +1778,18 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           fontSize: 13.5, color: 'var(--ink-2)',
         }}>
           Ingen forbindelse til serveren. Optagelsen fortsætter. Live-teksten kommer tilbage, når forbindelsen er genoprettet, og alt det optagne bliver transskriberet.
+        </div>
+      )}
+
+      {/* Captions paused after a failed one — recording and the batches carry on */}
+      {captionsPaused && online && (recordingState === 'recording' || recordingState === 'paused') && (
+        <div role="status" style={{
+          marginTop: 16, padding: '10px 14px', borderRadius: 'var(--radius)',
+          borderLeft: '3px solid var(--accent)',
+          background: 'var(--accent-wash)',
+          fontSize: 13.5, color: 'var(--ink-2)',
+        }}>
+          Live-teksten holder pause, fordi transskriptionen ikke svarer. Optagelsen fortsætter, og den manglende tekst bliver udfyldt, når transskriptionen svarer igen.
         </div>
       )}
 
@@ -1796,16 +1868,14 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
                   if (row.kind === 'gap') {
                     const { from, to } = row;
                     return (
-                      <div key={`gap-${from}`} style={{
+                      <div key={row.key} style={{
                         display: 'grid', gridTemplateColumns: isMobile ? '44px 1fr 14px' : '60px 1fr 20px',
                         gap: 12, padding: '5px 18px',
                         fontFamily: 'var(--mono)', fontSize: 12.5, lineHeight: 1.65,
                       }}>
                         <span style={{ color: 'var(--muted)' }}>{fmtSec(from)}</span>
                         <span style={{ color: 'var(--muted)', fontStyle: 'italic' }}>
-                          {to === null
-                            ? `Ingen forbindelse fra ${fmtSec(from)}. Optagelsen fortsætter, og teksten kommer med i Gennemgang.`
-                            : `Ingen forbindelse fra ${fmtSec(from)} til ${fmtSec(to)}. Optagelsen fortsatte, og teksten kommer med i Gennemgang.`}
+                          {`Live-teksten mangler fra ${fmtSec(from)} til ${fmtSec(to)}. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.`}
                         </span>
                         <span />
                       </div>
@@ -1813,7 +1883,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
                   }
                   const seg = row.seg;
                   return (
-                    <div key={seg.start} style={{
+                    <div key={row.key} style={{
                       display: 'grid', gridTemplateColumns: isMobile ? '44px 1fr 14px' : '60px 1fr 20px',
                       gap: 12, padding: '5px 18px',
                       fontFamily: 'var(--mono)', fontSize: 12.5, lineHeight: 1.65,

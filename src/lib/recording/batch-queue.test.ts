@@ -279,4 +279,23 @@ describe('batch queue', () => {
     expect(seen).toContain(1);
     expect(seen.at(-1)).toBe(0);
   });
+
+  it('reports each batch once its text is stored, after a failed send too', async () => {
+    fetchMock.mockResolvedValueOnce(serverError()).mockImplementation(async () => ok('Hej.'));
+    const queue = getBatchQueue(meetingId);
+    const transcribed: unknown[] = [];
+    queue.onTranscribed((batch) => transcribed.push(batch));
+
+    await queue.enqueue(sealed(1));
+    await settle();
+    expect(transcribed).toEqual([]);
+
+    vi.advanceTimersByTime(2_000);
+    await until(() => transcribed.length === 1);
+    expect(await rowStatus(1)).toBe('done');
+    expect(transcribed[0]).toMatchObject({
+      intervals: sealed(1).intervals,
+      segments: [expect.objectContaining({ text: 'Hej.' })],
+    });
+  });
 });

@@ -13,7 +13,7 @@ import {
   putBatch, completeBatch,
 } from '@/lib/storage';
 import { isLeaveGuarded, stopBeforeLeaving } from '@/lib/recording/leave-guard';
-import { sealCurrentBatch } from '@/lib/audio/vad-batch';
+import { sealCurrentBatch, splitTextWithIntervals } from '@/lib/audio/vad-batch';
 import { RecordingScreen } from './RecordingScreen';
 import { renderWithOnboarding } from '@/test/onboarding';
 
@@ -287,6 +287,8 @@ beforeEach(async () => {
   vi.mocked(MicVAD.new).mockClear();
   // A test may make sealing behave like the real one; the rest expect the fake.
   vi.mocked(sealCurrentBatch).mockImplementation((state) => { state.readyBatches.push(FAKE_BATCH); });
+  vi.mocked(splitTextWithIntervals).mockImplementation((text: string) =>
+    text.trim() ? [{ speaker: '—', start: 0, end: 5, text: 'Hej verden' }] : []);
 
   // Install browser API stubs
   Object.defineProperty(window, 'MediaRecorder', {
@@ -1429,21 +1431,121 @@ describe('RecordingScreen — offline and start-up failures', () => {
     });
   });
 
-  it('marks where the connection dropped in the live text, and keeps it after reconnecting', async () => {
-    let now = Date.now();
-    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  // ── Live captions through an outage ──────────────────────────────────────
+
+  // Seals batches like the real one, and gives each utterance its own line of batch
+  // text, named after where it starts on the timeline.
+  function batchesLikeTheRealOnes() {
+    vi.mocked(sealCurrentBatch).mockImplementation((state) => {
+      if (state.pendingAudio.length === 0) return;
+      state.readyBatches.push({ wav: new Blob(['wav']), intervals: [...state.pendingIntervals], totalWavDuration: state.pendingWavDuration });
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    vi.mocked(splitTextWithIntervals).mockImplementation((_text, intervals) =>
+      intervals.map((i) => ({ speaker: '—', start: i.originalStart, end: i.originalEnd, text: `batchtekst ${i.originalStart}` })));
+  }
+
+  const captionRequests = () => fetchMock.mock.calls.filter(([, init]) =>
+    (((init as RequestInit).body as FormData).get('audio') as File).name === 'utterance.wav');
+
+  // The live view's lines, top to bottom: caption text and gap markers.
+  const liveLines = () => Array.from(document.querySelectorAll('[style*="grid-template-columns"] > span:nth-child(2)'))
+    .map((el) => el.textContent?.trim());
+
+  // Speech from `at` s for `seconds` s into the recording, on the screen's clock.
+  async function speakAt(at: number, seconds: number, clock: { now: number }, start0: number) {
+    const { onSpeechStart, onSpeechEnd } = vadCallbacks();
+    clock.now = start0 + at * 1000;
+    await act(async () => { await onSpeechStart(); });
+    clock.now += seconds * 1000;
+    await act(async () => { await onSpeechEnd(new Float32Array(16_000 * seconds)); });
+  }
+
+  // Regression: with the server up but transcription down, every caption waited 20 s
+  // for a 502, and its text never appeared in the live view.
+  it('pauses captions at the first failed one and fills the gap from the batch text', async () => {
+    batchesLikeTheRealOnes();
+    const clock = { now: Date.now() };
+    const t0 = clock.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const captions = ['502', 'Tilbage igen', 'Efter hullet'];
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const name = ((init.body as FormData).get('audio') as File).name;
+      if (name === 'batch.wav') return ok('batch');
+      const next = captions.shift();
+      return next === '502' ? serverError() : ok(next ?? '');
+    });
     renderScreen();
     await start();
     await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
 
-    now += 72_000;
-    setOnline(false);
-    expect(screen.getByText('Ingen forbindelse fra 01:12. Optagelsen fortsætter, og teksten kommer med i Gennemgang.')).toBeInTheDocument();
+    await speakAt(10, 2, clock, t0);
+    expect(screen.getByText(/Live-teksten holder pause/)).toBeInTheDocument();
+    await speakAt(12, 2, clock, t0);
+    // The second caption is not sent to wait for the same failure.
+    expect(captionRequests()).toHaveLength(1);
+    expect(liveLines()).toEqual([
+      'Live-teksten mangler fra 00:10 til 00:14. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.',
+    ]);
 
-    now += 30_000;
+    // The probe after 10 s gets text: captions are back.
+    await speakAt(25, 2, clock, t0);
+    expect(screen.queryByText(/Live-teksten holder pause/)).toBeNull();
+    // 27 s of speech seal the batch; the queue transcribes it and the gap fills.
+    await speakAt(30, 21, clock, t0);
+    await waitFor(() => expect(liveLines()).toEqual(['batchtekst 10', 'batchtekst 12', 'Tilbage igen', 'Efter hullet']));
+  });
+
+  // Regression: offline, the captions of what was said never came back.
+  it('fills the captions missed while the browser was offline once the batches are sent', async () => {
+    batchesLikeTheRealOnes();
+    const clock = { now: Date.now() };
+    const t0 = clock.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (!browserOnline) throw new TypeError('Failed to fetch');
+      const name = ((init.body as FormData).get('audio') as File).name;
+      return ok(name === 'batch.wav' ? 'batch' : 'Før');
+    });
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speakAt(5, 2, clock, t0);
+
+    setOnline(false);
+    await speakAt(12, 2, clock, t0);
+    await speakAt(14, 23, clock, t0);
+    expect(captionRequests()).toHaveLength(1);
+    expect(liveLines()).toEqual([
+      'Før',
+      'Live-teksten mangler fra 00:12 til 00:37. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.',
+    ]);
+
     setOnline(true);
-    expect(screen.getByText('Ingen forbindelse fra 01:12 til 01:42. Optagelsen fortsatte, og teksten kommer med i Gennemgang.')).toBeInTheDocument();
-    expect(screen.queryByText(/Ingen forbindelse fra 01:12\. /)).toBeNull();
+    await waitFor(() => expect(liveLines()).toEqual(['Før', 'batchtekst 12', 'batchtekst 14']));
+  });
+
+  // Regression: a caption that got no answer held up the live text for 22 s.
+  it('gives up on a caption after 8 s and pauses captions', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    fetchMock.mockImplementation((_url: string, init: RequestInit) => new Promise((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { onSpeechStart, onSpeechEnd } = vadCallbacks();
+      act(() => { void onSpeechStart(); void onSpeechEnd(new Float32Array(16_000)); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(7_999); });
+      expect(screen.queryByText(/Live-teksten holder pause/)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText(/Live-teksten holder pause/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('asks before leaving only while recording', async () => {

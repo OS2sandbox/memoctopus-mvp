@@ -155,7 +155,11 @@ and outlives the screen. `completeBatch` stores the text and deletes the audio i
 transaction; audio never transcribed is given up after 24 h (`PENDING_AUDIO_TTL_MS`,
 `sweepExpiredPendingAudio`) and becomes a visible marker line. Untranscribed audio thus
 rests only in the browser and only until transcribed; nothing is stored server-side.
-Offline (`connectivity.ts`) recording continues and live captions pause; a recording
+Offline (`connectivity.ts`) recording continues and live captions pause. So does a live
+caption that fails (no answer in 8 s, a network error or an error status): the rest are not sent, but
+one probe every 10 s, until a caption or a batch gets text. The speech whose caption never
+came is a gap in the live view, filled from the batch text as the queue transcribes it
+(`caption-gaps.ts`, the queue's `onTranscribed`); a marker shows what is still waiting. A recording
 cannot *start* offline (VAD assets come from the server). `finish.ts`
 (`finishRecording`) is the only code that turns a ledger into the transcript: a stopped
 meeting with untranscribed batches stays `processing` and is settled when its queue
