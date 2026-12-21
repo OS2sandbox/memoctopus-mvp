@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { headers } from 'next/headers';
-import { auth } from '@/lib/auth';
 import { MinutesContent } from '@/types';
 import { minutesToBody } from '@/lib/minutes-format';
 import { withHandler } from '@/lib/api-handler';
+import { emitAudit } from '@/app/api/meetings/ai-audit';
+import { asEntityUuid } from '@/lib/ids';
+import { requireAppAccess } from '@/lib/authz/app-access';
 
-async function postHandler(req: NextRequest): Promise<NextResponse> {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+async function postHandler(req: NextRequest, ctx: { params: Promise<{ id: string }> }): Promise<NextResponse> {
+  const access = await requireAppAccess();
+  if (access instanceof NextResponse) return access;
+  const { session } = access;
 
   const body = await req.json() as { title?: string; content?: MinutesContent; format?: string };
   const { title = 'Referat', content, format = 'pdf' } = body;
@@ -22,18 +24,41 @@ async function postHandler(req: NextRequest): Promise<NextResponse> {
   const docDate = content.header?.date?.trim() || null;
   const markdown = normalizeMarkdown(minutesToBody(content));
 
-  if (format === 'pdf') {
-    return exportPdf(docTitle, docDate, markdown);
-  } else if (format === 'docx') {
-    return exportDocx(docTitle, docDate, markdown);
-  } else if (format === 'md') {
-    return exportMarkdown(docTitle, docDate, markdown);
+  if (!isExportFormat(format)) {
+    return NextResponse.json({ error: 'Unknown format' }, { status: 400 });
   }
 
-  return NextResponse.json({ error: 'Unknown format' }, { status: 400 });
+  // The URL id is unverified: an audit entity only when a UUID. Title and content are never logged.
+  const meetingId = asEntityUuid((await ctx.params).id);
+  const audit = (outcome: 'success' | 'error') =>
+    emitAudit(req, { type: 'export.download', actorUserId: session.user.id, outcome, entityId: meetingId, details: { format } });
+
+  let res: NextResponse;
+  try {
+    res = await RENDERERS[format](docTitle, docDate, markdown);
+  } catch (err) {
+    await audit('error');
+    throw err;
+  }
+  await audit('success');
+  return res;
 }
 
 export const POST = withHandler('export', postHandler);
+
+// Every format the export tab offers (ExportTab.tsx). All of them pass the same access check and
+// write the same export.download event above.
+type Renderer = (title: string, date: string | null, markdown: string) => NextResponse | Promise<NextResponse>;
+const RENDERERS = {
+  pdf: exportPdf,
+  docx: exportDocx,
+  md: exportMarkdown,
+} satisfies Record<string, Renderer>;
+type ExportFormat = keyof typeof RENDERERS;
+
+function isExportFormat(format: string): format is ExportFormat {
+  return Object.hasOwn(RENDERERS, format);
+}
 
 // The rich-text editor serialises soft line breaks as CommonMark hard breaks — a
 // trailing backslash before the newline (and a lone "\" for an empty break line).
@@ -59,17 +84,41 @@ function parseLines(markdown: string): Line[] {
       const heading = l.match(/^#{1,6}\s+(.*)$/);
       if (heading) return { kind: 'heading', text: heading[1].trim() };
       const bullet = l.match(/^\s*[-*]\s+(.*)$/);
-      if (bullet) return { kind: 'bullet', text: stripInline(bullet[1]) };
+      if (bullet) return { kind: 'bullet', text: bullet[1] };
       const ordered = l.match(/^\s*\d+\.\s+(.*)$/);
-      if (ordered) return { kind: 'bullet', text: stripInline(ordered[1]) };
-      return { kind: 'text', text: stripInline(l) };
+      if (ordered) return { kind: 'bullet', text: ordered[1] };
+      return { kind: 'text', text: l };
     });
 }
 
-// Strip the most common inline markdown emphasis markers for plain-text outputs.
-function stripInline(s: string): string {
-  return s.replace(/\*\*(.*?)\*\*/g, '$1').replace(/\*(.*?)\*/g, '$1').replace(/`(.*?)`/g, '$1');
+type Run = { text: string; bold: boolean; italic: boolean };
+
+// Splits a line's inline markdown into styled runs: ***bold italic***, **bold**,
+// *italic* (also nested, as the note's tools make them), and `code` as plain text
+// (neither Word nor the PDF has a code style here).
+function inlineRuns(s: string, outer: { bold: boolean; italic: boolean } = { bold: false, italic: false }): Run[] {
+  const runs: Run[] = [];
+  // Bold may hold *italic* and italic may hold **bold**, so a closing marker is not
+  // mistaken for the inner one's (`**helt *straks***`). The inner groups are greedy:
+  // a lazy one would close `*a **b** c*` at the first star of `**b**`.
+  const pattern = /\*\*\*(.+?)\*\*\*|\*\*((?:[^*]|\*[^*]+\*)+)\*\*|\*((?:[^*]|\*\*[^*]+\*\*)+)\*|`(.+?)`/g;
+  let last = 0;
+  for (const m of s.matchAll(pattern)) {
+    if (m.index > last) runs.push({ text: s.slice(last, m.index), ...outer });
+    if (m[1] !== undefined) runs.push(...inlineRuns(m[1], { bold: true, italic: true }));
+    else if (m[2] !== undefined) runs.push(...inlineRuns(m[2], { ...outer, bold: true }));
+    else if (m[3] !== undefined) runs.push(...inlineRuns(m[3], { ...outer, italic: true }));
+    else runs.push({ text: m[4], ...outer });
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) runs.push({ text: s.slice(last), ...outer });
+  return runs;
 }
+
+// A heading is already bold; its emphasis markers are dropped.
+const plain = (s: string) => inlineRuns(s).map((r) => r.text).join('');
+
+const pdfStyle = (r: Run) => (r.bold && r.italic ? 'bolditalic' : r.bold ? 'bold' : r.italic ? 'italic' : 'normal');
 
 function exportMarkdown(title: string, date: string | null, markdown: string): NextResponse {
   const lines = [
@@ -128,7 +177,7 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(11);
       doc.setTextColor(15, 15, 14);
-      const wrapped = doc.splitTextToSize(line.text, contentWidth) as string[];
+      const wrapped = doc.splitTextToSize(plain(line.text), contentWidth) as string[];
       for (const w of wrapped) {
         if (y > 270) { doc.addPage(); y = 20; }
         doc.text(w, marginLeft, y);
@@ -138,17 +187,34 @@ async function exportPdf(title: string, date: string | null, markdown: string): 
       continue;
     }
 
-    doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
     doc.setTextColor(61, 61, 58);
-    const prefix = line.kind === 'bullet' ? '•  ' : '';
     const indent = line.kind === 'bullet' ? 3 : 0;
-    const wrapped = doc.splitTextToSize(prefix + line.text, contentWidth - indent) as string[];
-    for (const w of wrapped) {
-      if (y > 270) { doc.addPage(); y = 20; }
-      doc.text(w, marginLeft + indent, y);
-      y += 5.5;
+    const runs = inlineRuns(line.text);
+    if (line.kind === 'bullet') runs.unshift({ text: '•  ', bold: false, italic: false });
+    // jsPDF wraps only single-style text, so styled runs are laid out word by word.
+    const left = marginLeft + indent;
+    let x = left;
+    for (const run of runs) {
+      doc.setFont('helvetica', pdfStyle(run));
+      // A word wider than the line (a pasted link) is broken into line-wide pieces.
+      const words = run.text.split(/(?<=\s)/).flatMap((word) =>
+        doc.getTextWidth(word.trimEnd()) > contentWidth - indent
+          ? (doc.splitTextToSize(word, contentWidth - indent) as string[])
+          : [word]);
+      for (const word of words) {
+        const width = doc.getTextWidth(word);
+        if (x > left && x + doc.getTextWidth(word.trimEnd()) > left + contentWidth - indent) {
+          x = left;
+          y += 5.5;
+          if (y > 270) { doc.addPage(); y = 20; }
+        }
+        if (x === left && !word.trim()) continue;
+        doc.text(word, x, y);
+        x += width;
+      }
     }
+    y += 5.5;
   }
 
   const pdfBuffer = Buffer.from(doc.output('arraybuffer'));
@@ -183,10 +249,15 @@ async function exportDocx(title: string, date: string | null, markdown: string):
 
   for (const line of lines) {
     if (line.kind === 'heading') {
-      children.push(new Paragraph({ text: line.text, heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } }));
+      children.push(new Paragraph({ text: plain(line.text), heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 120 } }));
     } else {
       children.push(new Paragraph({
-        children: [new TextRun({ text: line.text, size: 22, color: '3d3d3a' })],
+        // Bold and italic only when on: `bold: false` writes <w:b w:val="false"/>, which
+        // Pages, Quick Look and some other readers show as bold.
+        children: inlineRuns(line.text).map((r) => new TextRun({
+          text: r.text, size: 22, color: '3d3d3a',
+          ...(r.bold && { bold: true }), ...(r.italic && { italics: true }),
+        })),
         spacing: { after: 120 },
         ...(line.kind === 'bullet' ? { bullet: { level: 0 } } : {}),
       }));
@@ -199,7 +270,7 @@ async function exportDocx(title: string, date: string | null, markdown: string):
   });
 
   const buffer = await Packer.toBuffer(doc);
-  return new NextResponse(buffer as unknown as BodyInit, {
+  return new NextResponse(new Uint8Array(buffer), {
     headers: {
       'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'Content-Disposition': `attachment; filename="referat.docx"`,

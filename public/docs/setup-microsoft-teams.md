@@ -134,6 +134,9 @@ ingen anden vej rundt om det end at slå indstillingen til.
 OS2taletiltekst kan ikke slå transskription til på møder med en anden arrangør. I de
 tilfælde vises en sætning, der kan sendes videre til arrangøren.
 
+Kommunen kan også give medarbejderne en knap i Outlook, så de ikke skal kopiere
+mødelinket. Den sættes op i [Opsætning af Outlook-knappen](setup-outlook-addin.md).
+
 ## Fejlsøgning
 
 | Det brugeren ser | Årsag | Løsning |

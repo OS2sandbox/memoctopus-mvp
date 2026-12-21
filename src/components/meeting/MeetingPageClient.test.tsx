@@ -9,8 +9,9 @@ import type { StoredMeeting, StoredTranscript, StoredMinutes } from '@/lib/stora
 
 // ─── next/navigation ──────────────────────────────────────────────────────────
 const mockRouterPush = vi.fn();
+const mockRouterReplace = vi.fn();
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: mockRouterPush }),
+  useRouter: () => ({ push: mockRouterPush, replace: mockRouterReplace }),
 }));
 
 // ─── next/link ────────────────────────────────────────────────────────────────
@@ -25,17 +26,19 @@ const mockGetMeeting = vi.fn<() => Promise<StoredMeeting | null>>();
 const mockGetTranscript = vi.fn<() => Promise<StoredTranscript | null>>();
 const mockGetMinutes = vi.fn<() => Promise<StoredMinutes | null>>();
 const mockGetAudio = vi.fn<() => Promise<{ blob: Blob; mimeType: string } | null>>();
-const mockDeleteAudio = vi.fn<() => Promise<void>>();
-const mockUpdateMeeting = vi.fn<() => Promise<void>>();
+const mockDeleteAudio = vi.fn<(...args: unknown[]) => Promise<void>>();
+const mockUpdateMeeting = vi.fn<(...args: unknown[]) => Promise<void>>();
+const mockReport = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/storage', () => ({
   getMeeting: () => mockGetMeeting(),
   getTranscript: () => mockGetTranscript(),
   getMinutes: () => mockGetMinutes(),
   getAudio: () => mockGetAudio(),
-  deleteAudio: () => mockDeleteAudio(),
-  updateMeeting: () => mockUpdateMeeting(),
+  deleteAudio: (...args: unknown[]) => mockDeleteAudio(...args),
+  updateMeeting: (...args: unknown[]) => mockUpdateMeeting(...args),
 }));
+vi.mock('@/lib/audit/client', () => ({ reportAuditEvent: mockReport }));
 
 // ─── Heavy child components ────────────────────────────────────────────────────
 vi.mock('@/components/recording/RecordingScreen', () => ({
@@ -77,8 +80,11 @@ vi.mock('@/components/transcript/TranscriptReview', () => ({
 }));
 
 vi.mock('@/components/minutes/MinutesEditor', () => ({
-  MinutesEditor: (props: { meetingId: string }) => (
-    <div data-testid="minutes-editor" data-meeting-id={props.meetingId}>MinutesEditor</div>
+  MinutesEditor: (props: { meetingId: string; onExport: () => void }) => (
+    <div data-testid="minutes-editor" data-meeting-id={props.meetingId}>
+      MinutesEditor
+      <button onClick={props.onExport}>Eksportér</button>
+    </div>
   ),
 }));
 
@@ -124,9 +130,14 @@ vi.mock('@/components/layout/ProcessStrip', () => ({
   ProcessStrip: (props: {
     meetingId: string;
     activePhase: string;
+    completedPhases?: string[];
     onTabChange?: (tab: string) => void;
   }) => (
-    <div data-testid="process-strip" data-active-phase={props.activePhase}>
+    <div
+      data-testid="process-strip"
+      data-active-phase={props.activePhase}
+      data-completed={(props.completedPhases ?? []).join(',')}
+    >
       {['recording', 'review', 'minutes', 'export'].map((phase) => (
         <button
           key={phase}
@@ -224,6 +235,30 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+});
+
+// ─── Notes ─────────────────────────────────────────────────────────────────────
+
+describe('MeetingPageClient — a note', () => {
+  // A note is stored as a meeting, so its id also resolves here; it has its own screen.
+  it.each(['recording', 'review', 'minutes', 'export'])('forwards a note opened on the %s route to /note/{id}', async (tab) => {
+    mockGetMeeting.mockResolvedValue(makeMeeting({ kind: 'note', status: 'done' }));
+
+    renderClient({ initialTab: tab });
+
+    await waitFor(() => expect(mockRouterReplace).toHaveBeenCalledWith(`/note/${MEETING_ID}`));
+    expect(screen.queryByTestId('process-strip')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('recording-screen')).not.toBeInTheDocument();
+  });
+
+  it('does not forward a meeting', async () => {
+    mockGetMeeting.mockResolvedValue(makeMeeting({ kind: 'meeting' }));
+
+    renderClient({ initialTab: 'review' });
+
+    await waitFor(() => expect(screen.getByTestId('process-strip')).toBeInTheDocument());
+    expect(mockRouterReplace).not.toHaveBeenCalled();
+  });
 });
 
 // ─── Loading state ─────────────────────────────────────────────────────────────
@@ -605,6 +640,19 @@ describe('MeetingPageClient — minutes tab', () => {
       expect(screen.getByTestId('process-strip')).toHaveAttribute('data-active-phase', 'review');
     });
   });
+  // Eksportér used to be a full page load to /export; it is a tab switch now.
+  it('switches to the export tab when MinutesEditor asks to export', async () => {
+    const user = userEvent.setup();
+    mockGetMeeting.mockResolvedValue(makeMeeting({ status: 'minutes' }));
+    mockGetMinutes.mockResolvedValue(makeMinutes());
+
+    renderClient({ initialTab: 'minutes' });
+    await waitFor(() => screen.getByTestId('minutes-editor'));
+
+    await user.click(screen.getByRole('button', { name: 'Eksportér' }));
+    await waitFor(() => expect(screen.getByTestId('export-tab')).toBeInTheDocument());
+    expect(mockReplaceState).toHaveBeenCalledWith(null, '', `/meeting/${MEETING_ID}/export`);
+  });
 });
 
 // ─── Export tab ───────────────────────────────────────────────────────────────
@@ -873,11 +921,6 @@ describe('MeetingPageClient — ReviewAudio context (hasAudio)', () => {
     mockGetAudio.mockResolvedValue({ blob: mockAudioBlob, mimeType: 'audio/webm' });
 
     // ReviewAudio context — hasAudio should be false (tab is recording, not review)
-    let capturedSetHasAudio: ((v: boolean) => void) | undefined;
-    const mockSetHasAudio = vi.fn((v: boolean) => {
-      capturedSetHasAudio = mockSetHasAudio;
-    });
-
     // We test this indirectly: the useEffect sets hasAudio = (tab === 'review' && !!audioUrl)
     // Since tab is 'recording', hasAudio should never be set to true
     renderClient({ initialTab: 'recording' });
@@ -891,6 +934,27 @@ describe('MeetingPageClient — ReviewAudio context (hasAudio)', () => {
 // ─── Phase completion flags ────────────────────────────────────────────────────
 
 describe('MeetingPageClient — phase completion', () => {
+  // ProcessStrip opens the step after the last completed one, so a finished
+  // Referat is what makes Eksport clickable.
+  it.each(['minutes', 'done', 'redacted'] as const)('completes Referat for a %s meeting with a referat', async (status) => {
+    mockGetMeeting.mockResolvedValue(makeMeeting({ status }));
+    mockGetMinutes.mockResolvedValue(makeMinutes());
+
+    renderClient({ initialTab: 'minutes' });
+    await waitFor(() => {
+      expect(screen.getByTestId('process-strip')).toHaveAttribute('data-completed', 'recording,review,minutes');
+    });
+  });
+
+  it('completes only the recording for a meeting in review', async () => {
+    mockGetMeeting.mockResolvedValue(makeMeeting({ status: 'review' }));
+
+    renderClient({ initialTab: 'review' });
+    await waitFor(() => {
+      expect(screen.getByTestId('process-strip')).toHaveAttribute('data-completed', 'recording');
+    });
+  });
+
   it('renders ProcessStrip (present after loading) for done meeting', async () => {
     mockGetMeeting.mockResolvedValue(makeMeeting({ status: 'done' }));
 
@@ -934,5 +998,54 @@ describe('MeetingPageClient — pagehide cleanup', () => {
       addSpy.mockRestore();
       removeSpy.mockRestore();
     }
+  });
+});
+
+// ─── audit: access and automatic deletion ───────────────────────────────────────
+
+describe('MeetingPageClient — audit reporting', () => {
+  it('reports that the minutes were viewed when the minutes tab shows them, and the transcript on the review tab', async () => {
+    mockGetMeeting.mockResolvedValue(makeMeeting());
+    mockGetMinutes.mockResolvedValue(makeMinutes());
+    mockGetTranscript.mockResolvedValue(makeTranscript());
+
+    renderClient({ initialTab: 'minutes' });
+    await waitFor(() => screen.getByTestId('minutes-editor'));
+    expect(mockReport).toHaveBeenCalledWith('meeting.minutes_view', MEETING_ID);
+    expect(mockReport).not.toHaveBeenCalledWith('meeting.transcript_view', expect.anything());
+
+    await act(async () => { await userEvent.click(screen.getByTestId('tab-review')); });
+    await waitFor(() => screen.getByTestId('transcript-review'));
+    expect(mockReport).toHaveBeenCalledWith('meeting.transcript_view', MEETING_ID);
+    // Only the opaque id is reported, never content.
+    for (const call of mockReport.mock.calls) expect(call).toHaveLength(2);
+  });
+
+  it('reports no view when there is nothing to view (no minutes, no transcript, other tabs)', async () => {
+    mockGetMeeting.mockResolvedValue(makeMeeting());
+    renderClient({ initialTab: 'minutes' });
+    await waitFor(() => screen.getByText('Ingen referat endnu'));
+    await act(async () => { await userEvent.click(screen.getByTestId('tab-export')); });
+    await act(async () => { await userEvent.click(screen.getByTestId('tab-recording')); });
+    expect(mockReport).not.toHaveBeenCalled();
+  });
+
+  it('deletes the leftover audio as an automatic delete when the person leaves, and when the tab closes', async () => {
+    mockGetMeeting.mockResolvedValue(makeMeeting({ audioDeleted: false }));
+    mockGetAudio.mockResolvedValue({ blob: mockAudioBlob, mimeType: 'audio/webm' });
+    const { unmount } = renderClient({ initialTab: 'review' });
+    mockGetTranscript.mockResolvedValue(makeTranscript());
+    // The pagehide listener is attached by an effect after the render that sets the
+    // audio URL, so the URL alone is no sign it exists yet (CI flaked on that). The
+    // tab is closed until the listener answers; without one this times out.
+    await waitFor(() => {
+      window.dispatchEvent(new Event('pagehide'));
+      expect(mockDeleteAudio).toHaveBeenCalledWith(MEETING_ID, { trigger: 'auto_pagehide' });
+    });
+
+    mockDeleteAudio.mockClear();
+    unmount();
+    expect(mockDeleteAudio).toHaveBeenCalledWith(MEETING_ID, { trigger: 'auto_leave' });
+    expect(mockUpdateMeeting).toHaveBeenCalledWith(MEETING_ID, { audioDeleted: true });
   });
 });

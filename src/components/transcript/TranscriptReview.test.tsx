@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, waitFor, act } from '@testing-library/react';
+import { screen, waitFor, act, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { TranscriptReview } from './TranscriptReview';
 import { renderWithOnboarding } from '@/test/onboarding';
@@ -18,6 +18,9 @@ vi.mock('@/lib/storage', () => ({
   updateMeeting: vi.fn().mockResolvedValue(undefined),
   getMeeting: vi.fn().mockResolvedValue(null),
 }));
+
+const mockReport = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/audit/client', () => ({ reportAuditEvent: mockReport }));
 
 vi.mock('@/lib/transcript-events', () => ({
   onTranscriptUpdated: vi.fn().mockReturnValue(() => {}),
@@ -90,12 +93,6 @@ vi.mock('./SpeakerAssignment', () => ({
       <span data-testid="voices">{voices.map((v) => v.speaker).join('|')}</span>
       <span data-testid="total-voices">{totalVoices}</span>
     </div>
-  ),
-}));
-
-vi.mock('./WaveformPlayer', () => ({
-  WaveformPlayer: ({ audioUrl }: { audioUrl: string }) => (
-    <div data-testid="waveform-player">{audioUrl}</div>
   ),
 }));
 
@@ -557,6 +554,9 @@ describe('TranscriptReview', () => {
         expect(appendMinutesVersion).toHaveBeenCalled();
         expect(onDataChange).toHaveBeenCalled();
       });
+      // deleteAudio is the only reporter of meeting.audio_delete (automatic here).
+      expect(deleteAudio).toHaveBeenCalledWith('meeting-abc', { trigger: 'auto_generate' });
+      expect(updateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ audioDeleted: true }));
 
       Object.defineProperty(window, 'location', { value: originalLocation, configurable: true });
     });
@@ -640,6 +640,138 @@ describe('TranscriptReview', () => {
         const rowCount = screen.getByTestId('row-count');
         // Originally 0 participants, after assign "Ny Person" is added
         expect(parseInt(rowCount.textContent ?? '0')).toBeGreaterThan(0);
+      });
+    });
+  });
+
+  // ── Copy transcript ────────────────────────────────────────────────────────
+
+  describe('copy transcript', () => {
+    function stubClipboard(writeText: (text: string) => Promise<void>) {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    it('copies the displayed transcript, with ticked PII replaced, and confirms', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      stubClipboard(writeText);
+      setup({
+        initialSegments: [{ ...SEG1, text: 'Hej Lars Jensen' }, SEG2, SEG3],
+        piiReplacements: [{ original: 'Lars Jensen', replacement: '[NAVN_1]', type: 'NAVN', segmentIndex: 0 }],
+      });
+
+      // fireEvent, not userEvent: userEvent intercepts navigator.clipboard.
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(
+          'Taler 1: Hej [NAVN_1]\n\nTaler 2: God morgen\n\nTaler 1: Tak for det',
+        );
+      });
+      expect(await screen.findByText('kopieret')).toHaveAttribute('role', 'status');
+    });
+
+    it('shows a visible label beside a larger icon', () => {
+      setup();
+      const button = screen.getByRole('button', { name: 'kopiér transskription' });
+      expect(within(button).getByText('kopiér')).toBeVisible();
+      expect(button.querySelector('svg')).toHaveAttribute('width', '18');
+    });
+
+    it('names the icon button on hover too', () => {
+      setup();
+      expect(screen.getByRole('button', { name: 'kopiér transskription' })).toHaveAttribute('title', 'kopiér transskription');
+    });
+
+    it('says so when the clipboard refuses', async () => {
+      stubClipboard(vi.fn().mockRejectedValue(new Error('denied')));
+      setup();
+
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      expect(await screen.findByText('kunne ikke kopiere')).toHaveAttribute('role', 'status');
+    });
+
+    it('disables the copy button when segments are empty', () => {
+      setup({ initialSegments: [] });
+      expect(screen.getByRole('button', { name: 'kopiér transskription' })).toBeDisabled();
+    });
+  });
+
+  // ── A meeting joined from several uploaded files ──────────────────────────
+
+  describe('several uploaded files', () => {
+    // Taler 1 talks across the boundary between the two files, at 6 s.
+    const SEGMENTS: TranscriptSegment[] = [
+      { speaker: 'Taler 1', start: 0, end: 5, text: 'Hej alle' },
+      { speaker: 'Taler 1', start: 6, end: 12, text: 'Vi fortsætter' },
+      { speaker: 'Taler 2', start: 13, end: 20, text: 'Tak for det' },
+    ];
+    const TWO_PARTS = [{ name: 'formøde.m4a', start: 0 }, { name: 'møde - 893.mp3', start: 5.5 }];
+
+    async function storeParts(audioParts?: { name: string; start: number }[]) {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue({ id: 'meeting-abc', ...(audioParts && { audioParts }) } as never);
+    }
+
+    afterEach(async () => {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+    });
+
+    it('marks where the second file begins and names the speaker again after it', async () => {
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      const before = screen.getByTestId('speaker-row-0');
+      const after = screen.getByTestId('speaker-row-1');
+      expect(before.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(divider.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(after).toHaveAttribute('data-continues', 'false');
+      expect(screen.queryByText(/^del 1/)).toBeNull();
+    });
+
+    it('marks it inside an open chapter too', async () => {
+      await storeParts(TWO_PARTS);
+      setup({
+        initialSegments: SEGMENTS,
+        initialChapters: [{ id: 'ch-1', title: 'Alt', summary: 'Alt', startTime: 0, endTime: 20, segmentIndices: [0, 1, 2] }],
+      });
+
+      const divider = await screen.findByText('del 2 · møde - 893.mp3');
+      expect(divider.compareDocumentPosition(screen.getByTestId('speaker-row-1')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'false');
+    });
+
+    it('shows no divider for a meeting from one file', async () => {
+      await storeParts();
+      setup({ initialSegments: SEGMENTS });
+
+      await waitFor(async () => {
+        const { getMeeting } = await import('@/lib/storage');
+        expect(getMeeting).toHaveBeenCalled();
+      });
+      expect(screen.queryByText(/^del \d/)).toBeNull();
+      expect(screen.getByTestId('speaker-row-1')).toHaveAttribute('data-continues', 'true');
+    });
+
+    it('copies the divider with the transcript', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, writable: true, configurable: true });
+      await storeParts(TWO_PARTS);
+      setup({ initialSegments: SEGMENTS });
+      await screen.findByText('del 2 · møde - 893.mp3');
+
+      fireEvent.click(screen.getByRole('button', { name: 'kopiér transskription' }));
+
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(
+          'Taler 1: Hej alle\n\n– Del 2 · møde - 893.mp3 –\n\nTaler 1: Vi fortsætter\n\nTaler 2: Tak for det',
+        );
       });
     });
   });
@@ -836,6 +968,14 @@ describe('TranscriptReview', () => {
   // ── Audio player bottom bar ────────────────────────────────────────────────
 
   describe('audio player bottom bar', () => {
+    it('reports audio_play with the meeting id only when the audio element starts playing', async () => {
+      const { container } = setup({ audioUrl: '/audio/test.webm' });
+      const audio = await waitFor(() => container.querySelector('audio')!);
+      expect(mockReport).not.toHaveBeenCalled();
+      await act(async () => { audio.dispatchEvent(new Event('play')); });
+      expect(mockReport.mock.calls).toEqual([['meeting.audio_play', 'meeting-abc']]);
+    });
+
     it('renders play button when audioUrl is provided', async () => {
       setup({ audioUrl: '/audio/test.webm' });
       // The play button is a circular button in the sticky bar
@@ -856,6 +996,54 @@ describe('TranscriptReview', () => {
       await waitFor(() => {
         expect(screen.getByText('02:05')).toBeInTheDocument();
       });
+    });
+  });
+
+  // ── Reminder to delete an uploaded original ───────────────────────────────
+
+  describe('delete-original reminder', () => {
+    const REMINDER = /Husk at slette den oprindelige optagelse/;
+
+    afterEach(async () => {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue(null);
+      vi.mocked(updateMeeting).mockResolvedValue(undefined);
+    });
+
+    // Backs getMeeting/updateMeeting with one stored record, so a dismissal is
+    // read back by the next mount the way IndexedDB would serve it.
+    async function storeMeeting(fields: Record<string, unknown>) {
+      const { getMeeting, updateMeeting } = await import('@/lib/storage');
+      let stored = { id: 'meeting-abc', ...fields };
+      vi.mocked(getMeeting).mockImplementation(async () => ({ ...stored }) as never);
+      vi.mocked(updateMeeting).mockImplementation(async (_id, patch) => { stored = { ...stored, ...patch }; });
+    }
+
+    it('shows on the player of a meeting made from an uploaded file', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      setup({ audioUrl: '/audio/test.webm' });
+      expect(await screen.findByRole('note')).toHaveTextContent(REMINDER);
+    });
+
+    it('is not shown for a recorded meeting', async () => {
+      await storeMeeting({});
+      setup({ audioUrl: '/audio/test.webm' });
+      // Let the meeting load before asserting the absence.
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
+    });
+
+    it('stays dismissed for the meeting once acknowledged', async () => {
+      await storeMeeting({ deleteOriginalReminder: true });
+      const first = setup({ audioUrl: '/audio/test.webm' });
+      // Within the note: an onboarding hint has a "forstået" button of its own.
+      fireEvent.click(within(await screen.findByRole('note')).getByRole('button', { name: 'forstået' }));
+      expect(screen.queryByRole('note')).toBeNull();
+      first.unmount();
+
+      setup({ audioUrl: '/audio/test.webm' });
+      await act(async () => {});
+      expect(screen.queryByRole('note')).toBeNull();
     });
   });
 
@@ -1152,6 +1340,231 @@ describe('TranscriptReview', () => {
           expect.any(Error),
         );
       });
+    });
+  });
+  // ── Central (locked) templates ─────────────────────────────────────────────
+
+  describe('central templates', () => {
+    const CENTRAL = {
+      id: 'cen-1', source: 'central' as const, name: 'Bestyrelsesmøde', description: '', locked: true as const, version: 3,
+      includeDeltagere: true, includeBeslutningspunkter: false, includeDagsorden: true, includeDato: false,
+      allowUserInstruction: false, allowToggleOverrides: false,
+    };
+    const PERSONAL = {
+      id: 'per-1', name: 'Min skabelon', description: '', prompt: 'Personlig prompt', isDefault: true, createdAt: '', updatedAt: '',
+      includeDeltagere: false, includeBeslutningspunkter: true, includeDagsorden: false, includeDato: false,
+    };
+    const GONE = { ok: false, status: 404, body: { error: 'Skabelonen er ikke tilgængelig' } };
+    const UNAVAILABLE = 'Skabelonen er ikke længere tilgængelig. Vælg en anden skabelon.';
+
+    function mockFetch(opts: {
+      personal?: unknown[]; central?: unknown[]; refreshed?: unknown[]; centralError?: boolean;
+      minutes?: { ok: boolean; status?: number; body: unknown };
+    }) {
+      let listCalls = 0;
+      const fetchMock = vi.fn().mockImplementation((url: string) => {
+        if (url === '/api/skabeloner') {
+          listCalls += 1;
+          const central = listCalls > 1 && opts.refreshed ? opts.refreshed : opts.central;
+          const body = { skabeloner: opts.personal ?? [], centralSkabeloner: central, centralError: opts.centralError };
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
+        }
+        if (url === '/api/minutes') {
+          const m = opts.minutes ?? { ok: true, body: { content: { body: '# Referat' }, skabelonId: null } };
+          return Promise.resolve({ ok: m.ok, status: m.status ?? 200, json: () => Promise.resolve(m.body) });
+        }
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ chapters: [] }) });
+      });
+      global.fetch = fetchMock;
+      return fetchMock;
+    }
+
+    /** Renders and waits until the template list has been applied (the picker shows `picked`). */
+    async function ready(opts: Parameters<typeof mockFetch>[0], picked = /Ingen skabelon/) {
+      const fetchMock = mockFetch(opts);
+      const user = userEvent.setup({ delay: null });
+      setup();
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/skabeloner'));
+      await waitFor(() => expect(screen.getByRole('button', { name: picked })).toBeInTheDocument());
+      return { fetchMock, user };
+    }
+
+    async function pick(user: ReturnType<typeof userEvent.setup>, from: RegExp, name: RegExp) {
+      await user.click(screen.getByRole('button', { name: from }));
+      await user.click(await screen.findByRole('option', { name }));
+    }
+
+    const minutesBodies = (fetchMock: ReturnType<typeof vi.fn>) =>
+      fetchMock.mock.calls.filter((c) => c[0] === '/api/minutes').map((c) => JSON.parse(c[1].body as string));
+    const generate = (user: ReturnType<typeof userEvent.setup>) => user.click(screen.getByText('generér referat →'));
+    const pressed = () => ['Deltagere', 'Beslutningspunkter', 'Dagsorden', 'Dato']
+      .map((l) => screen.getByRole('button', { name: new RegExp(`^${l}`) }).getAttribute('aria-pressed'));
+    const isDefault = (o: HTMLElement) => o.querySelector('[aria-label="standard"]') !== null;
+
+    let restoreLocation: () => void;
+    beforeEach(async () => {
+      const { getMeeting } = await import('@/lib/storage');
+      vi.mocked(getMeeting).mockResolvedValue({
+        id: 'meeting-abc', title: 'Test møde', status: 'review', createdAt: new Date().toISOString(),
+      } as never);
+      const original = window.location;
+      Object.defineProperty(window, 'location', { value: { href: '' }, writable: true, configurable: true });
+      restoreLocation = () => Object.defineProperty(window, 'location', { value: original, configurable: true });
+    });
+    afterEach(() => restoreLocation());
+
+    it('lists central templates first (lock, version) and labels "Egne skabeloner" only next to them', async () => {
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      const options = await screen.findAllByRole('option');
+      expect(options.map((o) => o.textContent)).toEqual([
+        expect.stringContaining('Ingen skabelon'), expect.stringContaining('Bestyrelsesmøde'), expect.stringContaining('Min skabelon'),
+      ]);
+      expect(options[1]).toHaveTextContent('v3');
+      expect(options[1].querySelector('[aria-label="låst"]')).not.toBeNull();
+      expect(within(screen.getByRole('group', { name: 'Egne skabeloner' })).getByText('Egne skabeloner')).toBeInTheDocument();
+      expect(screen.getByText('Centrale skabeloner')).toBeInTheDocument();
+    });
+
+    it('shows neither group header nor a warning when the server sends no central templates', async () => {
+      const { user } = await ready({ personal: [PERSONAL] }, /Min skabelon/);
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      expect(await screen.findByRole('option', { name: /Min skabelon/ })).toBeInTheDocument();
+      expect(screen.queryByText('Egne skabeloner')).not.toBeInTheDocument();
+      expect(screen.queryByText('Centrale skabeloner')).not.toBeInTheDocument();
+      expect(screen.queryByText(/kunne ikke hentes/)).not.toBeInTheDocument();
+    });
+
+    it('warns (without blocking personal templates) when the central lookup failed', async () => {
+      await ready({ personal: [PERSONAL], centralError: true }, /Min skabelon/);
+      expect(screen.getByText(/centrale skabeloner kunne ikke hentes/)).toBeInTheDocument();
+    });
+
+    it('selects a central default initially, first in its group, locked and marked with the heart', async () => {
+      const { user } = await ready({
+        // Server contract: with a central default, no personal item is flagged.
+        personal: [{ ...PERSONAL, isDefault: false }],
+        central: [{ ...CENTRAL, id: 'cen-a', name: 'Alfa' }, { ...CENTRAL, name: 'Beta', isDefault: true }],
+      }, /Beta/);
+      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeDisabled();
+
+      await user.click(screen.getByRole('button', { name: /Beta/ }));
+      const options = await screen.findAllByRole('option');
+      expect(options.map((o) => o.textContent?.slice(0, 4))).toEqual(['Inge', 'Beta', 'Alfa', 'Min ']);
+      expect(options[1]).toHaveAttribute('aria-selected', 'true');
+      expect(options.map(isDefault)).toEqual([false, true, false, false]);
+    });
+
+    it('falls back to the personal default when no central template is the default', async () => {
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
+      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      const personal = await screen.findByRole('option', { name: /Min skabelon/ });
+      expect(personal).toHaveAttribute('aria-selected', 'true');
+      expect(isDefault(personal)).toBe(true);
+      expect(isDefault(screen.getByRole('option', { name: /Bestyrelsesmøde/ }))).toBe(false);
+    });
+
+    it('locks the seeded toggles, hides the instruction box and sends the central flags, no customPrompt, and stores templateRef', async () => {
+      const { fetchMock, user } = await ready({
+        central: [CENTRAL],
+        minutes: { ok: true, body: { content: { body: '# Referat' }, skabelonId: 'cen-1', templateRef: { source: 'central', id: 'cen-1', version: 3 } } },
+      });
+      // Typed before choosing the central template: must not leak into the request.
+      await user.type(screen.getByPlaceholderText('Tilføj instruktioner…'), 'min egen tekst');
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
+
+      for (const label of ['Deltagere', 'Beslutningspunkter', 'Dagsorden', 'Dato']) {
+        expect(screen.getByRole('button', { name: new RegExp(`^${label}`) })).toHaveAttribute('title', 'Låst af din organisation');
+        expect(screen.getByRole('button', { name: new RegExp(`^${label}`) })).toBeDisabled();
+      }
+      expect(pressed()).toEqual(['true', 'false', 'true', 'false']);
+      expect(screen.queryAllByText('×')).toHaveLength(0);
+      expect(screen.queryByPlaceholderText(/Tilføj instruktioner/)).not.toBeInTheDocument();
+
+      await generate(user);
+      const { appendMinutesVersion } = await import('@/lib/storage');
+      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
+      const [body] = minutesBodies(fetchMock);
+      expect(body).not.toHaveProperty('customPrompt');
+      expect(body).toMatchObject({
+        meetingId: 'meeting-abc', skabelonSource: 'central', skabelonId: 'cen-1',
+        includeDeltagere: true, includeBeslutningspunkter: false, includeDagsorden: true, includeDato: false,
+      });
+      expect(appendMinutesVersion).toHaveBeenCalledWith('meeting-abc', expect.anything(), 'cen-1',
+        { source: 'central', id: 'cen-1', version: 3, name: 'Bestyrelsesmøde' });
+    });
+
+    it('sends customPrompt and toggled categories when the template allows them', async () => {
+      const { fetchMock, user } = await ready({ central: [{ ...CENTRAL, allowUserInstruction: true, allowToggleOverrides: true }] });
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
+      expect(screen.queryByText('Låst af din organisation')).not.toBeInTheDocument();
+      expect(screen.getAllByText('×')).toHaveLength(2);
+      await user.type(screen.getByPlaceholderText('Tilføj instruktioner til den låste skabelon…'), 'vær kortfattet');
+      await user.click(screen.getByRole('button', { name: /^Dato/ }));
+      await generate(user);
+
+      await waitFor(() => expect(minutesBodies(fetchMock)).toHaveLength(1));
+      expect(minutesBodies(fetchMock)[0]).toMatchObject({ skabelonSource: 'central', customPrompt: 'vær kortfattet', includeDato: true });
+    });
+
+    it('sends skabelonSource=personal and stores a personal templateRef without a name', async () => {
+      const { fetchMock, user } = await ready({
+        personal: [PERSONAL], central: [CENTRAL],
+        minutes: { ok: true, body: { content: { body: '# Referat' }, skabelonId: 'per-1', templateRef: { source: 'personal', id: 'per-1', version: null } } },
+      }, /Min skabelon/);
+      await generate(user);
+      const { appendMinutesVersion } = await import('@/lib/storage');
+      await waitFor(() => expect(appendMinutesVersion).toHaveBeenCalled());
+      expect(minutesBodies(fetchMock)[0]).toMatchObject({ skabelonSource: 'personal', skabelonId: 'per-1' });
+      expect(appendMinutesVersion).toHaveBeenLastCalledWith('meeting-abc', expect.anything(), 'per-1', { source: 'personal', id: 'per-1', version: null });
+    });
+
+    it('never renders prompt text and closes and hides "Gem som skabelon" for a central template', async () => {
+      // A prompt must not appear even if a (buggy) server sent one.
+      const { user } = await ready({ central: [{ ...CENTRAL, prompt: 'HEMMELIG CENTRAL PROMPT' }] });
+      await user.click(screen.getByText('Gem som skabelon →'));
+      expect(screen.getByText('Gem skabelon')).toBeInTheDocument();
+      await pick(user, /Ingen skabelon/, /Bestyrelsesmøde/);
+      expect(screen.queryByText('Gem skabelon')).not.toBeInTheDocument();
+      expect(screen.queryByText('Gem som skabelon →')).not.toBeInTheDocument();
+      expect(document.body.textContent).not.toContain('HEMMELIG CENTRAL PROMPT');
+    });
+
+    it('restores personal behaviour when switching away from a central template', async () => {
+      const { user } = await ready({ personal: [PERSONAL], central: [CENTRAL] }, /Min skabelon/);
+      await pick(user, /Min skabelon/, /Bestyrelsesmøde/);
+      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeDisabled();
+      await pick(user, /Bestyrelsesmøde/, /Min skabelon/);
+
+      expect(screen.getByRole('button', { name: /^Deltagere/ })).toBeEnabled();
+      expect(screen.getByPlaceholderText('Tilføj instruktioner…')).toBeInTheDocument();
+      expect(screen.getByText('Gem som skabelon →')).toBeInTheDocument();
+      expect(pressed()).toEqual(['false', 'true', 'false', 'false']);
+    });
+
+    it('on a central 404: shows the Danish message, refreshes the list and reselects the personal default', async () => {
+      const { fetchMock, user } = await ready({ personal: [PERSONAL], central: [CENTRAL], refreshed: [], minutes: GONE }, /Min skabelon/);
+      await pick(user, /Min skabelon/, /Bestyrelsesmøde/);
+      await generate(user);
+      expect(await screen.findByText(UNAVAILABLE)).toBeInTheDocument();
+      await waitFor(() => expect(fetchMock.mock.calls.filter((c) => c[0] === '/api/skabeloner')).toHaveLength(2));
+      await waitFor(() => expect(screen.getByRole('button', { name: /Min skabelon/ })).toBeInTheDocument());
+      expect(pressed()).toEqual(['false', 'true', 'false', 'false']);
+      const { appendMinutesVersion } = await import('@/lib/storage');
+      expect(appendMinutesVersion).not.toHaveBeenCalled();
+
+      await user.click(screen.getByRole('button', { name: /Min skabelon/ }));
+      expect(screen.queryByRole('option', { name: /Bestyrelsesmøde/ })).not.toBeInTheDocument();
+      await generate(user);
+      await waitFor(() => expect(minutesBodies(fetchMock)).toHaveLength(2));
+      expect(minutesBodies(fetchMock)[1]).toMatchObject({ skabelonId: 'per-1', skabelonSource: 'personal', includeBeslutningspunkter: true });
+    });
+
+    it('does not use the central message for a 404 on a personal template', async () => {
+      const { user } = await ready({ personal: [PERSONAL], minutes: { ...GONE, body: { error: 'Skabelon ikke fundet' } } }, /Min skabelon/);
+      await generate(user);
+      expect(await screen.findByText('Skabelon ikke fundet')).toBeInTheDocument();
     });
   });
 });

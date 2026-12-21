@@ -1,18 +1,28 @@
 // @vitest-environment jsdom
+import 'fake-indexeddb/auto';
 import React from 'react';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { MicVAD } from '@ricky0123/vad-web';
 import { tabTo } from '@/test/keyboard';
 import { getStep } from '@/lib/onboarding/steps';
+import { setStorageUserId } from '@/lib/storage/scope';
+import {
+  createMeeting, getMeeting, updateMeeting, getTranscript, getPendingAudio, listBatches,
+  putBatch, completeBatch, saveMinutes,
+} from '@/lib/storage';
+import { isLeaveGuarded, pauseBeforeLeaving } from '@/lib/recording/leave-guard';
+import { sealCurrentBatch, splitTextWithIntervals } from '@/lib/audio/vad-batch';
 import { RecordingScreen } from './RecordingScreen';
+import { formatDeadline } from './InterruptedRecordingPanel';
+import { PAUSED_RECORDING_TTL_MS } from '@/lib/storage/recording';
 import { renderWithOnboarding } from '@/test/onboarding';
 
 // Onboarding hints wrap the start button, stop button, clarify panel, and
-// audio-lifecycle caption; mark them already-seen (for the "meeting-abc" id
-// used throughout this suite) so the popovers don't render and DOM queries
-// keep targeting the underlying controls (mirrors the real app, which mounts
-// RecordingScreen under the app-level OnboardingProvider).
+// audio-lifecycle caption; mark them already-seen so the popovers don't render and
+// DOM queries keep targeting the underlying controls (mirrors the real app, which
+// mounts RecordingScreen under the app-level OnboardingProvider).
 function render(ui: React.ReactElement) {
   return renderWithOnboarding(ui, {
     tourSkipped: true,
@@ -41,25 +51,33 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => ({ get: mockSearchParamsGet }),
 }));
 
-// ── Storage mocks ──────────────────────────────────────────────────────────
+// ── Storage ────────────────────────────────────────────────────────────────
 
+// The meeting, the recording ledger and the transcript live in a real IndexedDB
+// (fake-indexeddb), one database per test. Only the audio archive is replaced:
+// jsdom's Blob cannot be stored, and the archive-failure tests make it throw.
 const mockSaveAudio = vi.fn().mockResolvedValue(undefined);
-const mockSaveTranscript = vi.fn().mockResolvedValue(undefined);
-const mockUpdateMeeting = vi.fn().mockResolvedValue(undefined);
-const mockDeleteMeeting = vi.fn().mockResolvedValue(undefined);
-const mockGetMeeting = vi.fn().mockResolvedValue(null);
-const mockGetTranscript = vi.fn().mockResolvedValue(null);
-const mockGetAudio = vi.fn().mockResolvedValue(null);
+const mockReport = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/audit/client', () => ({ reportAuditEvent: mockReport }));
 
-vi.mock('@/lib/storage', () => ({
-  saveAudio: (...args: unknown[]) => mockSaveAudio(...args),
-  saveTranscript: (...args: unknown[]) => mockSaveTranscript(...args),
-  updateMeeting: (...args: unknown[]) => mockUpdateMeeting(...args),
-  deleteMeeting: (...args: unknown[]) => mockDeleteMeeting(...args),
-  getMeeting: (...args: unknown[]) => mockGetMeeting(...args),
-  getTranscript: (...args: unknown[]) => mockGetTranscript(...args),
-  getAudio: (...args: unknown[]) => mockGetAudio(...args),
-}));
+vi.mock('@/lib/storage/audio', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/lib/storage/audio')>();
+  return { ...real, saveAudio: (...args: unknown[]) => mockSaveAudio(...args) };
+});
+
+// Set to make writing the transcript fail, as IndexedDB does when it is out of space.
+let mockFinalizeError: Error | null = null;
+
+vi.mock('@/lib/storage/recording', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@/lib/storage/recording')>();
+  return {
+    ...real,
+    finalizeRecordingToTranscript: async (...args: Parameters<typeof real.finalizeRecordingToTranscript>) => {
+      if (mockFinalizeError) throw mockFinalizeError;
+      return real.finalizeRecordingToTranscript(...args);
+    },
+  };
+});
 
 // ── Diarization mocks ──────────────────────────────────────────────────────
 
@@ -81,8 +99,8 @@ vi.mock('@/lib/audio/recording-format', () => ({
 
 // ── VAD batch mock ─────────────────────────────────────────────────────────
 
-// sealCurrentBatch always pushes one fake batch so stopAndSave's liveBatches
-// is non-empty and can resolve the fetch-based transcript path.
+// sealCurrentBatch always pushes one fake batch, so stopping always has one batch
+// to send even though no real speech was captured.
 const FAKE_BATCH = {
   wav: new Blob(['fakewav'], { type: 'audio/wav' }),
   intervals: [{ originalStart: 0, originalEnd: 5, wavOffset: 0, wavDuration: 5 }],
@@ -98,12 +116,10 @@ vi.mock('@/lib/audio/vad-batch', () => ({
     readyBatches: [],
   })),
   sealCurrentBatch: vi.fn((state: { readyBatches: unknown[] }) => {
-    // Inject a fake sealed batch so the post-recording transcript fan-out has work to do
     state.readyBatches.push(FAKE_BATCH);
   }),
-  splitTextWithIntervals: vi.fn((_text: string) => [
-    { speaker: '—', start: 0, end: 5, text: 'Hej verden' },
-  ]),
+  splitTextWithIntervals: vi.fn((text: string) =>
+    text.trim() ? [{ speaker: '—', start: 0, end: 5, text: 'Hej verden' }] : []),
   BATCH_DURATION_S: 27,
   MAX_WORDS_PER_LINE: 20,
 }));
@@ -119,6 +135,33 @@ vi.mock('@ricky0123/vad-web', () => ({
     }),
   },
 }));
+
+// jsdom has no layout, so no scrollIntoView; the live list scrolls to its end after
+// each new line, sometimes after a test has finished.
+Element.prototype.scrollIntoView = () => {};
+
+// The callbacks the screen handed the VAD on its last start, to simulate speech.
+function vadCallbacks() {
+  const options = vi.mocked(MicVAD.new).mock.calls.at(-1)?.[0];
+  if (!options?.onSpeechStart || !options.onSpeechEnd) throw new Error('VAD was not started');
+  return { onSpeechStart: options.onSpeechStart, onSpeechEnd: options.onSpeechEnd };
+}
+
+async function speak(seconds = 1) {
+  const { onSpeechStart, onSpeechEnd } = vadCallbacks();
+  await act(async () => {
+    await onSpeechStart();
+    await onSpeechEnd(new Float32Array(16_000 * seconds));
+  });
+}
+
+// Speech the VAD has started on but not ended.
+async function startSpeaking() {
+  const { onSpeechStart } = vadCallbacks();
+  await act(async () => {
+    await onSpeechStart();
+  });
+}
 
 // ── Browser media API mocks ────────────────────────────────────────────────
 
@@ -201,23 +244,59 @@ class FakeMediaStream {
   getTracks() { return this._tracks; }
 }
 
-beforeEach(() => {
+// ── Network ────────────────────────────────────────────────────────────────
+
+// fetch for the current test's meeting. A batch queue outlives its screen (by
+// design), so a meeting from an earlier test may still retry; those requests are
+// left hanging instead of reaching this test's mock.
+const fetchMock = vi.fn();
+let meetingId: string;
+vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+  String(url).includes(meetingId) ? fetchMock(url, init) : new Promise(() => {}));
+
+const ok = (text = 'Hej verden') => ({ ok: true, status: 200, json: async () => ({ text }) });
+const serverError = () => ({ ok: false, status: 502, json: async () => ({ error: 'Transcription failed' }) });
+// Batch requests, as opposed to live-caption requests to the same route.
+const batchRequests = () => fetchMock.mock.calls.filter(([, init]) =>
+  ((init as RequestInit).body as FormData).get('audio') instanceof File &&
+  (((init as RequestInit).body as FormData).get('audio') as File).name === 'batch.wav');
+
+// Live captions answer; batch requests never do, so batches stay untranscribed.
+function batchesNeverAnswer() {
+  fetchMock.mockImplementation((_url: string, init: RequestInit) =>
+    ((init.body as FormData).get('audio') as File).name === 'batch.wav' ? new Promise(() => {}) : Promise.resolve(ok()));
+}
+
+let browserOnline = true;
+Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => browserOnline });
+
+function setOnline(online: boolean) {
+  browserOnline = online;
+  act(() => { window.dispatchEvent(new Event(online ? 'online' : 'offline')); });
+}
+
+beforeEach(async () => {
   latestRecorder = null;
+  setStorageUserId(crypto.randomUUID());
+  meetingId = (await createMeeting({ title: 'Møde' })).id;
+  // Back online, with the failure count connectivity keeps across tests cleared.
+  setOnline(true);
 
   // Reset all mocks
   mockPush.mockReset();
   mockReplace.mockReset();
   mockSearchParamsGet.mockReturnValue(null);
-  mockSaveAudio.mockResolvedValue(undefined);
-  mockSaveTranscript.mockResolvedValue(undefined);
-  mockUpdateMeeting.mockResolvedValue(undefined);
-  mockDeleteMeeting.mockResolvedValue(undefined);
-  mockGetMeeting.mockResolvedValue(null);
-  mockGetTranscript.mockResolvedValue(null);
-  mockGetAudio.mockResolvedValue(null);
+  mockSaveAudio.mockReset().mockResolvedValue(undefined);
+  mockFinalizeError = null;
   mockStartDiarization.mockResolvedValue([]);
   mockFinishDiarization.mockResolvedValue(undefined);
   mockPickRecordingMimeType.mockReturnValue('audio/webm;codecs=opus');
+  fetchMock.mockReset().mockResolvedValue(ok());
+  vi.mocked(MicVAD.new).mockClear();
+  // A test may make sealing behave like the real one; the rest expect the fake.
+  vi.mocked(sealCurrentBatch).mockImplementation((state) => { state.readyBatches.push(FAKE_BATCH); });
+  vi.mocked(splitTextWithIntervals).mockImplementation((text: string) =>
+    text.trim() ? [{ speaker: '—', start: 0, end: 5, text: 'Hej verden' }] : []);
 
   // Install browser API stubs
   Object.defineProperty(window, 'MediaRecorder', {
@@ -246,30 +325,55 @@ beforeEach(() => {
   });
 
   // requestAnimationFrame / cancelAnimationFrame stubs
-  vi.stubGlobal('requestAnimationFrame', vi.fn((cb: FrameRequestCallback) => {
-    // Don't call continuously — just return an id
-    return 0 as unknown as number;
-  }));
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 0));
   vi.stubGlobal('cancelAnimationFrame', vi.fn());
-
-  // fetch mock — return empty transcript by default
-  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
-    ok: true,
-    json: async () => ({ text: 'Hej verden' }),
-  }));
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+});
+
+afterAll(() => {
   vi.unstubAllGlobals();
 });
 
 // ── Helper ─────────────────────────────────────────────────────────────────
 
+// Makes the live-caption PCM worklet available (the default stub refuses to load
+// it); returns a function that delivers `seconds` of 16 kHz audio through it.
+function withPcmWorklet(): (seconds: number) => void {
+  let port: { onmessage: ((e: { data: ArrayBuffer }) => void) | null } = { onmessage: null };
+  Object.defineProperty(window, 'AudioContext', {
+    writable: true,
+    value: class extends FakeAudioContext {
+      audioWorklet = { addModule: vi.fn().mockResolvedValue(undefined) };
+    },
+  });
+  Object.defineProperty(window, 'AudioWorkletNode', {
+    writable: true,
+    value: class {
+      port = { onmessage: null };
+      connect = vi.fn();
+      constructor() { port = this.port; }
+      disconnect() {}
+    },
+  });
+  return (seconds) => {
+    act(() => port.onmessage?.({ data: new Int16Array(16_000 * seconds).buffer }));
+  };
+}
+
+// A closed tab: the page hides first, so the unmount is not navigation in the app.
+// (A real closed tab never unmounts at all.)
+function closeTab(rendered: { unmount: () => void }) {
+  window.dispatchEvent(new Event('pagehide'));
+  rendered.unmount();
+}
+
 function renderScreen(props: Partial<React.ComponentProps<typeof RecordingScreen>> = {}) {
   return render(
     <RecordingScreen
-      meetingId="meeting-abc"
+      meetingId={meetingId}
       {...props}
     />,
   );
@@ -384,15 +488,30 @@ describe('RecordingScreen — existingRecording state', () => {
     });
   });
 
-  it('calls updateMeeting and startRecording on confirm overwrite', async () => {
+  // Regression: the old recording stayed and was played back, and diarized, as the new one.
+  it('drops the old recording on confirm overwrite', async () => {
+    const { saveAudio: storeAudio, getAudio: readAudio } = await vi.importActual<typeof import('@/lib/storage/audio')>('@/lib/storage/audio');
+    await storeAudio(meetingId, new Blob(['gammel']), 'audio/webm');
     renderScreen({ existingRecording });
     fireEvent.click(screen.getByText('optag igen'));
     await waitFor(() => screen.getByText('Optag igen?'));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Ja, optag igen' }));
     });
-    await waitFor(() => {
-      expect(mockUpdateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ status: 'recording' }));
+    await waitFor(async () => expect(await readAudio(meetingId)).toBeNull());
+  });
+
+  it('puts the meeting back to recording and starts on confirm overwrite', async () => {
+    await updateMeeting(meetingId, { status: 'review' });
+    renderScreen({ existingRecording });
+    fireEvent.click(screen.getByText('optag igen'));
+    await waitFor(() => screen.getByText('Optag igen?'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Ja, optag igen' }));
+    });
+    await waitFor(async () => {
+      expect((await getMeeting(meetingId))?.status).toBe('recording');
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalled();
     });
   });
 });
@@ -414,7 +533,7 @@ describe('RecordingScreen — autostart behaviour', () => {
     mockSearchParamsGet.mockImplementation((key: string) => key === 'autostart' ? '1' : null);
     renderScreen();
     await waitFor(() => {
-      expect(mockReplace).toHaveBeenCalledWith('/meeting/meeting-abc', expect.anything());
+      expect(mockReplace).toHaveBeenCalledWith(`/meeting/${meetingId}`, expect.anything());
     });
   });
 
@@ -607,15 +726,15 @@ describe('RecordingScreen — cancel / discard flow', () => {
     });
   });
 
-  it('calls deleteMeeting when "Slet og annullér" is confirmed', async () => {
+  it('deletes the meeting when "Slet og annullér" is confirmed', async () => {
     renderScreen();
     fireEvent.click(screen.getByText('annullér'));
     await waitFor(() => screen.getByText('Annullér optagelse?'));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Slet og annullér' }));
     });
-    await waitFor(() => {
-      expect(mockDeleteMeeting).toHaveBeenCalledWith('meeting-abc');
+    await waitFor(async () => {
+      expect(await getMeeting(meetingId)).toBeNull();
     });
   });
 
@@ -647,147 +766,213 @@ describe('RecordingScreen — cancel / discard flow', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// 6. Stop and save
+// 5b. Audit: recording steps are reported as actions (the meeting id only)
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('RecordingScreen — stopAndSave', () => {
-  async function startAndStop() {
+describe('RecordingScreen — audit reporting of the recording steps', () => {
+  const steps = () => mockReport.mock.calls.map((c) => c.slice(0, 2));
+
+  beforeEach(() => mockReport.mockClear());
+
+  it('reports start, pause, resume and stop, in order, with only the meeting id', async () => {
     renderScreen();
+    expect(mockReport).not.toHaveBeenCalled();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
     });
-    await waitFor(() => screen.getByText(/gem.*fortsæt/i));
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Fortsæt' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Fortsæt' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
     await act(async () => {
       fireEvent.click(screen.getByText(/gem.*fortsæt/i));
     });
-  }
-
-  it('calls saveTranscript when transcription succeeds', async () => {
-    // Provide a non-empty text so the empty-transcript branch is skipped
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej verden' }),
-    });
-    await startAndStop();
-    await waitFor(() => {
-      expect(mockSaveTranscript).toHaveBeenCalled();
-    }, { timeout: 5000 });
+    expect(steps()).toEqual([
+      ['meeting.recording_start', meetingId],
+      ['meeting.recording_pause', meetingId],
+      ['meeting.recording_resume', meetingId],
+      ['meeting.recording_stop', meetingId],
+    ]);
+    for (const call of mockReport.mock.calls) expect(call).toHaveLength(2);
   });
 
-  it('calls updateMeeting with status "review" after transcription', async () => {
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej verden' }),
-    });
-    await startAndStop();
-    await waitFor(() => {
-      expect(mockUpdateMeeting).toHaveBeenCalledWith('meeting-abc', expect.objectContaining({ status: 'review' }));
-    }, { timeout: 5000 });
-  });
-
-  it('calls startDiarization when stopping', async () => {
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej' }),
-    });
-    await startAndStop();
-    await waitFor(() => {
-      expect(mockStartDiarization).toHaveBeenCalledWith('meeting-abc', expect.any(Blob));
-    }, { timeout: 5000 });
-  });
-
-  it('navigates to /meeting/:id/review after successful save', async () => {
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej' }),
-    });
-    await startAndStop();
-    await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith('/meeting/meeting-abc/review');
-    }, { timeout: 5000 });
-  });
-
-  it('shows uploading/transcribing state after stop', async () => {
-    // Make fetch hang to catch the in-between state
-    type Resolver = () => void;
-    let resolveFetch: Resolver | null = null;
-    (global.fetch as ReturnType<typeof vi.fn>).mockImplementation(
-      () => new Promise<Response>((r) => {
-        resolveFetch = () => r({ ok: true, json: async () => ({ text: 'hej' }) } as Response);
-      }),
+  it('reports a FAILED start (outcome error, no details) when the microphone is refused', async () => {
+    (navigator.mediaDevices.getUserMedia as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new DOMException('denied', 'NotAllowedError'),
     );
     renderScreen();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
     });
+    await waitFor(() => screen.getByText(/Mikrofonens tilladelse er afvist/));
+    expect(mockReport).toHaveBeenCalledTimes(1);
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_start', expect.any(String), undefined, { outcome: 'error' });
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 6. Stop and save
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('RecordingScreen — stopAndSave', () => {
+  async function start() {
+    renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
     await waitFor(() => screen.getByText(/gem.*fortsæt/i));
+  }
+
+  async function stop() {
     await act(async () => {
       fireEvent.click(screen.getByText(/gem.*fortsæt/i));
     });
-    // The uploading/transcribing state: either "transskriberer og gemmer" (no batch progress)
-    // or "transskriberer N / M segmenter" (with batch progress)
+  }
+
+  async function startAndStop() {
+    await start();
+    await stop();
+  }
+
+  it('saves the transcript when transcription succeeds', async () => {
+    await startAndStop();
+    await waitFor(async () => {
+      expect((await getTranscript(meetingId))?.segments.map((s) => s.text)).toEqual(['Hej verden']);
+    }, { timeout: 5000 });
+  });
+
+  it('moves the meeting to review after transcription', async () => {
+    await startAndStop();
+    await waitFor(async () => {
+      expect((await getMeeting(meetingId))?.status).toBe('review');
+    }, { timeout: 5000 });
+  });
+
+  it('calls startDiarization when stopping', async () => {
+    await startAndStop();
     await waitFor(() => {
-      const body = document.body.textContent ?? '';
-      expect(
-        body.includes('transskriberer') || body.includes('gem & fortsæt') === false,
-      ).toBe(true);
-    });
-    // Ensure we're no longer showing the "gem & fortsæt" button (stopped state)
+      expect(mockStartDiarization).toHaveBeenCalledWith(meetingId, expect.any(Blob));
+    }, { timeout: 5000 });
+  });
+
+  it('navigates to /meeting/:id/review after successful save', async () => {
+    await startAndStop();
     await waitFor(() => {
-      expect(screen.queryByText(/gem.*fortsæt/i)).toBeNull();
+      expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
+    }, { timeout: 5000 });
+  });
+
+  it('shows the transcription progress after stop', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    await startAndStop();
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('transskriberer 0 / 1 dele…');
     });
-    // Clean up by resolving the fetch
-    await act(async () => { resolveFetch?.(); });
+    expect(screen.queryByText(/gem.*fortsæt/i)).toBeNull();
   });
 
   it('shows error when no speech is found (empty transcript)', async () => {
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: '' }),
-    });
+    fetchMock.mockResolvedValue(ok(''));
     await startAndStop();
     await waitFor(() => {
       expect(screen.getByText(/Ingen tale fundet/)).toBeInTheDocument();
     }, { timeout: 5000 });
   });
 
-  it('does NOT save the recording when no transcript is produced', async () => {
-    // A recording that yields no transcript must be discarded — nothing should be
-    // persisted to IndexedDB outside the successful review flow.
-    mockSaveAudio.mockClear();
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: '' }),
-    });
+  it('keeps nothing when no speech is found', async () => {
+    fetchMock.mockResolvedValue(ok(''));
     await startAndStop();
     await waitFor(() => {
-      expect(screen.getByText(/Ingen tale fundet|fejlede/i)).toBeInTheDocument();
+      expect(screen.getByText(/Ingen tale fundet/)).toBeInTheDocument();
     }, { timeout: 5000 });
-    expect(mockSaveAudio).not.toHaveBeenCalled();
+    expect(await getMeeting(meetingId)).toBeNull();
+  });
+
+  // From #117 (f0a6db6a), in this branch's terms: the slices stay queued, nothing navigates.
+  it('keeps the recording when the session expired mid-recording (401) and asks the user to sign in again', async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+    await startAndStop();
+    await waitFor(() => {
+      expect(screen.getByText(/Du er blevet logget ud/)).toBeInTheDocument();
+    }, { timeout: 5000 });
+    expect((await getMeeting(meetingId))?.status).toBe('processing');
+    expect(await getPendingAudio(meetingId, 0)).not.toBeNull();
+    // No navigation: the page would only bounce to the login screen and lose the message.
+    expect(mockPush).not.toHaveBeenCalled();
   });
 
   it('calls onRecordingComplete after successful save', async () => {
     const onRecordingComplete = vi.fn();
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej verden' }),
-    });
-    render(
-      <RecordingScreen
-        meetingId="meeting-abc"
-        onRecordingComplete={onRecordingComplete}
-      />,
-    );
+    renderScreen({ onRecordingComplete });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
     });
     await waitFor(() => screen.getByText(/gem.*fortsæt/i));
-    await act(async () => {
-      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
-    });
+    await stop();
     await waitFor(() => {
       expect(onRecordingComplete).toHaveBeenCalled();
     }, { timeout: 5000 });
+  });
+
+  // Regression: a batch got one retry at stop and was then dropped from the transcript.
+  it('keeps a batch that fails twice and puts it in the transcript once it succeeds', async () => {
+    fetchMock
+      .mockResolvedValueOnce(serverError())
+      .mockResolvedValueOnce(serverError())
+      .mockResolvedValue(ok());
+    await startAndStop();
+
+    // Each failure is counted in the ledger once the retry is scheduled (stopping
+    // retries at once); the browser's online event then retries instead of the backoff.
+    const attempts = async () => (await listBatches(meetingId))[0]?.attempts;
+    await waitFor(async () => expect(await attempts()).toBe(2));
+    expect(screen.getByRole('status')).toHaveTextContent('transskriberer 0 / 1 dele…');
+    setOnline(true);
+
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
+    }, { timeout: 5000 });
+    expect(batchRequests()).toHaveLength(3);
+    expect((await getTranscript(meetingId))?.segments.map((s) => s.text)).toEqual(['Hej verden']);
+  });
+
+  // Regression: a recording whose batches all failed was discarded ("ikke gemt").
+  it('keeps the recording waiting for transcription when every batch fails', async () => {
+    fetchMock.mockResolvedValue(serverError());
+    const statusWhenStored: (string | undefined)[] = [];
+    mockSaveAudio.mockImplementation(async () => {
+      statusWhenStored.push((await getMeeting(meetingId))?.status);
+    });
+    await startAndStop();
+
+    await waitFor(async () => {
+      expect((await getMeeting(meetingId))?.status).toBe('processing');
+    }, { timeout: 5000 });
+    expect(await getPendingAudio(meetingId, 0)).not.toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('transskriberer 0 / 1 dele…');
+    expect(screen.queryByText(/ikke gemt/)).toBeNull();
+    expect(mockPush).not.toHaveBeenCalled();
+    // Stored at stop, before anything settles the recording (still `recording`, not
+    // yet `processing`), so whoever settles it later sees that it has audio.
+    expect(statusWhenStored).toEqual(['recording']);
+  });
+
+  it('tells the user what happens to the waiting parts when stopping offline', async () => {
+    await start();
+    setOnline(false);
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+    await stop();
+
+    await waitFor(() => {
+      expect(screen.getByText(/1 af 1 dele mangler at blive transskriberet/)).toBeInTheDocument();
+    });
+    // The panel shows the queue as soon as stopping starts; the status follows.
+    await waitFor(async () => expect((await getMeeting(meetingId))?.status).toBe('processing'));
   });
 });
 
@@ -1068,6 +1253,20 @@ describe('RecordingScreen — recorder.onerror surfaces to the UI (HIGH)', () =>
     });
   });
 
+  it('reports a recording stop when the recorder fails on its own, and only once', async () => {
+    mockReport.mockClear();
+    renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await act(async () => {
+      latestRecorder?.onerror?.({ type: 'error' });
+    });
+    latestRecorder?.onerror?.({ type: 'error' });
+    expect(mockReport.mock.calls.filter((c) => c[0] === 'meeting.recording_stop')).toEqual([['meeting.recording_stop', meetingId]]);
+  });
+
   it('logs the error via console.error when recorder fires onerror', async () => {
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     renderScreen();
@@ -1087,14 +1286,7 @@ describe('RecordingScreen — recorder.onerror surfaces to the UI (HIGH)', () =>
 });
 
 describe('RecordingScreen — archivePromise failure surfaced to user (MEDIUM)', () => {
-  it('shows warning message when saveAudio fails but transcript saved OK', async () => {
-    // saveAudio rejects; saveTranscript succeeds so the transcription path completes.
-    mockSaveAudio.mockRejectedValue(new Error('QuotaExceededError'));
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej verden' }),
-    });
-
+  async function startAndStop() {
     renderScreen();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
@@ -1103,22 +1295,614 @@ describe('RecordingScreen — archivePromise failure surfaced to user (MEDIUM)',
     await act(async () => {
       fireEvent.click(screen.getByText(/gem.*fortsæt/i));
     });
+  }
+
+  it('shows warning message when saveAudio fails but transcript saved OK', async () => {
+    mockSaveAudio.mockRejectedValue(new Error('QuotaExceededError'));
+    await startAndStop();
 
     await waitFor(() => {
       expect(screen.getByText(/lydfilen kunne ikke gemmes lokalt/)).toBeInTheDocument();
     }, { timeout: 5000 });
+    expect(await getTranscript(meetingId)).not.toBeNull();
   });
 
   it('does NOT navigate to review when archive fails', async () => {
     mockSaveAudio.mockRejectedValue(new Error('QuotaExceededError'));
-    (global.fetch as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ text: 'Hej verden' }),
-    });
+    await startAndStop();
 
-    renderScreen();
+    await waitFor(() => {
+      expect(screen.getByText(/lydfilen kunne ikke gemmes lokalt/)).toBeInTheDocument();
+    }, { timeout: 5000 });
+    expect(mockPush).not.toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
+  });
+});
+
+describe('RecordingScreen — offline and start-up failures', () => {
+  async function start() {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+  }
+
+  it('refuses to start while offline', async () => {
+    setOnline(false);
+    renderScreen();
+    await start();
+
+    expect(screen.getByText(/kan ikke starte uden forbindelse/)).toBeInTheDocument();
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it('aborts the start and releases the microphone when the VAD cannot start', async () => {
+    const stream = new FakeMediaStream();
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce(stream as unknown as MediaStream);
+    vi.mocked(MicVAD.new).mockRejectedValueOnce(new Error('onnx runtime failed to load'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    renderScreen();
+    await start();
+
+    expect(screen.getByText(/talegenkendelsen ikke kunne indlæses/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
+    expect(latestRecorder).toBeNull();
+    expect(stream.getTracks()[0].stop).toHaveBeenCalled();
+  });
+
+  it('keeps recording but pauses live captions while offline', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    await speak();
+    expect(fetchMock).toHaveBeenCalledTimes(1); // the caption request
+
+    fetchMock.mockClear();
+    setOnline(false);
+    expect(screen.getByText(/Optagelsen fortsætter. Live-teksten kommer tilbage, når forbindelsen er genoprettet/)).toBeInTheDocument();
+    await speak();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect(latestRecorder?.state).toBe('recording');
+  });
+
+  it('checkpoints the batch being recorded after each utterance', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    await speak(2);
+
+    await waitFor(async () => {
+      expect(await listBatches(meetingId)).toMatchObject([
+        { seq: 0, status: 'open', totalWavDuration: 2 },
+      ]);
+    });
+    expect(await getPendingAudio(meetingId, 0)).not.toBeNull();
+  });
+
+  // Regression: only finished utterances were stored, and the VAD ends one only after
+  // a pause, so a closed tab lost all of a long stretch of continuous speech.
+  it('stores the utterance in progress while it goes on', async () => {
+    const hear = withPcmWorklet();
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    await startSpeaking();
+    hear(3);
+    now += 6_000;
+
+    await waitFor(async () => {
+      expect(await listBatches(meetingId)).toMatchObject([
+        { seq: 0, status: 'open', totalWavDuration: 3, intervals: [{ originalStart: 0, originalEnd: 6, wavDuration: 3 }] },
+      ]);
+    }, { timeout: 3000 });
+  });
+
+  it('stores the utterance in progress when the tab is hidden', async () => {
+    const hear = withPcmWorklet();
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speak(2);
+    await startSpeaking();
+    hear(3);
+
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+
+    await waitFor(async () => {
+      expect(await listBatches(meetingId)).toMatchObject([{ seq: 0, status: 'open', totalWavDuration: 5 }]);
+    });
+    expect((await listBatches(meetingId))[0].intervals.map((i) => i.wavDuration)).toEqual([2, 3]);
+  });
+
+  // Regression: pausing the VAD drops the utterance it is in without ending it, so
+  // what was being said when pause was pressed never reached the transcript.
+  it('keeps the utterance in progress when pausing', async () => {
+    const hear = withPcmWorklet();
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await startSpeaking();
+    hear(3);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    });
+
+    await waitFor(async () => {
+      expect(await listBatches(meetingId)).toMatchObject([{ seq: 0, status: 'open', totalWavDuration: 3 }]);
+    });
+  });
+
+  // ── Live captions through an outage ──────────────────────────────────────
+
+  // Seals batches like the real one, and gives each utterance its own line of batch
+  // text, named after where it starts on the timeline.
+  function batchesLikeTheRealOnes() {
+    vi.mocked(sealCurrentBatch).mockImplementation((state) => {
+      if (state.pendingAudio.length === 0) return;
+      state.readyBatches.push({ wav: new Blob(['wav']), intervals: [...state.pendingIntervals], totalWavDuration: state.pendingWavDuration });
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    vi.mocked(splitTextWithIntervals).mockImplementation((_text, intervals) =>
+      intervals.map((i) => ({ speaker: '—', start: i.originalStart, end: i.originalEnd, text: `batchtekst ${i.originalStart}` })));
+  }
+
+  const captionRequests = () => fetchMock.mock.calls.filter(([, init]) =>
+    (((init as RequestInit).body as FormData).get('audio') as File).name === 'utterance.wav');
+
+  // The live view's lines, top to bottom: caption text and gap markers.
+  const liveLines = () => Array.from(document.querySelectorAll('[style*="grid-template-columns"] > span:nth-child(2)'))
+    .map((el) => el.textContent?.trim());
+
+  // Speech from `at` s for `seconds` s into the recording, on the screen's clock.
+  async function speakAt(at: number, seconds: number, clock: { now: number }, start0: number) {
+    const { onSpeechStart, onSpeechEnd } = vadCallbacks();
+    clock.now = start0 + at * 1000;
+    await act(async () => { await onSpeechStart(); });
+    clock.now += seconds * 1000;
+    await act(async () => { await onSpeechEnd(new Float32Array(16_000 * seconds)); });
+  }
+
+  // Regression: with the server up but transcription down, every caption waited 20 s
+  // for a 502, and its text never appeared in the live view.
+  it('pauses captions at the first failed one and fills the gap from the batch text', async () => {
+    batchesLikeTheRealOnes();
+    const clock = { now: Date.now() };
+    const t0 = clock.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const captions = ['502', 'Tilbage igen', 'Efter hullet'];
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const name = ((init.body as FormData).get('audio') as File).name;
+      if (name === 'batch.wav') return ok('batch');
+      const next = captions.shift();
+      return next === '502' ? serverError() : ok(next ?? '');
+    });
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    await speakAt(10, 2, clock, t0);
+    expect(screen.getByText(/Live-teksten holder pause/)).toBeInTheDocument();
+    await speakAt(12, 2, clock, t0);
+    // The second caption is not sent to wait for the same failure.
+    expect(captionRequests()).toHaveLength(1);
+    expect(liveLines()).toEqual([
+      'Live-teksten mangler fra 00:10 til 00:14. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.',
+    ]);
+
+    // The probe after 10 s gets text: captions are back.
+    await speakAt(25, 2, clock, t0);
+    expect(screen.queryByText(/Live-teksten holder pause/)).toBeNull();
+    // 27 s of speech seal the batch; the queue transcribes it and the gap fills.
+    await speakAt(30, 21, clock, t0);
+    await waitFor(() => expect(liveLines()).toEqual(['batchtekst 10', 'batchtekst 12', 'Tilbage igen', 'Efter hullet']));
+  });
+
+  // A recording left with Back and continued keeps the caption handling: a failed
+  // caption pauses them, and the batch text fills the gap on the resumed timeline.
+  it('fills a caption gap in a recording continued after leaving it', async () => {
+    batchesLikeTheRealOnes();
+    const clock = { now: Date.now() };
+    const t0 = clock.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    const captions = ['Før', '502', 'Tilbage igen', 'Efter hullet'];
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const name = ((init.body as FormData).get('audio') as File).name;
+      if (name === 'batch.wav') return ok('batch');
+      const next = captions.shift();
+      return next === '502' ? serverError() : ok(next ?? '');
+    });
+    const first = renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speakAt(5, 2, clock, t0);
+    first.unmount();
+    await waitFor(async () => expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['done']));
+
+    renderScreen({ isActiveRecording: true });
+    const resume = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(resume);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    // The resumed timeline goes on from 00:07, where the recording was left.
+    const t1 = clock.now - 7_000;
+    await speakAt(10, 2, clock, t1);
+    expect(screen.getByText(/Live-teksten holder pause/)).toBeInTheDocument();
+    await speakAt(12, 2, clock, t1);
+    expect(liveLines()).toEqual([
+      'batchtekst 5',
+      'Live-teksten mangler fra 00:10 til 00:14. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.',
+    ]);
+
+    await speakAt(25, 2, clock, t1);
+    expect(screen.queryByText(/Live-teksten holder pause/)).toBeNull();
+    await speakAt(30, 21, clock, t1);
+    await waitFor(() => expect(liveLines()).toEqual(['batchtekst 5', 'batchtekst 10', 'batchtekst 12', 'Tilbage igen', 'Efter hullet']));
+  });
+
+  // Regression: offline, the captions of what was said never came back.
+  it('fills the captions missed while the browser was offline once the batches are sent', async () => {
+    batchesLikeTheRealOnes();
+    const clock = { now: Date.now() };
+    const t0 = clock.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      if (!browserOnline) throw new TypeError('Failed to fetch');
+      const name = ((init.body as FormData).get('audio') as File).name;
+      return ok(name === 'batch.wav' ? 'batch' : 'Før');
+    });
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speakAt(5, 2, clock, t0);
+
+    setOnline(false);
+    await speakAt(12, 2, clock, t0);
+    await speakAt(14, 23, clock, t0);
+    expect(captionRequests()).toHaveLength(1);
+    expect(liveLines()).toEqual([
+      'Før',
+      'Live-teksten mangler fra 00:12 til 00:37. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.',
+    ]);
+
+    setOnline(true);
+    await waitFor(() => expect(liveLines()).toEqual(['Før', 'batchtekst 12', 'batchtekst 14']));
+  });
+
+  // Regression: a caption that got no answer held up the live text for 22 s.
+  it('gives up on a caption after 8 s and pauses captions', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    fetchMock.mockImplementation((_url: string, init: RequestInit) => new Promise((_, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { onSpeechStart, onSpeechEnd } = vadCallbacks();
+      act(() => { void onSpeechStart(); void onSpeechEnd(new Float32Array(16_000)); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(7_999); });
+      expect(screen.queryByText(/Live-teksten holder pause/)).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(screen.getByText(/Live-teksten holder pause/)).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks before leaving only while recording', async () => {
+    renderScreen();
+    expect(isLeaveGuarded()).toBe(false);
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    expect(isLeaveGuarded()).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+    expect(isLeaveGuarded()).toBe(false);
+  });
+
+  it('pauses the recording when the app navigates away, once what it recorded is stored', async () => {
+    batchesNeverAnswer();
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speak(2);
+
+    await act(async () => {
+      await pauseBeforeLeaving();
+    });
+
+    // Stored before the navigation goes ahead, and left to be continued or finished.
+    expect(isLeaveGuarded()).toBe(false);
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+    expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_pause', meetingId);
+    expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+    expect(mockStartDiarization.mock.calls.filter(([id]) => id === meetingId)).toEqual([]);
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  // Regression: leaving while the stop button was still waiting for the recorder's
+  // last chunk stopped a second time, diarizing a blob without that chunk.
+  it('neither pauses nor stops again when leaving while the stop button is still stopping', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    const recorder = latestRecorder!;
+    let deliverLastChunk = () => {};
+    recorder.stop = function stop(this: FakeMediaRecorder) {
+      this.state = 'inactive';
+      deliverLastChunk = FakeMediaRecorder.prototype.stop.bind(this);
+    };
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+    await act(async () => {
+      await pauseBeforeLeaving();
+    });
+    await act(async () => {
+      deliverLastChunk();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await waitFor(() => expect(mockSaveAudio).toHaveBeenCalledTimes(1));
+    expect(mockStartDiarization.mock.calls.filter(([id]) => id === meetingId)).toHaveLength(1);
+    expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_pause', meetingId);
+  });
+
+  // Regression: both clicks of a double click got the shared stop's 'saved' and each
+  // opened the review.
+  it('opens the review once on a double click on stop', async () => {
+    // Seals like the real one, so with every batch transcribed before the stop the
+    // stop itself settles at once ('saved') rather than waiting for the queue.
+    vi.mocked(sealCurrentBatch).mockImplementation((state) => {
+      if (state.pendingAudio.length === 0) return;
+      state.readyBatches.push(FAKE_BATCH);
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await speak(28);
+    await waitFor(async () => expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['done']));
+
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+
+    await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`), { timeout: 5000 });
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(mockPush).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses a recording left offline, its batches waiting in the ledger', async () => {
+    renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    setOnline(false);
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+
+    await act(async () => {
+      await pauseBeforeLeaving();
+    });
+
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+    expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
+  });
+
+  // Regression (40c8910f): leaving through the browser's back button or a meeting tab
+  // finished the recording, which could then only be re-recorded, while a closed tab
+  // left one that could be continued.
+  it('pauses the recording, as a closed tab does, when the screen is left inside the app', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    const { unmount } = renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    unmount();
+
+    expect(isLeaveGuarded()).toBe(false);
+    await waitFor(async () => {
+      expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
+    });
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_pause', meetingId);
+    expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it('keeps what was recorded as interrupted when the tab is closed mid-recording', async () => {
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    const screenUnderTest = renderScreen();
+    await start();
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    closeTab(screenUnderTest);
+
+    await waitFor(async () => {
+      expect((await listBatches(meetingId)).map((r) => r.status)).toEqual(['pending']);
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+  });
+
+  it('still removes an abandoned recording that captured nothing', async () => {
+    const { unmount } = renderScreen();
+    unmount();
+
+    await waitFor(async () => {
+      expect(await getMeeting(meetingId)).toBeNull();
+    });
+  });
+});
+
+describe('RecordingScreen — interrupted recording', () => {
+  // The first session reached 01:05 on the meeting's timeline and was transcribed.
+  async function interruptedAt65s() {
+    const first = {
+      meetingId, seq: 0, session: 0, totalWavDuration: 5,
+      intervals: [{ originalStart: 60, originalEnd: 65, wavOffset: 0, wavDuration: 5 }],
+    };
+    await putBatch({ ...first, status: 'pending' }, new ArrayBuffer(8));
+    await completeBatch(first, [{ speaker: 'Taler 1', start: 60, end: 65, text: 'Tidligere tekst' }]);
+  }
+
+  it('offers to continue or go to Gennemgang instead of redirecting', async () => {
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+
+    expect(await screen.findByText('optagelsen er sat på pause')).toBeInTheDocument();
+    expect(screen.getByText('01:05')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
+    expect(mockReplace).not.toHaveBeenCalledWith('/dashboard');
+  });
+
+  // Regression: a double click on "fortsæt optagelse" started two recordings.
+  it('starts one recording when "fortsæt optagelse" is clicked twice', async () => {
+    mockReport.mockClear();
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockClear();
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1);
+    expect(mockReport.mock.calls.filter((c) => c[0] === 'meeting.recording_resume')).toHaveLength(1);
+  });
+
+  it('resumes with the earlier text, the clock going on and the next batch numbers', async () => {
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+    // The live view renders each word in its own span; the earlier text is read after the start.
+    expect((await screen.findByText('Tidligere')).parentElement).toHaveTextContent('Tidligere tekst');
+    expect(screen.getByText(/^00:01:0[5-6]$/)).toBeInTheDocument();
+    await speak(2);
+    await waitFor(async () => {
+      expect((await listBatches(meetingId)).map(({ seq, session, status }) => ({ seq, session, status }))).toEqual([
+        { seq: 0, session: 0, status: 'done' },
+        { seq: 1, session: 1, status: 'open' },
+      ]);
+    });
+    const [interval] = (await listBatches(meetingId))[1].intervals;
+    expect(interval.originalStart).toBeGreaterThanOrEqual(65);
+  });
+
+  // Regression: the resume point was the last speech, so a recording that went on in
+  // silence resumed with its clock turned back to that speech.
+  it('resumes where the recording stopped, not at its last speech', async () => {
+    // Only the timeline matters here; live text would scroll a view jsdom cannot.
+    fetchMock.mockResolvedValue(ok(''));
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const first = renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    now += 60_000;
+    await speak(1);
+    now += 60_000;
+    await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(120));
+    closeTab(first);
+
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    expect(screen.getByText('02:00')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    expect(screen.getByText('00:02:00')).toBeInTheDocument();
+    now += 1_000;
+    await speak(1);
+    await waitFor(async () => expect((await listBatches(meetingId)).at(-1)?.session).toBe(1));
+    expect((await listBatches(meetingId)).at(-1)?.intervals[0].originalStart).toBeGreaterThanOrEqual(120);
+  });
+
+  // Regression: with nothing open after a seal the tick wrote nothing, so silence
+  // after a sealed batch was lost and resuming went back to the last speech.
+  it('resumes where the recording stopped when it was silent after a sealed batch', async () => {
+    fetchMock.mockResolvedValue(ok(''));
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    // Seals like the real one: the open batch is empty afterwards.
+    vi.mocked(sealCurrentBatch).mockImplementationOnce((state) => {
+      state.readyBatches.push(FAKE_BATCH);
+      state.pendingAudio = [];
+      state.pendingIntervals = [];
+      state.pendingWavDuration = 0;
+    });
+    const first = renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    now += 60_000;
+    await speak(28);
+    await waitFor(async () => expect(await listBatches(meetingId)).toHaveLength(1));
+    now += 120_000;
+    await waitFor(async () => expect((await listBatches(meetingId))[0]?.recordedUntil).toBe(180));
+    closeTab(first);
+
+    renderScreen({ isActiveRecording: true });
+    expect(await screen.findByText('03:00')).toBeInTheDocument();
+  });
+
+  // Regression: the earlier text was read once, at resume, when the interruption's
+  // last batch (an open checkpoint, only sent on resume) had no text yet, so that
+  // part of the earlier recording never showed.
+  it('shows earlier text that is transcribed after resuming', async () => {
+    let answer: (value: ReturnType<typeof ok>) => void = () => {};
+    fetchMock.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    await putBatch({
+      meetingId, seq: 0, session: 0, status: 'open', totalWavDuration: 5,
+      intervals: [{ originalStart: 60, originalEnd: 65, wavOffset: 0, wavDuration: 5 }],
+    }, new ArrayBuffer(8));
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await waitFor(() => expect(batchRequests()).toHaveLength(1));
+    expect(screen.queryByText('Hej')).toBeNull();
+
+    await act(async () => { answer(ok()); });
+
+    expect((await screen.findByText('Hej')).parentElement).toHaveTextContent('Hej verden');
+    expect(screen.getByText(/^00:01:0[5-6]$/)).toBeInTheDocument();
+  });
+
+  it('diarizes only the resumed session and keeps no audio when stopped', async () => {
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    await act(async () => {
+      fireEvent.click(button);
     });
     await waitFor(() => screen.getByText(/gem.*fortsæt/i));
     await act(async () => {
@@ -1126,9 +1910,277 @@ describe('RecordingScreen — archivePromise failure surfaced to user (MEDIUM)',
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/lydfilen kunne ikke gemmes lokalt/)).toBeInTheDocument();
+      expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
     }, { timeout: 5000 });
-    expect(mockPush).not.toHaveBeenCalledWith('/meeting/meeting-abc/review');
+    await waitFor(() => expect(mockFinishDiarization).toHaveBeenCalledWith(meetingId, [], 65));
+    expect(mockSaveAudio).not.toHaveBeenCalled();
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
+    expect((await getTranscript(meetingId))?.segments.map((s) => s.text)).toEqual(['Tidligere tekst', 'Hej verden']);
+    expect((await getTranscript(meetingId))?.diarizationStatus).toBe('pending');
+  });
+
+  it('finishes into the transcript and goes to review', async () => {
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    const button = await screen.findByRole('button', { name: 'gå til gennemgang →' });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
+    });
+    expect(await getTranscript(meetingId)).toMatchObject({
+      segments: [{ text: 'Tidligere tekst' }],
+      diarizationStatus: 'done',
+    });
+    expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
+    expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+  });
+
+  // However a recording is left, opening it again shows the same paused screen.
+  describe('after leaving it', () => {
+    // Each batch's text says which batch it was, so the transcript shows the order.
+    function numberedBatchTexts() {
+      let n = 0;
+      fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+        ((init.body as FormData).get('audio') as File).name === 'batch.wav' ? ok(`del ${n++}`) : ok(''));
+      vi.mocked(splitTextWithIntervals).mockImplementation((text: string) =>
+        text.trim() ? [{ speaker: '—', start: 0, end: 5, text }] : []);
+    }
+
+    async function recordAndLeave(how: 'back' | 'tab') {
+      mockReport.mockClear();
+      const first = renderScreen();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+      });
+      await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+      await speak(2);
+      // The browser's back button or a meeting tab unmounts the screen; a closed tab
+      // fires pagehide first.
+      if (how === 'back') first.unmount();
+      else closeTab(first);
+      await waitFor(async () => expect(await listBatches(meetingId)).toHaveLength(1));
+      renderScreen({ isActiveRecording: true });
+      await screen.findByText('optagelsen er sat på pause');
+    }
+
+    async function click(name: string) {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name }));
+      });
+    }
+
+    it.each([
+      ['back', 'Fortsætter du, bevares teksten, men lyden kan ikke afspilles bagefter.'],
+      ['tab', 'Teksten er gemt, men lyden kan ikke afspilles bagefter.'],
+    ] as const)('left by %s, offers the same two choices', async (how, audioText) => {
+      await recordAndLeave(how);
+
+      expect(screen.getByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'gå til gennemgang →' })).toBeInTheDocument();
+      for (const gone of [/^slet$/, /optag igen/i, /Start optagelse/]) {
+        expect(screen.queryByRole('button', { name: gone })).toBeNull();
+      }
+      expect(screen.getByText(new RegExp(audioText))).toBeInTheDocument();
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+      expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+    });
+
+    it('"fortsæt optagelse" goes on in the same meeting, keeping the earlier text and sending each batch once', async () => {
+      numberedBatchTexts();
+      await recordAndLeave('back');
+      await click('fortsæt optagelse');
+      await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+      await waitFor(() => expect(screen.getByText('0')).toBeInTheDocument()); // "del 0", word by word
+      await speak(2);
+      await act(async () => {
+        fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+      });
+
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`));
+      expect((await getTranscript(meetingId))?.segments.map((x) => x.text)).toEqual(['del 0', 'del 1']);
+      expect(batchRequests()).toHaveLength(2);
+      expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_pause')).toHaveLength(1);
+      expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_resume')).toHaveLength(1);
+      expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_stop')).toHaveLength(1);
+    });
+
+    it('"gå til gennemgang →" ends the recording, keeping the audio a Back left', async () => {
+      await recordAndLeave('back');
+      await click('gå til gennemgang →');
+
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`));
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'review' });
+      // Stored for playback (the archive is mocked here: jsdom cannot store a Blob).
+      expect(mockSaveAudio).toHaveBeenCalledTimes(1);
+      expect(mockSaveAudio).toHaveBeenCalledWith(meetingId, expect.any(Blob), 'audio/webm;codecs=opus');
+      expect(mockStartDiarization.mock.calls.filter(([id]) => id === meetingId)).toHaveLength(1);
+      expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_stop')).toHaveLength(1);
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1);
+    });
+
+    // Regression: after a reload the meeting is its own document, so Back leaves it, and
+    // the leave guard's beforeunload question held the page: Back did nothing and the
+    // recording went on.
+    it('lets Back leave a recording continued after a reload, and pauses it again', async () => {
+      await recordAndLeave('tab'); // a reload: pagehide, then the page loads again
+      await click('fortsæt optagelse');
+      await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+      await speak(2);
+
+      const beforeunload = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(beforeunload);
+      expect(beforeunload.defaultPrevented).toBe(false);
+
+      // Back across documents: the page goes away.
+      window.dispatchEvent(new Event('pagehide'));
+      cleanup();
+      await waitFor(async () => expect((await listBatches(meetingId)).map((r) => r.session)).toEqual([0, 1]));
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+
+      window.dispatchEvent(new Event('pageshow'));
+      renderScreen({ isActiveRecording: true });
+      expect(await screen.findByText('optagelsen er sat på pause')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'gå til gennemgang →' })).toBeInTheDocument();
+    });
+
+    it('starts one recording on a double click, and ignores the other button meanwhile', async () => {
+      await recordAndLeave('back');
+      vi.mocked(navigator.mediaDevices.getUserMedia).mockClear();
+      mockReport.mockClear();
+      const resume = screen.getByRole('button', { name: 'fortsæt optagelse' });
+      const finish = screen.getByRole('button', { name: 'gå til gennemgang →' });
+      await act(async () => {
+        fireEvent.click(resume);
+        fireEvent.click(resume);
+        fireEvent.click(finish);
+      });
+      await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+
+      expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_resume')).toHaveLength(1);
+      expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_stop', meetingId);
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+    });
+  });
+
+  it.each([
+    ['a referat exists', () => saveMinutes(meetingId, { body: 'Referat' }), 'allerede har et referat'],
+    ['the audio is deleted', () => updateMeeting(meetingId, { audioDeleted: true }), 'lyden er slettet'],
+  ])('offers only Gennemgang once %s', async (_case, arrange, reason) => {
+    await interruptedAt65s();
+    await arrange();
+    renderScreen({ isActiveRecording: true });
+
+    expect(await screen.findByText(new RegExp(reason))).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'fortsæt optagelse' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'gå til gennemgang →' })).toBeInTheDocument();
+  });
+
+  // A paused recording can be continued for a day after it was paused; then it is
+  // finished from the text it has, without audio, and nothing of its audio is kept.
+  describe('time limit', () => {
+    // interruptedAt65s, plus a slice that was never transcribed, its audio waiting.
+    async function pausedWithWaitingAudio() {
+      await interruptedAt65s();
+      await putBatch({
+        meetingId, seq: 1, session: 0, totalWavDuration: 5, status: 'pending',
+        intervals: [{ originalStart: 65, originalEnd: 70, wavOffset: 0, wavDuration: 5 }],
+      }, new ArrayBuffer(8));
+      return Date.now();
+    }
+
+    it('offers continuing at 23:59, with the deadline', async () => {
+      const pausedAt = await pausedWithWaitingAudio();
+      const now = pausedAt + PAUSED_RECORDING_TTL_MS - 60_000;
+      vi.spyOn(Date, 'now').mockReturnValue(now);
+      renderScreen({ isActiveRecording: true });
+
+      expect(await screen.findByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
+      const deadline = formatDeadline(pausedAt + PAUSED_RECORDING_TTL_MS, now);
+      expect(deadline).toMatch(/^i (dag|morgen) kl\. \d\d\.\d\d$/);
+      expect(screen.getByText(`Du kan fortsætte optagelsen indtil ${deadline}. Derefter afsluttes den automatisk uden lyd.`)).toBeInTheDocument();
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+      expect(await getPendingAudio(meetingId, 1)).not.toBeNull();
+    });
+
+    it('at 24:00 opens finished, with the saved text, no audio and no audio left waiting', async () => {
+      const pausedAt = await pausedWithWaitingAudio();
+      vi.spyOn(Date, 'now').mockReturnValue(pausedAt + PAUSED_RECORDING_TTL_MS);
+      renderScreen({ isActiveRecording: true });
+
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`));
+      expect(screen.queryByRole('button', { name: 'fortsæt optagelse' })).toBeNull();
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
+      const texts = (await getTranscript(meetingId))?.segments.map((x) => x.text);
+      // The untranscribed slice is a marker line: its audio was not sent after the limit.
+      expect(texts).toEqual(['Tidligere tekst', expect.stringMatching(/kunne ikke transskriberes/)]);
+      expect(batchRequests()).toHaveLength(0);
+      expect(await getPendingAudio(meetingId, 1)).toBeNull();
+      expect(await listBatches(meetingId)).toEqual([]);
+      expect(mockReport).toHaveBeenCalledWith('meeting.recording_stop', meetingId, { trigger: 'auto_expired' });
+      expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+    });
+
+    it('finishes a paused screen left open when the deadline passes', async () => {
+      const pausedAt = await pausedWithWaitingAudio();
+      vi.spyOn(Date, 'now').mockReturnValue(pausedAt + PAUSED_RECORDING_TTL_MS - 200);
+      renderScreen({ isActiveRecording: true });
+      await screen.findByRole('button', { name: 'fortsæt optagelse' });
+
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`));
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
+      expect(await getPendingAudio(meetingId, 1)).toBeNull();
+    });
+
+    it('does not continue a recording that expired while the paused screen was open', async () => {
+      const pausedAt = await pausedWithWaitingAudio();
+      const now = vi.spyOn(Date, 'now').mockReturnValue(pausedAt + PAUSED_RECORDING_TTL_MS - 60_000);
+      renderScreen({ isActiveRecording: true });
+      const resume = await screen.findByRole('button', { name: 'fortsæt optagelse' });
+      now.mockReturnValue(pausedAt + PAUSED_RECORDING_TTL_MS);
+      await act(async () => {
+        fireEvent.click(resume);
+      });
+
+      await waitFor(() => expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`));
+      expect(navigator.mediaDevices.getUserMedia).not.toHaveBeenCalled();
+      expect(await getPendingAudio(meetingId, 1)).toBeNull();
+    });
+  });
+
+  it('offers no delete and no re-recording', async () => {
+    await interruptedAt65s();
+    renderScreen({ isActiveRecording: true });
+    await screen.findByRole('button', { name: 'fortsæt optagelse' });
+    expect(screen.queryByRole('button', { name: 'slet' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /optag igen/i })).toBeNull();
+  });
+
+  it('shows the waiting panel for a stopped recording still waiting for transcription', async () => {
+    let answer: (value: ReturnType<typeof ok>) => void = () => {};
+    fetchMock.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    await putBatch({
+      meetingId, seq: 0, session: 0, status: 'pending', totalWavDuration: 5,
+      intervals: [{ originalStart: 0, originalEnd: 5, wavOffset: 0, wavDuration: 5 }],
+    }, new ArrayBuffer(8));
+    await updateMeeting(meetingId, { status: 'processing' });
+    renderScreen();
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('transskriberer 0 / 1 dele…');
+    });
+    expect(screen.queryByRole('button', { name: 'Start optagelse' })).toBeNull();
+
+    await act(async () => { answer(ok()); });
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith(`/meeting/${meetingId}/review`);
+    });
+    expect((await getTranscript(meetingId))?.segments.map((s) => s.text)).toEqual(['Hej verden']);
   });
 });
 

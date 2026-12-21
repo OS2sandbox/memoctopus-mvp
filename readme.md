@@ -47,8 +47,12 @@ More detail:
   troubleshooting. The app also serves it at `/docs/setup-microsoft-teams.md`.
 - [`DEPLOY.md`](DEPLOY.md#microsoft-login-and-teams-referater): the server side,
   including every Teams env var and what changes when you upgrade.
-- [`docs/outlook-addin.md`](docs/outlook-addin.md): the optional Outlook button
-  that switches transcription on from the meeting form.
+- [`public/docs/setup-outlook-addin.md`](public/docs/setup-outlook-addin.md): the
+  IT admin's step-by-step guide to the optional Outlook button, which switches
+  transcription on from the meeting form, and the invite mailbox (in Danish). The
+  app also serves it at `/docs/setup-outlook-addin.md`.
+- [`docs/outlook-addin.md`](docs/outlook-addin.md): how the Outlook button and the
+  invite mailbox work.
 
 ## Scripts
 
@@ -56,3 +60,8 @@ More detail:
 - `npm run build` / `npm start` — production build and serve
 - `npm test` — run the Vitest suite
 - `npm run db:generate` / `db:migrate` / `db:studio` — Drizzle migrations
+
+## More
+
+- Deployment: `DEPLOY.md`.
+- Roles, org units, the audit log and central templates: `docs/central-access/README.md`.

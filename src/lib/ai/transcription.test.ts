@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici';
+import { describeError } from '@/lib/audit/safe-log';
 
 const mockTranscriptionsCreate = vi.hoisted(() => vi.fn());
 
@@ -8,7 +12,7 @@ vi.mock('openai', () => ({
   },
 }));
 
-import { HviskeProvider, getTranscriptionProvider, setTranscriptionProvider, isEnsembleDiarization, hviskeBaseURL } from './transcription';
+import { HviskeProvider, isEnsembleDiarization, hviskeBaseURL } from './transcription';
 
 // ─── HviskeProvider.transcribe ────────────────────────────────────────────────
 
@@ -189,62 +193,58 @@ describe('HviskeProvider.transcribeRaw', () => {
   });
 });
 
-// ─── Provider singleton ───────────────────────────────────────────────────────
-
-describe('getTranscriptionProvider / setTranscriptionProvider', () => {
-  it('returns a HviskeProvider by default', () => {
-    setTranscriptionProvider(null as never);
-    const p = getTranscriptionProvider();
-    expect(p).toBeInstanceOf(HviskeProvider);
-  });
-
-  it('returns the same instance on repeated calls', () => {
-    setTranscriptionProvider(null as never);
-    expect(getTranscriptionProvider()).toBe(getTranscriptionProvider());
-  });
-
-  it('returns the injected provider after setTranscriptionProvider', () => {
-    const stub = { transcribe: vi.fn() };
-    setTranscriptionProvider(stub);
-    expect(getTranscriptionProvider()).toBe(stub);
-    setTranscriptionProvider(null as never); // reset
-  });
-});
-
 // ─── HviskeProvider.transcribeEnsemble (platform.syv.ai diarized path) ────────
 
 describe('HviskeProvider.transcribeEnsemble', () => {
   const ENV = process.env;
-  let mockFetch: ReturnType<typeof vi.fn>;
+  // A stand-in for the hosted service, on a real socket: the call goes through undici
+  // as in production, so its timers are the real ones.
+  let reply: (req: IncomingMessage, res: ServerResponse, body: Buffer) => void;
+  let received: { method?: string; url?: string; headers: IncomingMessage['headers']; form: FormData }[];
+  let server: Server;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    received = [];
+    server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', async () => {
+        const body = Buffer.concat(chunks);
+        const form = await new Response(body, { headers: { 'content-type': req.headers['content-type'] ?? '' } }).formData();
+        received.push({ method: req.method, url: req.url, headers: req.headers, form });
+        reply(req, res, body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
     process.env = {
       ...ENV,
-      HVISKE_URL: 'https://platform.syv.ai/v1',
+      HVISKE_URL: `http://127.0.0.1:${port}/v1`,
       HVISKE_API_KEY: 'hv_test',
       HVISKE_MODEL: 'syv-transcribe',
       ASR_LANGUAGE: 'da',
     };
-    mockFetch = vi.fn();
-    vi.stubGlobal('fetch', mockFetch);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     process.env = ENV;
-    vi.unstubAllGlobals();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   });
 
-  const ok = (body: unknown): Response =>
-    ({ ok: true, status: 200, json: async () => body }) as Response;
+  const answer = (body: unknown, status = 200) => (_req: IncomingMessage, res: ServerResponse) => {
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  };
 
   it('maps verbose_json segments to labelled, timed TranscriptSegments', async () => {
-    mockFetch.mockResolvedValueOnce(ok({
+    reply = answer({
       speakers: 2,
       segments: [
         { start: 0, end: 3, text: ' Hej', speaker: 0 },
         { start: 3, end: 6, text: 'med dig ', speaker: 1 },
       ],
-    }));
+    });
 
     const segs = await new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/webm');
 
@@ -254,29 +254,31 @@ describe('HviskeProvider.transcribeEnsemble', () => {
     ]);
   });
 
-  it('POSTs diarize=true + verbose_json with bearer auth to <base>/audio/transcriptions', async () => {
-    mockFetch.mockResolvedValueOnce(ok({ segments: [] }));
+  it('POSTs the audio with diarize=true + verbose_json and bearer auth to <base>/audio/transcriptions', async () => {
+    reply = answer({ segments: [] });
 
-    await new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/wav');
+    await new HviskeProvider().transcribeEnsemble(Buffer.from('lyd'), 'audio/wav');
 
-    const [url, init] = mockFetch.mock.calls[0];
-    expect(url).toBe('https://platform.syv.ai/v1/audio/transcriptions');
-    expect(init.method).toBe('POST');
-    expect(init.headers.Authorization).toBe('Bearer hv_test');
-    const form = init.body as FormData;
+    const [{ method, url, headers, form }] = received;
+    expect(method).toBe('POST');
+    expect(url).toBe('/v1/audio/transcriptions');
+    expect(headers.authorization).toBe('Bearer hv_test');
     expect(form.get('diarize')).toBe('true');
     expect(form.get('response_format')).toBe('verbose_json');
     expect(form.get('model')).toBe('syv-transcribe');
     expect(form.get('language')).toBe('da');
+    const file = form.get('file') as File;
+    expect(file.name).toBe('audio.wav');
+    expect(await file.text()).toBe('lyd');
   });
 
   it('drops empty-text segments and defaults a missing speaker to Taler 1', async () => {
-    mockFetch.mockResolvedValueOnce(ok({
+    reply = answer({
       segments: [
         { start: 0, end: 1, text: '   ', speaker: 0 },
         { start: 1, end: 2, text: 'noget', speaker: null },
       ],
-    }));
+    });
 
     const segs = await new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/wav');
 
@@ -284,10 +286,38 @@ describe('HviskeProvider.transcribeEnsemble', () => {
   });
 
   it('throws when the server responds non-ok', async () => {
-    mockFetch.mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({}) } as Response);
+    reply = answer({}, 500);
     await expect(
       new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/wav'),
     ).rejects.toThrow('500');
+  });
+
+  // Regression: Node's fetch gave up waiting for the answer after its default 300 s
+  // headers timeout ("TypeError: fetch failed"), though the call allows 600 s and a
+  // long meeting takes the hosted service over 5 minutes. Here the default is shrunk
+  // to 100 ms and the server answers after 2.5 s (undici's timers tick about once a
+  // second, so a shorter wait would not show it).
+  it('waits for a slow answer past Node fetch\'s default headers timeout', { timeout: 10_000 }, async () => {
+    const before = getGlobalDispatcher();
+    setGlobalDispatcher(new Agent({ headersTimeout: 100, bodyTimeout: 100 }));
+    reply = (req, res) => {
+      setTimeout(() => answer({ segments: [{ start: 0, end: 1, text: 'Langt møde', speaker: 0 }] })(req, res), 2500);
+    };
+    try {
+      const segs = await new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/wav');
+      expect(segs.map((s) => s.text)).toEqual(['Langt møde']);
+    } finally {
+      setGlobalDispatcher(before);
+    }
+  });
+
+  // Regression: the log said only "name=TypeError" for a request that failed below HTTP.
+  it('fails with the reason the log can name, not a bare TypeError', async () => {
+    reply = (req) => req.socket.destroy();
+
+    const err = await new HviskeProvider().transcribeEnsemble(Buffer.from('a'), 'audio/wav').catch((e: unknown) => e);
+
+    expect(describeError(err)).toMatchObject({ name: 'SocketError', code: 'UND_ERR_SOCKET' });
   });
 });
 

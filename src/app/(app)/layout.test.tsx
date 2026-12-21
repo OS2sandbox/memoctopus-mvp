@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // Mock the boundary deps so we can exercise the layout's auth gate in isolation.
 vi.mock('next/headers', () => ({
@@ -16,6 +16,12 @@ vi.mock('next/navigation', () => ({
 vi.mock('@/lib/auth', () => ({
   auth: { api: { getSession: vi.fn() } },
 }));
+
+vi.mock('@/lib/authz/principal', () => ({ resolvePrincipal: vi.fn() }));
+vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
+vi.mock('@/lib/db', () => ({ db: {}, pool: {} }));
+vi.mock('@/components/layout/NoAccess', () => ({ NoAccess: () => null }));
+vi.mock('@/components/layout/AccessUnavailable', () => ({ AccessUnavailable: () => null }));
 
 // The layout renders client components; stub them out — this test only cares
 // about the auth decision, not the rendered tree.
@@ -41,14 +47,26 @@ function findOnboardingProvider(node: unknown): { props: { initial?: unknown } }
   }
   return null;
 }
+import { resolvePrincipal } from '@/lib/authz/principal';
+import { recordAuthzDenied } from '@/lib/audit/authz-denied';
+import { NoAccess } from '@/components/layout/NoAccess';
+import { AccessUnavailable } from '@/components/layout/AccessUnavailable';
+import { makePrincipal } from '@/test/helpers';
 
 const mockGetSession = vi.mocked(auth.api.getSession);
 const mockRedirect = vi.mocked(redirect);
+const mockResolve = vi.mocked(resolvePrincipal);
 
 beforeEach(() => {
   mockGetSession.mockReset();
   mockRedirect.mockClear();
+  mockResolve.mockReset().mockResolvedValue(makePrincipal());
+  vi.mocked(recordAuthzDenied).mockClear();
 });
+afterEach(() => vi.unstubAllEnvs());
+
+type El = { type: unknown; props: { children?: unknown; reason?: string } };
+const signedIn = () => mockGetSession.mockResolvedValueOnce({ user: { id: 'u1' }, session: {} } as never);
 
 describe('(app) layout — server-side auth gate', () => {
   // The marker matters: the middleware lets a present-but-invalid cookie through
@@ -56,8 +74,8 @@ describe('(app) layout — server-side auth gate', () => {
   // middleware's authenticated-user shortcut, looping until the browser gives up.
   it('redirects to / when there is no valid session (forged/expired/absent cookie)', async () => {
     mockGetSession.mockResolvedValueOnce(null as never);
-    await expect(AppLayout({ children: null })).rejects.toThrow('REDIRECT:/?session_expired=1');
-    expect(mockRedirect).toHaveBeenCalledWith('/?session_expired=1');
+    await expect(AppLayout({ children: null })).rejects.toThrow('REDIRECT:/?expired=1');
+    expect(mockRedirect).toHaveBeenCalledWith('/?expired=1');
   });
 
   it('validates the actual token via getSession, not mere cookie presence', async () => {
@@ -90,5 +108,41 @@ describe('(app) layout — onboarding', () => {
     const provider = findOnboardingProvider(el);
     expect(provider).toBeTruthy();
     expect(provider?.props.initial).toBeUndefined();
+  });
+});
+
+describe('(app) layout — principal gate (fail closed)', () => {
+  it.each([
+    ['a disabled directory user', 'false', makePrincipal({ disabled: true, roles: [], capabilities: [] }), 'disabled'],
+    ['a role-less user when REQUIRE_ROLE_TO_LOGIN=true', 'true', makePrincipal({ roles: [], capabilities: [] }), 'no_role'],
+  ])('shows NoAccess (no app shell, no children) to %s and records the denial', async (_n, flag, principal, reason) => {
+    vi.stubEnv('REQUIRE_ROLE_TO_LOGIN', flag);
+    signedIn();
+    mockResolve.mockResolvedValue(principal);
+    const el = (await AppLayout({ children: 'CONTENT' })) as El;
+    expect(el.type).toBe(NoAccess);
+    expect(el.props.reason).toBe(reason);
+    expect(JSON.stringify(el)).not.toContain('CONTENT');
+    expect(recordAuthzDenied).toHaveBeenCalledWith(expect.objectContaining({ reason }));
+  });
+
+  it('lets a user without an assignment in (implicit bruger) when the flag is off', async () => {
+    signedIn();
+    const el = (await AppLayout({ children: 'CONTENT' })) as El;
+    expect(el.type).not.toBe(NoAccess);
+    expect(recordAuthzDenied).not.toHaveBeenCalled();
+  });
+
+  it('renders AccessUnavailable, not the app shell, when the principal lookup throws, logging no message', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    signedIn();
+    mockResolve.mockRejectedValue(Object.assign(new Error('SECRET db host'), { code: 'ECONNREFUSED' }));
+    const el = (await AppLayout({ children: 'CONTENT' })) as El;
+    expect(el.type).toBe(AccessUnavailable);
+    expect(JSON.stringify(el)).not.toContain('CONTENT');
+    const logged = spy.mock.calls.flat().join(' ');
+    expect(logged).toContain('code=ECONNREFUSED');
+    expect(logged).not.toContain('SECRET');
+    spy.mockRestore();
   });
 });

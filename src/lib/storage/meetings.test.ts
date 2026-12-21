@@ -7,6 +7,8 @@ type StoreMap = {
   transcripts: Map<string, Record<string, unknown>>;
   minutes: Map<string, Record<string, unknown>>;
   audio: Map<string, Record<string, unknown>>;
+  recordingBatches: Map<string, Record<string, unknown>>;
+  pendingAudio: Map<string, Record<string, unknown>>;
 };
 
 function makeStore(data: Map<string, Record<string, unknown>>) {
@@ -31,6 +33,8 @@ function makeStore(data: Map<string, Record<string, unknown>>) {
         });
         return Promise.resolve(results);
       },
+      getAllKeys: (query: string) =>
+        Promise.resolve([...data].filter(([, v]) => v.meetingId === query).map(([k]) => k)),
     }),
   };
 }
@@ -44,6 +48,8 @@ function resetStores() {
     transcripts: new Map(),
     minutes: new Map(),
     audio: new Map(),
+    recordingBatches: new Map(),
+    pendingAudio: new Map(),
   };
 }
 
@@ -162,6 +168,17 @@ describe('createMeeting', () => {
   it('leaves the Teams fields off a local recording entirely', async () => {
     const m = await createMeeting({ title: 'Diktat' });
     expect('graphManaged' in m).toBe(false);
+  });
+
+  it('persists the reminder to delete the original upload', async () => {
+    const m = await createMeeting({ title: 'Upload', deleteOriginalReminder: true });
+    expect(await getMeeting(m.id)).toMatchObject({ deleteOriginalReminder: true });
+  });
+
+  it('persists the parts of a meeting joined from several files', async () => {
+    const audioParts = [{ name: 'a.mp3', start: 0 }, { name: 'b.mp3', start: 61.5 }];
+    const m = await createMeeting({ title: 'Upload', audioParts });
+    expect((await getMeeting(m.id))?.audioParts).toEqual(audioParts);
   });
 
   it('defaults participants to an empty array', async () => {

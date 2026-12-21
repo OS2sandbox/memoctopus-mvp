@@ -1,0 +1,60 @@
+// @vitest-environment jsdom
+import { describe, it, expect, vi } from 'vitest';
+import { cleanup, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { OrgUnitTargetPicker } from './OrgUnitTargetPicker';
+import type { CentralTarget } from '@/lib/skabeloner/central-types';
+
+const ROOT = '11111111-1111-4111-8111-111111111111';
+const CHILD = '22222222-2222-4222-8222-222222222222';
+const GRAND = '33333333-3333-4333-8333-333333333333';
+const SIBLING = '44444444-4444-4444-8444-444444444444';
+const OTHER = '55555555-5555-4555-8555-555555555555';
+const GONE = '66666666-6666-4666-8666-666666666666';
+
+const UNITS = [
+  { uuid: GRAND, name: 'Vuggestue', parentUuid: CHILD },
+  { uuid: CHILD, name: 'Børn', parentUuid: ROOT },
+  { uuid: ROOT, name: 'Kommune', parentUuid: null },
+  { uuid: SIBLING, name: 'Ældre', parentUuid: ROOT },
+  { uuid: OTHER, name: 'Andet', parentUuid: null },
+];
+
+function setup(value: CentralTarget[] = []) {
+  const onChange = vi.fn();
+  render(<OrgUnitTargetPicker units={UNITS} value={value} onChange={onChange} />);
+  return onChange;
+}
+
+describe('OrgUnitTargetPicker', () => {
+  it('is a labelled group offering every unit across separate trees, indented by depth, explained without the word recipient', () => {
+    setup();
+    const group = screen.getByRole('group', { name: 'Hvem skal have skabelonen til rådighed?' });
+    for (const name of ['Kommune', 'Børn', 'Vuggestue', 'Ældre', 'Andet']) expect(screen.getByLabelText(`Til rådighed for: ${name}`)).toBeInTheDocument();
+    expect(screen.getAllByRole('listitem').map((li) => li.getAttribute('data-depth'))).toEqual(['0', '0', '1', '2', '1']);
+    expect(group).toHaveTextContent('Vælg de enheder, hvis medarbejdere kan bruge skabelonen. Underenheder kan vælges med.');
+    expect(group.textContent ?? '').not.toMatch(/modtag/i);
+    expect(screen.getByRole('status')).toHaveTextContent('Skabelonen er ikke til rådighed for nogen');
+  });
+
+  it('adds a target with descendants by default, toggles inkl. underenheder and removes it', async () => {
+    const onChange = setup();
+    await userEvent.click(screen.getByLabelText('Til rådighed for: Børn'));
+    expect(onChange).toHaveBeenCalledWith([{ orgUnitUuid: CHILD, includeDescendants: true }]);
+    cleanup();
+    const chosen = setup([{ orgUnitUuid: CHILD, includeDescendants: true }]);
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByLabelText('Inkl. underenheder: Ældre')).toBeNull();
+    await userEvent.click(screen.getByLabelText('Inkl. underenheder: Børn'));
+    expect(chosen).toHaveBeenLastCalledWith([{ orgUnitUuid: CHILD, includeDescendants: false }]);
+    await userEvent.click(screen.getByLabelText('Til rådighed for: Børn'));
+    expect(chosen).toHaveBeenLastCalledWith([]);
+  });
+
+  it('keeps a target whose unit no longer exists removable', async () => {
+    const onChange = setup([{ orgUnitUuid: GONE, includeDescendants: true }]);
+    expect(screen.getByText('Enhed, der ikke findes længere')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Fjern' }));
+    expect(onChange).toHaveBeenCalledWith([]);
+  });
+});

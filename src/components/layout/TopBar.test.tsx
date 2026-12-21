@@ -7,6 +7,7 @@ import { renderWithOnboarding } from '@/test/onboarding';
 import { OnboardingProvider } from '@/lib/onboarding/context';
 import { getStep } from '@/lib/onboarding/steps';
 import { WelcomeTour } from '@/components/onboarding/WelcomeTour';
+import { setLeaveGuard, PAUSE_WAIT_MS } from '@/lib/recording/leave-guard';
 
 // Onboarding hints wrap the Arkiv nav link and, on a review page with unsaved
 // audio, the nav links themselves; mark them already-seen (for every meeting
@@ -52,6 +53,14 @@ vi.mock('@/lib/auth-client', () => ({
   signOut: (...args: unknown[]) => mockSignOut(...args),
   useSession: () => mockSessionData,
 }));
+
+type Me = { data: unknown; loading: boolean; error: string | null; reload: () => void };
+let mockMe: Me = { data: null, loading: true, error: null, reload: () => {} };
+vi.mock('@/lib/hooks/use-me', () => ({ useMe: () => mockMe }));
+const setMe = (capabilities: string[] | null, extra: Partial<Me> = {}) => {
+  const data = capabilities && { user: { id: 'u1', name: 'A', email: 'a@example.com' }, roles: ['bruger'], capabilities, source: 'local', readOnly: false };
+  mockMe = { data, loading: false, error: null, reload: () => {}, ...extra };
+};
 
 let mockHasAudio = false;
 
@@ -103,6 +112,7 @@ beforeEach(() => {
   mockSignOut.mockReset().mockResolvedValue(undefined);
   mockSessionData = { data: null };
   mockHasAudio = false;
+  mockMe = { data: null, loading: true, error: null, reload: () => {} };
   mockPathname = '/dashboard';
   mockDeleteAudioDialogOnDeleted.mockReset();
   mockDeleteAudioDialogOnOpenChange.mockReset();
@@ -151,6 +161,47 @@ describe('TopBar — basic rendering', () => {
     renderTopBar();
     const header = screen.getByRole('banner');
     expect(header).toBeInTheDocument();
+  });
+});
+
+// ── Administration link ────────────────────────────────────────────────────
+
+describe('TopBar — Administration link', () => {
+  it.each([
+    ['while /api/me is loading (no flash for ordinary users)', null, { loading: true }],
+    ['when /api/me failed', null, { error: 'x' }],
+    ['to an ordinary user', ['template.use'], {}],
+  ] as const)('is not shown %s', (_n, caps, extra) => {
+    setMe(caps && [...caps], extra);
+    renderTopBar();
+    expect(screen.queryByRole('link', { name: 'Administration' })).toBeNull();
+  });
+
+  it.each(['access.manage', 'template.manage', 'audit.read'])('is shown next to the existing nav for a user with %s', (cap) => {
+    setMe(['template.use', cap]);
+    renderTopBar();
+    expect(screen.getByRole('link', { name: 'Administration' })).toHaveAttribute('href', '/admin');
+    expect(screen.getByRole('link', { name: 'Arkiv' })).toBeInTheDocument();
+  });
+
+  it('is highlighted on /admin sub-pages and navigates via the router', () => {
+    setMe(['template.use', 'access.manage']);
+    mockPathname = '/admin/brugere';
+    renderTopBar();
+    const link = screen.getByRole('link', { name: 'Administration' });
+    expect(link).toHaveStyle({ fontWeight: 500 });
+    fireEvent.click(link);
+    expect(mockPush).toHaveBeenCalledWith('/admin');
+  });
+
+  it('still prompts before leaving a review with pending audio', () => {
+    setMe(['template.use', 'access.manage']);
+    mockPathname = '/meeting/m1/review';
+    mockHasAudio = true;
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Administration' }));
+    expect(screen.getByTestId('delete-audio-dialog')).toBeInTheDocument();
+    expect(mockPush).not.toHaveBeenCalled();
   });
 });
 
@@ -222,7 +273,6 @@ describe('TopBar — reviewMeetingId extraction', () => {
     mockHasAudio = true;
     renderTopBar();
     // DeleteAudioDialog is rendered when reviewMeetingId is set and hasAudio is true
-    const dialog = screen.queryByTestId('delete-audio-dialog');
     // Dialog is not visible yet (showConfirm=false), but clicking a nav item should open it
     const optagLink = screen.getByRole('link', { name: 'Optag' });
     fireEvent.click(optagLink);
@@ -377,6 +427,95 @@ describe('TopBar — leaving review with audio prompts DeleteAudioDialog', () =>
     renderTopBar();
     // Dialog component is not mounted at all since condition is reviewMeetingId && hasAudio
     expect(screen.queryByTestId('delete-audio-dialog')).toBeNull();
+  });
+});
+
+// ── Leaving a recording ───────────────────────────────────────────────────
+
+describe('TopBar — leaving a recording asks first', () => {
+  let stop: ReturnType<typeof vi.fn<() => Promise<void>>>;
+  beforeEach(() => {
+    mockPathname = '/meeting/abc/record';
+    stop = vi.fn(() => Promise.resolve());
+    setLeaveGuard(stop);
+  });
+  afterEach(() => {
+    setLeaveGuard(null);
+  });
+
+  it('opens a confirm dialog that says the recording can be continued, instead of navigating', () => {
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Forlad optagelsen?' });
+    expect(dialog).toHaveTextContent('Når du åbner mødet igen, kan du fortsætte optagelsen eller gå til gennemgang.');
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('pauses the recording and navigates only once it is stored', async () => {
+    let stored = () => {};
+    stop.mockImplementation(() => new Promise<void>((resolve) => { stored = resolve; }));
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
+
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Sætter optagelsen på pause…' })).toBeDisabled();
+    expect(mockPush).not.toHaveBeenCalled();
+
+    await act(async () => { stored(); });
+    expect(mockPush).toHaveBeenCalledWith('/arkiv');
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  // Leaving is never held up by storage that is slow or stuck.
+  it('navigates anyway once PAUSE_WAIT_MS has passed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      stop.mockImplementation(() => new Promise<void>(() => {}));
+      renderTopBar();
+      fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(PAUSE_WAIT_MS - 1); });
+      expect(mockPush).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(mockPush).toHaveBeenCalledWith('/arkiv');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // The recording screen's guard rejects when storing what was recorded fails.
+  it('stays on the recording when pausing it fails', async () => {
+    stop.mockRejectedValue(new Error('QuotaExceededError'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
+    });
+
+    expect(mockPush).not.toHaveBeenCalled();
+  });
+
+  it('stays on the recording when the user chooses to stay', async () => {
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Optag' }));
+
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Bliv' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mockPush).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  it('navigates at once when nothing is recording', () => {
+    setLeaveGuard(null);
+    renderTopBar();
+    fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mockPush).toHaveBeenCalledWith('/arkiv');
   });
 });
 

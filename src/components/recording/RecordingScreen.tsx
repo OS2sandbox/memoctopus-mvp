@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,25 +11,39 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { VolumeBar } from './VolumeBar';
+import { WaitingForTranscriptionPanel } from './WaitingForTranscriptionPanel';
+import { InterruptedRecordingPanel, type ResumeBlocked } from './InterruptedRecordingPanel';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 import { OnboardingTooltip } from '@/components/onboarding/OnboardingTooltip';
 import { formatDuration, formatFileSize } from '@/lib/utils';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { pickRecordingMimeType } from '@/lib/audio/recording-format';
-import type { TranscriptSegment } from '@/types';
-import { saveAudio, saveTranscript, updateMeeting, deleteMeeting, getMeeting, getTranscript, getAudio } from '@/lib/storage';
+import { MIC_VAD_OPTIONS, MAX_UTTERANCE_SAMPLES } from '@/lib/audio/mic-vad';
+import {
+  saveAudio, updateMeeting, deleteMeeting, getMeeting, getTranscript, getAudio,
+  getRecordingSummary, listBatches, deleteAudio,
+} from '@/lib/storage';
 import { startDiarization, finishDiarization } from '@/lib/audio/diarize-client';
+import { reportAuditEvent } from '@/lib/audit/client';
 import {
   micConstraints, loadCaptureMode, saveCaptureMode,
   CAPTURE_MODE_LABELS, type CaptureMode,
 } from '@/lib/audio/capture-mode';
 import {
   float32ToWavBlob, newVadBatchState, sealCurrentBatch,
-  splitTextWithIntervals,
   BATCH_DURATION_S, MAX_WORDS_PER_LINE,
-  type ReadyBatch, type VadBatchState,
+  type VadBatchState,
 } from '@/lib/audio/vad-batch';
+import { getBatchQueue } from '@/lib/recording/batch-queue';
+import { recordLeave, leftAudio, forgetLeave, type LeftAudio } from '@/lib/recording/left-recordings';
+import {
+  expirePausedRecording, isPausedRecordingExpired, pausedDeadline, setRecordingLive,
+} from '@/lib/recording/paused-expiry';
+import { getMinutes } from '@/lib/storage/minutes';
+import { connectivity, useConnectivity } from '@/lib/recording/connectivity';
+import { addMissedSlice, fillGaps, spanOf, type CaptionGap, type TimeRange, type TranscribedSpan } from '@/lib/recording/caption-gaps';
+import { setLeaveGuard, PAUSE_WAIT_MS } from '@/lib/recording/leave-guard';
+import { finishRecording } from '@/lib/recording/finish';
 
 // ── PCM live-transcription helpers ───────────────────────────────────────────
 
@@ -90,6 +104,10 @@ function encodePcmToWav(frames: Int16Array[]): Blob {
   return new Blob([buf], { type: 'audio/wav' });
 }
 
+// The VAD's model and runtime load from the server. Without the VAD nothing is cut
+// into batches, so a recording started without it would yield no transcript at all.
+class VadUnavailableError extends Error {}
+
 interface LiveSegment {
   speaker: string;
   start: number;
@@ -100,6 +118,9 @@ interface LiveSegment {
   waveIntervalMs: number;
 }
 
+// What the ledger says about an interrupted recording, which resuming continues.
+type RecordingSummary = NonNullable<Awaited<ReturnType<typeof getRecordingSummary>>>;
+
 interface ClarificationItem {
   question: string;
   context?: string;
@@ -109,8 +130,10 @@ interface RecordingScreenProps {
   meetingId: string;
   existingRecording?: { durationSeconds: number | null; sizeBytes: number };
   // True when this is a live, in-progress recording session (meeting status
-  // 'recording'). A hard refresh of such a session loses the in-memory recording,
-  // so we send the user to the dashboard rather than auto-starting a new one.
+  // 'recording'). A hard refresh of such a session loses the in-memory recording.
+  // When the ledger holds its batches the screen offers to resume or finish it;
+  // with no rows there is nothing to resume, so we send the user to the dashboard
+  // rather than auto-starting a new one.
   isActiveRecording?: boolean;
   onNavigateToReview?: () => void;
   onRecordingComplete?: () => void;
@@ -118,17 +141,21 @@ interface RecordingScreenProps {
 
 type RecordingState = 'idle' | 'recording' | 'paused' | 'stopped';
 
+// How stopping a recording ended. `saved-without-audio`: the transcript is saved but
+// the audio could not be stored for playback. `waiting`: some batch still has no text,
+// and the recording is settled once the queue has sent it. `empty` and `failed` leave
+// a message on this screen.
+type StopOutcome = 'saved' | 'saved-without-audio' | 'waiting' | 'empty' | 'failed';
+
 const BYTES_PER_SECOND_ESTIMATE = 16_000;
 const SILENCE_THRESHOLD_SECONDS = 5;
 const SILENCE_VOLUME_THRESHOLD = 0.02;
-// 15 s at 16 kHz — max audio per hviske call, also the early-commit threshold.
-const MAX_CHUNK_SAMPLES = 16_000 * 15;
 // Minimum frames before triggering an auto-commit. The actual commit is adaptive —
 // all frames accumulated since the last commit (up to MAX_COMMIT_FRAMES) are sent
 // in one request so the window grows instead of queuing when the server is slow.
 const COMMIT_WINDOW_FRAMES = Math.ceil((16_000 * 4) / 1024);
 // Ceiling for one adaptive commit (9 s). Keeps the cascade damage of a single timeout
-// bounded: at most 9 s of audio is lost per timeout, not the full MAX_CHUNK_SAMPLES.
+// bounded: at most 9 s of audio is lost per timeout, not the full MAX_UTTERANCE_SAMPLES.
 const MAX_COMMIT_FRAMES = COMMIT_WINDOW_FRAMES * 3;
 // Partial interim uses a trailing 4 s lookback instead of the full growing window.
 // This means the partial only ever shows NEW audio — no hindsight re-transcription.
@@ -140,14 +167,22 @@ const WORDS_PER_SECOND = 10;
 // Slower wave rate for the continuous live wave (interim → final carry-over).
 // Must be slow enough that the wave is visibly in-progress when interim text first appears.
 const LIVE_WAVE_INTERVAL_MS = 300;
-// Max concurrent batch uploads while still recording. Batches seal every ~27 s of
-// speech, so 1 in flight is the steady state; 2 absorbs bursts without starving
-// the live-caption requests.
-const MAX_LIVE_BATCH_UPLOADS = 2;
+// How often the open batch is stored while recording. The VAD ends an utterance only
+// after a pause, so continuous speech can be one utterance for minutes, and a closed
+// tab would lose all of it rather than its last few seconds. In silence it stores how
+// far the recording reached, which is where resuming it continues.
+const IN_PROGRESS_CHECKPOINT_MS = 5_000;
 // How often, while recording, we re-analyze the transcript for things to clarify.
 const CLARIFY_INTERVAL_MS = 25_000;
 // Tick cadence for the countdown bar to the next clarification refresh.
 const CLARIFY_TICK_MS = 250;
+// A live caption is a few seconds of audio that hviske answers in one or two. Waiting
+// longer only delays the captions, and the batches carry the transcript anyway.
+const LIVE_CAPTION_TIMEOUT_MS = 8_000;
+// While captions are paused after a failure, one caption is sent this often to find
+// out whether transcription answers again; the others wait for the batch text.
+const CAPTION_PROBE_INTERVAL_MS = 10_000;
+const SAVED_RECORDING_UNREADABLE = 'Den gemte optagelse kunne ikke indlæses. Genindlæs siden, og prøv igen.';
 
 export function RecordingScreen({ meetingId, existingRecording, isActiveRecording, onNavigateToReview, onRecordingComplete }: RecordingScreenProps) {
   const router = useRouter();
@@ -180,13 +215,38 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const [isUploading, setIsUploading] = useState(false);
   const [isOverwriting, setIsOverwriting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [batchProgress, setBatchProgress] = useState<{
-    completed: number; total: number;
-    completedSeconds: number; totalSeconds: number;
+  // Stopped, with batches the queue has not sent yet: the waiting panel shows.
+  const [waitingForQueue, setWaitingForQueue] = useState(false);
+  // Opened on a recording that was left mid-meeting; the screen offers to resume,
+  // finish or delete it until one is chosen.
+  const [interrupted, setInterrupted] = useState<{
+    summary: RecordingSummary;
+    resumeBlocked: ResumeBlocked;
+    // Left inside this tab as a first session: going to Gennemgang keeps its audio.
+    keepsAudio: boolean;
+    // After this (ms), it can no longer be continued and is finished without audio.
+    deadline: number;
   } | null>(null);
-  // True if VAD setup fails or utterance transcription errors out — the batch
-  // transcript still works, but the live interim captions won't show.
+  // True when the transcription server keeps answering with no text — the batch
+  // transcript still works, but the live interim captions won't show. A lost
+  // connection is reported by connectivity instead.
   const [liveCaptionsUnavailable, setLiveCaptionsUnavailable] = useState(false);
+  const online = useConnectivity();
+  // Speech of this session whose live caption never came, filled from the batch text
+  // as the queue transcribes it (`transcribedSpans`).
+  const [captionGaps, setCaptionGaps] = useState<CaptionGap[]>([]);
+  const [transcribedSpans, setTranscribedSpans] = useState<TranscribedSpan[]>([]);
+  // The last caption failed or was not sent: a further miss extends the same gap.
+  const lastCaptionMissedRef = useRef(false);
+  // A caption failed, so captions are paused: no requests but a probe every
+  // CAPTION_PROBE_INTERVAL_MS, until one gets text, a batch is transcribed or the
+  // browser comes back online.
+  const [captionsPaused, setCaptionsPaused] = useState(false);
+  const captionsPausedRef = useRef(false);
+  const lastProbeAtRef = useRef(0);
+  // One queue per meeting, outliving this screen; it owns sending the sealed batches.
+  const queue = getBatchQueue(meetingId);
+  const queueState = useSyncExternalStore(queue.subscribe, queue.getState, queue.getState);
   // True while a batch diarization pass is running (on pause) — the preview is
   // being repainted with authoritative speaker labels.
 
@@ -205,7 +265,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   const interimTextRef = useRef('');
   const recordingActiveRef = useRef(false);
-  // Silero VAD instance (created in startVAD, destroyed on stop/cancel).
+  // The recorder failed on its own and the stop was already reported (so saving afterwards does not report a second stop).
+  const stopReportedRef = useRef(false);
+  // Silero VAD instance (created by loadVAD and assigned in startRecording,
+  // destroyed on stop/cancel).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const vadRef = useRef<any>(null);
   // Elapsed-seconds mark when VAD fires onSpeechStart, for accurate segment timestamps.
@@ -238,15 +301,39 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const partialTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   // VAD batch state for post-recording parallel transcription.
   const vadBatchStateRef = useRef<VadBatchState>(newVadBatchState());
-  // Batches already dispatched DURING recording (one entry per sealed batch, in
-  // readyBatches order). Sealed batches are transcribed while the meeting is still
-  // running, so stopping only waits for the final partial batch instead of starting
-  // the whole fan-out from zero. null result = failed; retried once at stop time.
-  const liveBatchesRef = useRef<Array<{ batch: ReadyBatch; promise: Promise<TranscriptSegment[] | null> }>>([]);
-  // Gate: at most 2 batch uploads in flight while recording, so they never starve
-  // the live-caption requests sharing the connection pool and the hviske server.
-  const liveBatchInFlightRef = useRef(0);
-  const liveBatchWaitersRef = useRef<Array<() => void>>([]);
+  // The seq the batch being recorded gets when it is sealed, which is also how many
+  // batches have been sealed so far.
+  const nextSeqRef = useRef(0);
+  // The ledger's session number for this recording: 0, then one more per resume.
+  const sessionRef = useRef(0);
+  // Where this session starts on the meeting's timeline when it resumed an
+  // interrupted recording. Its audio covers only this session, so it is diarized
+  // from here and not kept for playback.
+  const resumedAtRef = useRef<number | undefined>(undefined);
+  // Ledger writes (checkpoints and sealed batches) in the order they were made. Stop
+  // and unmount wait for it before reading the ledger.
+  const batchWritesRef = useRef<Promise<void>>(Promise.resolve());
+  // When the open batch was last stored.
+  const lastCheckpointAtRef = useRef(0);
+  // What saving needs once the queue has sent everything, possibly long after stop.
+  const stoppedRef = useRef<{
+    blob: Blob;
+    diarization: ReturnType<typeof startDiarization> | null;
+    // The audio could not be stored for playback (quota, private mode).
+    archiveFailed: boolean;
+  } | null>(null);
+  const settlingRef = useRef(false);
+  // The stop in progress. A double click on stop shares it, so a recording is
+  // stopped, stored and diarized once.
+  const stopRef = useRef<Promise<StopOutcome> | null>(null);
+  // Left (paused) by navigation, which decides where to go next.
+  const leavingRef = useRef(false);
+  // The page itself is going away (tab closed, reloaded, left for another site). It
+  // never unmounts this screen then, so an unmount without it is navigation in the app.
+  const pageHidingRef = useRef(false);
+  // A choice on the interrupted panel is being carried out; a second click (a double
+  // click, or the other button) must not start another.
+  const choosingRef = useRef(false);
   // PCM accumulation for live transcription (16 kHz Int16 frames from the AudioWorklet).
   const pcmFramesRef = useRef<Int16Array[]>([]);
   // Frame index into pcmFramesRef where the current utterance started (with pre-roll).
@@ -296,8 +383,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   function resetLiveState() {
     vadBatchStateRef.current = newVadBatchState();
-    liveBatchesRef.current = [];
-    setBatchProgress(null);
+    nextSeqRef.current = 0;
     liveSegmentsRef.current = [];
     setLiveSegments([]);
     interimTextRef.current = '';
@@ -319,6 +405,22 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     setLiveCaptionsUnavailable(false);
     setClarifications([]);
     setClarifyRemaining(1);
+    setCaptionGaps([]);
+    setTranscribedSpans([]);
+    lastCaptionMissedRef.current = false;
+    pauseCaptions(false);
+  }
+
+  function pauseCaptions(paused: boolean) {
+    captionsPausedRef.current = paused;
+    setCaptionsPaused(paused);
+  }
+
+  // A caption that never came; the live view shows the gap until the batch text fills it.
+  function missCaption(slice: TimeRange) {
+    const continuesLast = lastCaptionMissedRef.current;
+    lastCaptionMissedRef.current = true;
+    setCaptionGaps((gaps) => addMissedSlice(gaps, slice, continuesLast));
   }
 
   // ── Live transcription (Silero VAD + hviske) ─────────────────────────────────
@@ -373,13 +475,13 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     setTimeout(() => transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 50);
   }
 
-  // Start Silero VAD on the given stream. Uses raw 16 kHz PCM frames from the AudioWorklet.
+  // Load Silero VAD on the given stream (started by the caller). Uses raw 16 kHz PCM frames from the AudioWorklet.
   //   • Partials every 700 ms: growing window (speechStart → now), capped at 15 s.
   //     Below the cap, LocalAgreementMerger locks in stable words across partials.
   //     Above the cap, a sliding 15 s window is used and the merger is bypassed.
   //   • Finalization on onSpeechEnd: sends the exact utterance audio, split into 15 s
   //     chunks when necessary so hviske never exceeds its 12 s server timeout.
-  async function startVAD(stream: MediaStream) {
+  async function loadVAD(stream: MediaStream) {
     try {
       const { MicVAD } = await import('@ricky0123/vad-web');
 
@@ -392,44 +494,67 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       }
 
       // POST a WAV blob to the utterance endpoint and return the transcribed text.
-      async function postWav(blob: Blob, externalSignal?: AbortSignal): Promise<string> {
+      // Offline or with captions paused, nothing is sent (but a probe) and the text is
+      // empty. `slice` is the speech the request carries, for a final caption; a
+      // caption that does not come for it leaves a gap. Partials pass none: the
+      // final caption of the same speech covers them.
+      async function postWav(blob: Blob, slice?: TimeRange, externalSignal?: AbortSignal): Promise<string> {
+        const probe = captionsPausedRef.current;
+        if (!connectivity.isOnline() || (probe && (!slice || Date.now() - lastProbeAtRef.current < CAPTION_PROBE_INTERVAL_MS))) {
+          if (slice) missCaption(slice);
+          return '';
+        }
+        if (probe) lastProbeAtRef.current = Date.now();
         const formData = new FormData();
         formData.append('audio', blob, 'utterance.wav');
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 22_000);
+        let timedOut = false;
+        const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, LIVE_CAPTION_TIMEOUT_MS);
         if (externalSignal) {
           externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
         }
+        // The caption is not coming: pause captions, so the next ones do not each wait
+        // for the same failure, and mark the gap.
+        const failed = (): string => {
+          if (!captionsPausedRef.current) lastProbeAtRef.current = Date.now();
+          pauseCaptions(true);
+          if (slice) missCaption(slice);
+          return '';
+        };
         try {
           const res = await fetch(`/api/meetings/${meetingId}/utterance`, {
             method: 'POST',
             body: formData,
             signal: controller.signal,
           });
-          if (res.ok) {
-            const data = await res.json() as { text: string; latencyMs?: number };
-            if (data.latencyMs != null) {
-              console.log(`[hviske] server latency: ${data.latencyMs}ms`);
-            }
-            const text = data.text ?? '';
-            if (text.trim()) {
-              emptyTranscriptCountRef.current = 0;
-              setLiveCaptionsUnavailable(false);
-            } else {
-              emptyTranscriptCountRef.current += 1;
-              if (emptyTranscriptCountRef.current >= 5) setLiveCaptionsUnavailable(true);
-            }
-            return text;
+          connectivity.reportSuccess();
+          if (!res.ok) return failed();
+          const data = await res.json() as { text: string; latencyMs?: number };
+          if (data.latencyMs != null) {
+            console.log(`[hviske] server latency: ${data.latencyMs}ms`);
           }
+          const text = data.text ?? '';
+          if (slice) lastCaptionMissedRef.current = false;
+          if (captionsPausedRef.current) pauseCaptions(false);
+          if (text.trim()) {
+            emptyTranscriptCountRef.current = 0;
+            setLiveCaptionsUnavailable(false);
+          } else {
+            emptyTranscriptCountRef.current += 1;
+            if (emptyTranscriptCountRef.current >= 5) setLiveCaptionsUnavailable(true);
+          }
+          return text;
         } catch (err) {
-          if (err instanceof Error && err.name !== 'AbortError') {
+          // Aborted by the caller: the request was given up, not failed.
+          if (!timedOut && err instanceof Error && err.name === 'AbortError') return '';
+          if (!timedOut) {
             console.error('[vad] utterance transcription failed:', err);
-            setLiveCaptionsUnavailable(true);
+            connectivity.reportNetworkFailure();
           }
+          return failed();
         } finally {
           clearTimeout(timeout);
         }
-        return '';
       }
 
       // Finalize one utterance. skipSamples/wsTime are captured at speech-end so that a
@@ -445,8 +570,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         try {
           if (remaining.length === 0) {
             // All audio was committed by window auto-commits.
-          } else if (remaining.length <= MAX_CHUNK_SAMPLES) {
-            const text = await postWav(float32ToWavBlob(remaining));
+          } else if (remaining.length <= MAX_UTTERANCE_SAMPLES) {
+            const text = await postWav(float32ToWavBlob(remaining), { from: remainingStart, to: uEnd });
             const networkElapsed = Date.now() - speechEndMs;
             const preRevealed = partialWords + Math.floor(networkElapsed / Math.round(1000 / WORDS_PER_SECOND));
             // Absorb any idle overshoot between speech-end and API return so the wave
@@ -460,10 +585,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             let sampleStart = 0, chunkTimeStart = remainingStart;
             let firstChunk = true;
             while (sampleStart < remaining.length) {
-              const sampleEnd = Math.min(sampleStart + MAX_CHUNK_SAMPLES, remaining.length);
+              const sampleEnd = Math.min(sampleStart + MAX_UTTERANCE_SAMPLES, remaining.length);
               const chunkDuration = ((sampleEnd - sampleStart) / remaining.length) * totalDuration;
               const chunkTimeEnd = chunkTimeStart + chunkDuration;
-              const text = await postWav(float32ToWavBlob(remaining, sampleStart, sampleEnd));
+              const text = await postWav(float32ToWavBlob(remaining, sampleStart, sampleEnd), { from: chunkTimeStart, to: chunkTimeEnd });
               if (text.trim()) {
                 const networkElapsed = Date.now() - speechEndMs;
                 const preRevealed = firstChunk
@@ -479,11 +604,6 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
               chunkTimeStart = chunkTimeEnd;
             }
           }
-
-          // Feed THIS utterance to the post-recording batch transcript before
-          // draining the next queued one, so queued utterances are never dropped
-          // from the final transcript even though they appeared in live captions.
-          accumulateBatch(uStart, uEnd, audio);
 
           const next = pendingUtterancesRef.current.shift();
           if (next) {
@@ -514,6 +634,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         if (partialTimerRef.current) return;
         partialTimerRef.current = setInterval(() => {
           if (utteranceStartRef.current === null) return;
+          if (!connectivity.isOnline()) return;
           const currentFrame = pcmFramesRef.current.length;
           const framesInWindow = currentFrame - windowStartFrameRef.current;
 
@@ -539,7 +660,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             const t0 = Date.now();
             const audioDurS = (commitFrames * 1024 / 16_000).toFixed(1);
             windowCommitControllerRef.current = ctl;
-            postWav(wav, ctl.signal).then((text) => {
+            postWav(wav, { from: commitStart, to: commitEnd }, ctl.signal).then((text) => {
               console.log(`[window-commit] ${audioDurS}s audio → ${Date.now() - t0}ms round-trip`);
               if (text.trim()) {
                 const waveElapsed = waveStartMsRef.current !== null ? Date.now() - waveStartMsRef.current : 0;
@@ -560,6 +681,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           // the same hviske GPU capacity, and concurrent requests are the primary cause
           // of latency spikes. The '…' placeholder shown during commit is enough UX.
           if (partialInFlightRef.current || framesInWindow === 0 || windowCommitControllerRef.current) return;
+          if (captionsPausedRef.current) return;
           const partialStart = Math.max(windowStartFrameRef.current, currentFrame - PARTIAL_LOOKBACK_FRAMES);
           const capturedWindowStart = windowStartFrameRef.current;
           const wav = buildWavBlob(partialStart, currentFrame);
@@ -600,23 +722,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         getStream: () => Promise.resolve(stream),
         pauseStream: async () => {},
         resumeStream: async (s) => s,
-        baseAssetPath: '/',
-        onnxWASMBasePath: '/',
-        // Force single-threaded ORT — no SharedArrayBuffer (COOP/COEP) required.
-        ortConfig: (ort: any) => { ort.env.wasm.numThreads = 1; },
-        model: 'v5',
-        // 1200ms silence before declaring speech end — patient enough to ride out
-        // natural mid-sentence pauses so the VAD doesn't chop utterances into short,
-        // imprecise fragments.
-        redemptionMs: 1200,
-        // 300ms pre-roll captures soft onsets; we also manually include pre-roll frames
-        // when recording pcmSpeechStartFrameRef below.
-        preSpeechPadMs: 300,
-        // Higher start threshold makes the VAD less twitchy — it won't fire on faint
-        // background noise, only on clear speech.
-        positiveSpeechThreshold: 0.6,
-        // Slightly higher threshold gives natural pauses more room before ending speech.
-        negativeSpeechThreshold: 0.35,
+        // The pre-roll (preSpeechPadMs) is also included by hand when
+        // pcmSpeechStartFrameRef is recorded below.
+        ...MIC_VAD_OPTIONS,
         onSpeechStart: () => {
           utteranceStartRef.current = currentElapsed();
           waveStartMsRef.current = null; // set when first real partial text appears
@@ -653,6 +761,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           const capturedWaveStartMs = waveStartMsRef.current ?? capturedSpeechEndMs;
           utteranceStartRef.current = null;
           waveStartMsRef.current = null;
+          // Into the batch transcript first: it must not wait on, or depend on, the
+          // live caption below (queued behind another finalize, or paused offline).
+          accumulateBatch(uStart, uEnd, audio);
           // Keep interim text visible while the final transcription is in-flight so
           // there is no blank gap between partial display and committed segment arrival.
 
@@ -662,8 +773,6 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             return;
           }
 
-          // finalize() accumulates this utterance (and any it drains from the
-          // queue) into the batch state, so batch accumulation is NOT repeated here.
           await finalize(uStart, uEnd, audio, capturedSkip, capturedWindowStart, capturedPartialWords, capturedSpeechEndMs, capturedWaveStartMs);
         },
         onVADMisfire: () => {
@@ -676,12 +785,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           setInterimText('');
         },
       });
-      vadRef.current = vad;
-      vad.start();
-      setLiveCaptionsUnavailable(false);
+      return vad;
     } catch (err) {
-      console.error('[startVAD] setup failed:', err);
-      setLiveCaptionsUnavailable(true);
+      console.error('[loadVAD] setup failed:', err);
+      throw new VadUnavailableError();
     }
   }
 
@@ -698,7 +805,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // ── Recording lifecycle ───────────────────────────────────────────────────────
 
   async function refreshClarifications() {
-    if (liveSegmentsRef.current.length === 0) return;
+    if (liveSegmentsRef.current.length === 0 || !connectivity.isOnline()) return;
     const text = liveSegmentsRef.current.map((s) => s.text).join(' ');
     try {
       const res = await fetch(`/api/meetings/${meetingId}/clarifications`, {
@@ -737,11 +844,22 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     clarifyTickRef.current = null;
   }
 
-  async function startRecording() {
+  async function startRecording(resume?: { nextSeq: number; session: number; timelineEnd: number }) {
     setError(null);
+    // The VAD loads from the server, and a recording without it yields nothing.
+    if (!connectivity.isOnline()) {
+      setError('Optagelsen kan ikke starte uden forbindelse til serveren. Prøv igen, når du er online.');
+      return;
+    }
     resetLiveState();
+    stopRef.current = null;
+    sessionRef.current = resume?.session ?? 0;
+    resumedAtRef.current = resume?.timelineEnd;
+    if (resume) nextSeqRef.current = resume.nextSeq;
     // Tracked outside try so the catch can release it if setup fails after getUserMedia
     let stream: MediaStream | null = null;
+    // Whether the start was reported as done: a later setup error must not turn it into a failed start.
+    let startReported = false;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         // Ref, not state: autostart calls startRecording from an effect that may
@@ -791,6 +909,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         analyserRef.current = null;
       }
 
+      vadRef.current = await loadVAD(stream);
+
       // Pick a mime type the browser can actually record (iOS Safari needs mp4,
       // not webm). Empty string → let MediaRecorder choose its own default.
       const mimeType = pickRecordingMimeType();
@@ -810,6 +930,11 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       // corrupt or truncate the final blob.
       recorder.onerror = (e) => {
         console.error('[recorder] error:', e);
+        // The recording ended without the person pressing stop: that is still a stop of the recording.
+        if (!stopReportedRef.current) {
+          stopReportedRef.current = true;
+          reportAuditEvent('meeting.recording_stop', meetingId);
+        }
         // Stop recording cleanly and surface the fault so the user knows the
         // recording was interrupted (rather than seeing a silently empty result).
         recordingActiveRef.current = false;
@@ -825,29 +950,43 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       };
 
       recorder.start(1000);
-      startTimeRef.current = Date.now();
+      setRecordingLive(meetingId, true);
+      // A resumed recording goes on from where the interrupted one reached, so its
+      // timestamps continue the meeting's timeline, as they do after a pause.
+      const resumedAt = resume?.timelineEnd ?? 0;
+      startTimeRef.current = Date.now() - resumedAt * 1000;
       pausedDurationRef.current = 0;
       recordingActiveRef.current = true;
       setRecordingState('recording');
-      setElapsed(0);
+      setElapsed(Math.floor(resumedAt));
+      // Recording steps are reported as actions (the meeting id only); see lib/audit/client.ts.
+      stopReportedRef.current = false;
+      reportAuditEvent(resume ? 'meeting.recording_resume' : 'meeting.recording_start', meetingId);
+      startReported = true;
 
-      timerRef.current = setInterval(() => {
-        setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
-      }, 500);
+      timerRef.current = setInterval(tick, 500);
 
       animFrameRef.current = requestAnimationFrame(pollVolume);
       startClarifyTimer();
 
-      void startVAD(stream);
+      vadRef.current.start();
     } catch (err) {
       // Release the mic if we acquired it but failed during setup — otherwise it stays locked
       stream?.getTracks().forEach((t) => t.stop());
+      vadRef.current?.destroy();
+      vadRef.current = null;
+      pcmWorkletNodeRef.current?.disconnect();
+      pcmWorkletNodeRef.current = null;
       audioContextRef.current?.close();
       audioContextRef.current = null;
       analyserRef.current = null;
       console.error('[startRecording]', err);
+      // The microphone or recorder could not be started: a failed start (no details, never the error text).
+      if (!startReported) reportAuditEvent('meeting.recording_start', meetingId, undefined, { outcome: 'error' });
 
-      if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+      if (err instanceof VadUnavailableError) {
+        setError('Optagelsen blev ikke startet, fordi talegenkendelsen ikke kunne indlæses. Genindlæs siden, og prøv igen.');
+      } else if (err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
         setError('Mikrofonens tilladelse er afvist. Tillad adgang i browserens adresselinje og prøv igen.');
       } else if (err instanceof DOMException && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
         setError('Ingen mikrofon fundet. Er en mikrofon tilsluttet? På Mac: kør "sudo killall coreaudiod" i Terminal og prøv igen.');
@@ -867,11 +1006,15 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     stopClarifyTimer();
     setVolumeLevel(0);
     setRecordingState('paused');
+    reportAuditEvent('meeting.recording_pause', meetingId);
 
     // Pause VAD processing, flush the recorded tail, then pause the recorder.
     if (partialTimerRef.current) { clearInterval(partialTimerRef.current); partialTimerRef.current = null; }
     windowCommitControllerRef.current?.abort();
     windowCommitControllerRef.current = null;
+    // Pausing the VAD drops the utterance it is in without ending it, so that
+    // utterance goes into the batch transcript here or not at all.
+    flushUtteranceInProgress();
     vadRef.current?.pause();
     await flushRecorder(recorder);
     recorder.pause();
@@ -895,33 +1038,199 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     // Await the resume so the AudioContext is fully running before pollVolume starts reading
     await audioContextRef.current?.resume();
     recorder.resume();
-    timerRef.current = setInterval(() => {
-      setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
-    }, 500);
+    timerRef.current = setInterval(tick, 500);
     if (analyserRef.current) animFrameRef.current = requestAnimationFrame(pollVolume);
     startClarifyTimer();
     setRecordingState('recording');
+    reportAuditEvent('meeting.recording_resume', meetingId);
     vadRef.current?.start();
   }
 
   // Auto-start when navigated here from the home page record button. The
   // autostart flag is then stripped from the URL so a hard refresh doesn't start a
-  // brand-new recording. A refresh of a live recording (no flag, nothing to resume)
-  // can't recover the in-memory audio, so we send the user back to the dashboard.
+  // brand-new recording. Otherwise the ledger decides: rows on a `recording` meeting
+  // are an interrupted recording, offered for resuming; rows on a `processing` one
+  // are a stopped recording still waiting for transcription. A live recording that
+  // left no rows has nothing to resume, so we send the user back to the dashboard.
   const didAutostart = useRef(false);
   useEffect(() => {
     if (didAutostart.current) return;
+    didAutostart.current = true;
     if (existingRecording) return;
     if (searchParams.get('autostart') === '1') {
-      didAutostart.current = true;
+      // Autostart does not read the ledger: on a meeting with rows it would start over at seq 0 and write over them.
+      // shortcut: autostart skips the ledger, revisit if ?autostart=1 is ever used on anything but a brand-new meeting
       startRecording();
       router.replace(`/meeting/${meetingId}`, { scroll: false });
-    } else if (isActiveRecording) {
-      didAutostart.current = true;
-      router.replace('/dashboard');
+      return;
     }
+    void (async () => {
+      // Leaving this recording in this tab may still be storing its last batch. Not
+      // waited on for long: a slow store must not leave this screen blank.
+      const left = await leftAudio(meetingId, { waitMs: PAUSE_WAIT_MS });
+      const [meeting, summary] = await Promise.all([getMeeting(meetingId), getRecordingSummary(meetingId)]);
+      if (summary) nextSeqRef.current = summary.nextSeq;
+      if (summary && meeting?.status === 'recording' && isPausedRecordingExpired(summary.pausedAt)) {
+        await expireAndOpen();
+      } else if (summary && meeting?.status === 'recording') {
+        // A re-recording of a meeting that already has a referat is only finished:
+        // continuing it would append to a recording the referat no longer matches.
+        const minutes = await getMinutes(meetingId);
+        setInterrupted({
+          summary,
+          resumeBlocked: minutes ? 'minutes' : meeting.audioDeleted ? 'audio_deleted' : null,
+          keepsAudio: left !== null && left.resumedAt === undefined,
+          deadline: pausedDeadline(summary.pausedAt),
+        });
+      } else if (summary && meeting?.status === 'processing') await finishWithoutAudio();
+      else if (isActiveRecording) router.replace('/dashboard');
+    })().catch((err: unknown) => {
+      console.error('[RecordingScreen] reading the recording ledger failed:', err);
+      setError(SAVED_RECORDING_UNREADABLE);
+    });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A paused recording past its time limit: finished without audio, then opened like
+  // any finished meeting.
+  async function expireAndOpen() {
+    await expirePausedRecording(meetingId);
+    await finishWithoutAudio();
+  }
+
+  // The paused screen does not outlive the time limit when left open.
+  useEffect(() => {
+    if (!interrupted) return;
+    const timer = setTimeout(() => {
+      if (choosingRef.current) return;
+      choosingRef.current = true;
+      void expireAndOpen().finally(() => { choosingRef.current = false; });
+    }, Math.max(0, interrupted.deadline - Date.now()));
+    return () => clearTimeout(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interrupted]);
+
+  // Continues an interrupted recording as a new session: batches the interruption
+  // left untranscribed are sent again, and the earlier text is shown (see below).
+  async function resumeInterrupted(summary: RecordingSummary) {
+    if (choosingRef.current) return;
+    choosingRef.current = true;
+    // Another tab, or a recovery run, may have finished it since the screen opened.
+    const current = await getRecordingSummary(meetingId).catch(() => null);
+    if ((await getMeeting(meetingId))?.status !== 'recording' || !current || isPausedRecordingExpired(current.pausedAt)) {
+      try {
+        if (current) await expirePausedRecording(meetingId);
+        await finishWithoutAudio();
+      } finally {
+        choosingRef.current = false;
+      }
+      return;
+    }
+    // A resumed recording keeps no playback audio, so the earlier session's is dropped.
+    forgetLeave(meetingId);
+    try {
+      try {
+        await queue.adoptPersisted();
+      } catch (err) {
+        console.error('[RecordingScreen] loading the interrupted recording failed:', err);
+        setError(SAVED_RECORDING_UNREADABLE);
+        return;
+      }
+      await startRecording({ nextSeq: summary.nextSeq, session: summary.nextSession, timelineEnd: summary.timelineEnd });
+    } finally {
+      choosingRef.current = false;
+    }
+  }
+
+  // "gå til gennemgang →" on a recording that was left: ends it. One left inside this
+  // tab still has its audio, which is kept and diarized as the stop button would.
+  async function finishLeftRecording() {
+    if (choosingRef.current) return;
+    choosingRef.current = true;
+    try {
+      reportAuditEvent('meeting.recording_stop', meetingId);
+      const left = await leftAudio(meetingId);
+      forgetLeave(meetingId);
+      if (!left) {
+        await finishWithoutAudio();
+        return;
+      }
+      setInterrupted(null);
+      setRecordingState('stopped');
+      setIsUploading(true);
+      resumedAtRef.current = left.resumedAt;
+      stoppedRef.current = await keepAudio(left.blob, left.mimeType, left.durationSeconds);
+      if (await settleStoppedRecording() === 'saved') openReview();
+    } finally {
+      choosingRef.current = false;
+    }
+  }
+
+  // Shows what the earlier sessions of a resumed recording said above this session's
+  // live text. The last batch before an interruption usually has no text yet when the
+  // session resumes (an open checkpoint is only sent then), so the ledger is read
+  // again each time the queue moves on, until every earlier batch has its text.
+  async function showEarlierText() {
+    const resumedAt = resumedAtRef.current;
+    if (resumedAt === undefined) return;
+    const earlier = (await listBatches(meetingId))
+      .filter((batch) => batch.session < sessionRef.current)
+      .flatMap((batch) => batch.segments ?? [])
+      .map((segment): LiveSegment => ({
+        speaker: '—', start: segment.start, end: segment.end, text: segment.text,
+        // Already said, so shown at once rather than revealed word by word.
+        preRevealedWords: 0, waveElapsedAtCommitMs: 250, waveIntervalMs: 0,
+      }));
+    // This session's text starts where the earlier sessions ended.
+    const updated = [...earlier, ...liveSegmentsRef.current.filter((segment) => segment.start >= resumedAt)];
+    liveSegmentsRef.current = updated;
+    setLiveSegments(updated);
+  }
+
+  const sessionStarted = recordingState !== 'idle';
+  useEffect(() => {
+    if (!sessionStarted || resumedAtRef.current === undefined) return;
+    showEarlierText().catch((err: unknown) => {
+      console.error('[RecordingScreen] reading the earlier text failed, it is left out of the live view:', err);
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionStarted, queueState]);
+
+  // Finishes a recording that has no audio here to diarize or keep: an interrupted
+  // one finished without resuming, or a stopped one opened again while batches still
+  // wait. finishRecording waits for the queue if it must and settles it.
+  async function finishWithoutAudio() {
+    if (settlingRef.current) return;
+    settlingRef.current = true;
+    setInterrupted(null);
+    setRecordingState('stopped');
+    setIsUploading(true);
+    let outcome: Awaited<ReturnType<typeof finishRecording>>;
+    try {
+      outcome = await finishRecording(meetingId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Noget gik galt under transskription');
+      setIsUploading(false);
+      return;
+    } finally {
+      settlingRef.current = false;
+    }
+    // shortcut: a reopened waiting recording shows no earlier text, revisit if users find the waiting screen confusing
+    setWaitingForQueue(outcome === 'waiting');
+    if (outcome === 'waiting') return;
+    if (outcome === 'empty') {
+      setError('Ingen tale fundet i optagelsen. Var mikrofonen aktiv og ikke slået fra?');
+      setIsUploading(false);
+      return;
+    }
+    openReview();
+  }
+
+  // The clock, ticking only while recording, and the open batch's regular checkpoint.
+  function tick() {
+    setElapsed(Math.floor((Date.now() - startTimeRef.current - pausedDurationRef.current) / 1000));
+    if (Date.now() - lastCheckpointAtRef.current >= IN_PROGRESS_CHECKPOINT_MS) checkpointOpenBatch();
+  }
 
   function clearIntervals() {
     if (timerRef.current) clearInterval(timerRef.current);
@@ -929,46 +1238,70 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     stopClarifyTimer();
   }
 
-  // ── Batch transcription, dispatched while still recording ────────────────────
+  // ── Batches: checkpointed while open, queued for transcription once sealed ────
 
-  async function postBatch(batch: ReadyBatch): Promise<TranscriptSegment[] | null> {
-    try {
-      const fd = new FormData();
-      fd.append('audio', batch.wav, 'batch.wav');
-      const res = await fetch(`/api/meetings/${meetingId}/utterance`, {
-        method: 'POST',
-        body: fd,
-        signal: AbortSignal.timeout(60_000),
-      });
-      if (!res.ok) return null;
-      const { text } = await res.json() as { text: string };
-      return text?.trim() ? splitTextWithIntervals(text, batch.intervals, batch.totalWavDuration) : [];
-    } catch (err) {
-      console.error('[batch] transcription failed:', err);
-      return null;
+  function writeBatch(write: () => Promise<void>) {
+    // The queue reports its own write failures; what can fail here is reading the
+    // WAV out of its Blob, which loses that one batch. The chain must go on.
+    batchWritesRef.current = batchWritesRef.current.then(write).catch((err: unknown) => {
+      console.error('[batch] reading a sealed batch\'s audio failed, the batch is lost:', err);
+    });
+  }
+
+  // Hand every sealed batch to the queue, which stores it with its audio and sends it
+  // until it has its text, also after this screen is gone.
+  function enqueueSealedBatches() {
+    for (const batch of vadBatchStateRef.current.readyBatches.splice(0)) {
+      const seq = nextSeqRef.current++;
+      writeBatch(async () => queue.enqueue({
+        seq,
+        session: sessionRef.current,
+        wav: await batch.wav.arrayBuffer(),
+        intervals: batch.intervals,
+        totalWavDuration: batch.totalWavDuration,
+      }));
     }
   }
 
-  async function postBatchGated(batch: ReadyBatch): Promise<TranscriptSegment[] | null> {
-    while (liveBatchInFlightRef.current >= MAX_LIVE_BATCH_UPLOADS) {
-      await new Promise<void>((r) => liveBatchWaitersRef.current.push(r));
+  // Store the batch still being recorded, with the utterance in progress so far and
+  // how far the recording has reached, so a closed tab loses at most what was said
+  // since the last checkpoint and resuming continues from where it stopped.
+  function checkpointOpenBatch() {
+    const { pendingAudio, pendingIntervals, pendingWavDuration } = vadBatchStateRef.current;
+    const utterance = utteranceInProgress();
+    const parts = utterance ? [...pendingAudio, utterance.audio] : pendingAudio;
+    if (parts.length === 0) {
+      // Nothing open since the last seal: carry how far the recording reached on the
+      // last stored batch instead, so silence after a seal is not lost on resume.
+      if (nextSeqRef.current > 0) {
+        const seq = nextSeqRef.current - 1;
+        const recordedUntil = currentElapsed();
+        writeBatch(() => queue.markRecordedUntil(seq, recordedUntil));
+      }
+      return;
     }
-    liveBatchInFlightRef.current++;
-    try {
-      return await postBatch(batch);
-    } finally {
-      liveBatchInFlightRef.current--;
-      // Wake everyone; they re-check the gate condition above.
-      liveBatchWaitersRef.current.splice(0).forEach((wake) => wake());
-    }
+    const samples = new Float32Array(parts.reduce((n, a) => n + a.length, 0));
+    let offset = 0;
+    for (const a of parts) { samples.set(a, offset); offset += a.length; }
+    const wav = float32ToWavBlob(samples);
+    const seq = nextSeqRef.current;
+    const intervals = utterance
+      ? [...pendingIntervals, {
+        originalStart: utterance.start, originalEnd: utterance.end,
+        wavOffset: pendingWavDuration, wavDuration: utterance.audio.length / 16_000,
+      }]
+      : [...pendingIntervals];
+    const totalWavDuration = samples.length / 16_000;
+    lastCheckpointAtRef.current = Date.now();
+    const recordedUntil = currentElapsed();
+    writeBatch(async () => queue.checkpoint({
+      seq, session: sessionRef.current, wav: await wav.arrayBuffer(), intervals, totalWavDuration, recordedUntil,
+    }));
   }
 
-  // Accumulate one finalized utterance into the post-recording batch transcript.
-  // Called for EVERY finalized utterance from finalize() — including ones drained
-  // from the pending queue under load — so the final transcript always matches the
-  // live captions. (Previously this lived only in the non-queued onSpeechEnd path,
-  // so utterances that queued while a finalize was in flight — common when a screen
-  // recorder saturates the CPU — were dropped from the final transcript.)
+  // Accumulate one finalized utterance into the batch transcript. Called for EVERY
+  // utterance the VAD ends, before its live caption is requested, so the final
+  // transcript never depends on the caption path (queued under load, or paused offline).
   function accumulateBatch(uStart: number, uEnd: number, audio: Float32Array) {
     const batchState = vadBatchStateRef.current;
     const wavOffset = batchState.pendingWavDuration;
@@ -978,25 +1311,52 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     batchState.pendingWavDuration += wavDuration;
     if (batchState.pendingWavDuration >= BATCH_DURATION_S) {
       sealCurrentBatch(batchState);
-      // Transcribe the sealed batch now, while the meeting is still running, so
-      // stopping only waits for the final partial batch.
-      dispatchSealedBatches();
+      enqueueSealedBatches();
+    } else {
+      checkpointOpenBatch();
     }
   }
 
-  // Fire transcription for any sealed-but-not-yet-dispatched batches. Idempotent —
-  // tracks how many of readyBatches already have an in-flight request.
-  function dispatchSealedBatches() {
-    const ready = vadBatchStateRef.current.readyBatches;
-    while (liveBatchesRef.current.length < ready.length) {
-      const batch = ready[liveBatchesRef.current.length];
-      liveBatchesRef.current.push({ batch, promise: postBatchGated(batch) });
+  // If we stopped, paused or left MID-UTTERANCE, the VAD's onSpeechEnd never fired, so this
+  // utterance was shown live (via the window-commit path) but never added to the
+  // batch transcript. That's why a long, pause-free recording produced an empty
+  // final transcript while short clips (which end on a natural pause → onSpeechEnd)
+  // worked. Flush the in-progress utterance's raw PCM into the batch now, in
+  // <=BATCH_DURATION_S chunks so each stays within hviske's window.
+  function flushUtteranceInProgress() {
+    const utterance = utteranceInProgress();
+    // Cleared first: accumulateBatch checkpoints, and the utterance must not be
+    // stored twice, once in progress and once flushed.
+    utteranceStartRef.current = null;
+    if (!utterance) return;
+    const { start: uStart, end: uEnd, audio: all } = utterance;
+    const samplesPerChunk = 16_000 * BATCH_DURATION_S;
+    for (let s = 0; s < all.length; s += samplesPerChunk) {
+      const chunk = all.slice(s, Math.min(s + samplesPerChunk, all.length));
+      const cStart = uStart + (s / all.length) * (uEnd - uStart);
+      const cEnd = uStart + ((s + chunk.length) / all.length) * (uEnd - uStart);
+      accumulateBatch(cStart, cEnd, chunk);
     }
   }
 
-  async function stopAndSave() {
-    if (!mediaRecorderRef.current) return;
-    const recorder = mediaRecorderRef.current;
+  // The utterance the VAD has not ended yet, read from the live-caption PCM frames
+  // (with their pre-roll) since it started. Null between utterances, and when the
+  // PCM worklet is unavailable.
+  function utteranceInProgress(): { start: number; end: number; audio: Float32Array } | null {
+    if (utteranceStartRef.current === null) return null;
+    const int16Frames = pcmFramesRef.current.slice(pcmSpeechStartFrameRef.current);
+    const totalSamples = int16Frames.reduce((n, f) => n + f.length, 0);
+    if (totalSamples === 0) return null;
+    const audio = new Float32Array(totalSamples);
+    let off = 0;
+    for (const fr of int16Frames) { for (let i = 0; i < fr.length; i++) audio[off++] = fr[i] / 32768; }
+    return { start: utteranceStartRef.current, end: currentElapsed(), audio };
+  }
+
+  // Everything that listens stops: the VAD, the PCM worklet, the audio context and
+  // the timers. The recorder itself is stopped by the caller.
+  function releaseMicrophone() {
+    setRecordingLive(meetingId, false);
     recordingActiveRef.current = false;
     clearIntervals();
     vadRef.current?.destroy();
@@ -1005,26 +1365,26 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     pcmWorkletNodeRef.current = null;
     audioContextRef.current?.close();
     audioContextRef.current = null;
+  }
 
-    // Compute accurate duration from refs before resuming the recorder (which would
-    // change recorder.state). The React `elapsed` state may be up to 500 ms stale,
-    // and doesn't account for the ongoing pause when stopped while paused.
+  // How far the meeting's timeline has reached, from refs: the React `elapsed` state
+  // may be up to 500 ms stale, and misses the ongoing pause when stopped while paused.
+  function recordedSeconds(recorder: MediaRecorder): number {
     const ongoingPauseMs = recorder.state === 'paused' ? Date.now() - pauseStartRef.current : 0;
-    const durationSeconds = Math.max(0, Math.floor(
-      (Date.now() - startTimeRef.current - pausedDurationRef.current - ongoingPauseMs) / 1000
-    ));
+    return Math.max(0, (Date.now() - startTimeRef.current - pausedDurationRef.current - ongoingPauseMs) / 1000);
+  }
 
-    // Resume before stopping so the recorder flushes its buffer into a
-    // final ondataavailable event — paused recorders may not do this reliably.
+  // Stops the recorder (at once, before anything is awaited) and resolves once it has
+  // flushed its final chunk, but NEVER hangs on it. A recorder whose audio device was
+  // disrupted mid-recording (e.g. another app — a screen/video recorder — grabbed the
+  // mic) can already be 'inactive' or never emit 'stop', and recorder.stop() then
+  // throws InvalidStateError. The transcript comes from the VAD batches (not this
+  // blob), so a stuck recorder must not block it.
+  function stopRecorder(recorder: MediaRecorder): Promise<void> {
+    // Resume first so the recorder flushes its buffer into a final ondataavailable
+    // event — paused recorders may not do this reliably.
     if (recorder.state === 'paused') recorder.resume();
-
-    // Wait for the recorder to flush its final chunk, but NEVER hang on it. A
-    // recorder whose audio device was disrupted mid-recording (e.g. another app —
-    // a screen/video recorder — grabbed the mic) can already be 'inactive' or
-    // never emit 'stop', and recorder.stop() then throws InvalidStateError. The
-    // final transcript comes from the VAD batches (not this blob), so a stuck
-    // recorder must not block transcript assembly + diarization below.
-    await new Promise<void>((resolve) => {
+    return new Promise<void>((resolve) => {
       if (recorder.state === 'inactive') { resolve(); return; }
       let settled = false;
       const finish = () => { if (!settled) { settled = true; resolve(); } };
@@ -1033,6 +1393,92 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       setTimeout(finish, 5000); // fallback: a stuck recorder can't hang the flow
       try { recorder.stop(); } catch { finish(); }
     });
+  }
+
+  // What settling a stopped recording needs from its audio. Diarization runs in
+  // parallel with transcription without blocking it: the transcript is saved and shown
+  // with default labels, and speaker labels are patched in (and the review screen
+  // refreshed) when it lands. Offline, it is started once the transcript is saved.
+  // A resumed recording's earlier sessions have no audio left, so none is kept.
+  // Otherwise the audio is stored for playback now, before anything can settle the
+  // recording, so whoever settles it sees that it has audio.
+  async function keepAudio(blob: Blob, mimeType: string, durationSeconds: number) {
+    let archiveFailed = false;
+    if (resumedAtRef.current === undefined) {
+      try {
+        await saveAudio(meetingId, blob, mimeType);
+        await updateMeeting(meetingId, { audioSizeBytes: blob.size, audioDurationSeconds: durationSeconds });
+      } catch (err) {
+        console.error('[archive] save failed:', err);
+        archiveFailed = true;
+      }
+    }
+    return {
+      blob, archiveFailed,
+      diarization: connectivity.isOnline() ? startDiarization(meetingId, blob) : null,
+    };
+  }
+
+  // Leaving mid-recording pauses it, however it is left: what was said is sealed and
+  // queued, the microphone released, and the meeting stays `recording` with its
+  // batches in the ledger, so reopening it offers to continue or go to Gennemgang.
+  // Resolves, once the batches are stored, with the session's audio, for a leave
+  // inside the app to hold (left-recordings); a closed tab's goes with the page.
+  // Null when nothing was said, which leaves no batch: such a meeting is removed.
+  async function leaveRecording(): Promise<LeftAudio | null> {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') return null;
+    leavingRef.current = true;
+    setLeaveGuard(null);
+    if (recorder.state === 'recording') reportAuditEvent('meeting.recording_pause', meetingId);
+    const reached = recordedSeconds(recorder);
+    flushUtteranceInProgress();
+    sealCurrentBatch(vadBatchStateRef.current);
+    enqueueSealedBatches();
+    // Resuming continues the timeline from here, silence after the last speech included.
+    if (nextSeqRef.current > 0) {
+      const seq = nextSeqRef.current - 1;
+      writeBatch(() => queue.markRecordedUntil(seq, reached));
+    }
+    releaseMicrophone();
+    mediaRecorderRef.current = null;
+    await stopRecorder(recorder);
+    recorder.stream.getTracks().forEach((t) => t.stop());
+    await batchWritesRef.current;
+    if (nextSeqRef.current === 0) return null;
+    const mimeType = recorder.mimeType || 'audio/webm';
+    return {
+      blob: new Blob(chunksRef.current, { type: mimeType }),
+      mimeType,
+      durationSeconds: Math.floor(reached),
+      resumedAt: resumedAtRef.current,
+    };
+  }
+
+  // The stop button: settles the recording and opens the review once it is saved.
+  async function stopAndSave() {
+    // A second click gets the first stop's outcome; only the first opens the review.
+    const first = !stopRef.current;
+    if (await stopAndSettle() === 'saved' && first) openReview();
+  }
+
+  // Stops recording and settles what was recorded; a second call while the first is
+  // in progress (a double click) gets the first one's outcome.
+  function stopAndSettle(): Promise<StopOutcome> {
+    stopRef.current ??= stopAndSettleOnce();
+    return stopRef.current;
+  }
+
+  async function stopAndSettleOnce(): Promise<StopOutcome> {
+    if (!mediaRecorderRef.current) return 'waiting';
+    const recorder = mediaRecorderRef.current;
+    if (!stopReportedRef.current) {
+      stopReportedRef.current = true;
+      reportAuditEvent('meeting.recording_stop', meetingId);
+    }
+    releaseMicrophone();
+    const durationSeconds = Math.floor(recordedSeconds(recorder));
+    await stopRecorder(recorder);
     recorder.stream.getTracks().forEach((t) => t.stop());
 
     setRecordingState('stopped');
@@ -1040,136 +1486,125 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
     const mimeType = recorder.mimeType || 'audio/webm';
     const blob = new Blob(chunksRef.current, { type: mimeType });
+    stoppedRef.current = await keepAudio(blob, mimeType, durationSeconds);
 
-    // Diarize the full recording in parallel with transcription, but DON'T block on
-    // it — the transcript is saved and shown with default labels, and speaker labels
-    // are patched in (and the review screen refreshed) when diarization lands.
-    const diarizationPromise = startDiarization(meetingId, blob);
-
-    // Let any in-flight finalize drain its queued utterances into the batch state
-    // before sealing — otherwise utterances still being finalized when stop was
-    // pressed would miss the final batch (and a fast stop after speaking could seal
-    // an empty batch → "ingen tale fundet"). Bounded so a stuck finalize can't hang.
-    for (let i = 0; i < 60 && (finalizeInFlightRef.current || pendingUtterancesRef.current.length > 0); i++) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-
-    // If we stopped MID-UTTERANCE, the VAD's onSpeechEnd never fired, so this
-    // utterance was shown live (via the window-commit path) but never added to the
-    // batch transcript. That's why a long, pause-free recording produced an empty
-    // final transcript while short clips (which end on a natural pause → onSpeechEnd)
-    // worked. Flush the in-progress utterance's raw PCM into the batch now, in
-    // <=BATCH_DURATION_S chunks so each stays within hviske's window.
-    if (utteranceStartRef.current !== null) {
-      const startFrame = pcmSpeechStartFrameRef.current;
-      const int16Frames = pcmFramesRef.current.slice(startFrame);
-      const totalSamples = int16Frames.reduce((n, f) => n + f.length, 0);
-      if (totalSamples > 0) {
-        const uStart = utteranceStartRef.current;
-        const uEnd = currentElapsed();
-        const all = new Float32Array(totalSamples);
-        let off = 0;
-        for (const fr of int16Frames) { for (let i = 0; i < fr.length; i++) all[off++] = fr[i] / 32768; }
-        const samplesPerChunk = 16_000 * BATCH_DURATION_S;
-        for (let s = 0; s < all.length; s += samplesPerChunk) {
-          const chunk = all.slice(s, Math.min(s + samplesPerChunk, all.length));
-          const cStart = uStart + (s / all.length) * (uEnd - uStart);
-          const cEnd = uStart + ((s + chunk.length) / all.length) * (uEnd - uStart);
-          accumulateBatch(cStart, cEnd, chunk);
-        }
-      }
-      utteranceStartRef.current = null;
-    }
-
-    // Seal any remaining speech into the final partial batch and dispatch it.
-    // Earlier batches were already dispatched as they sealed during recording, so
-    // most of the fan-out is typically done (or in flight) by the time we get here.
+    // Seal the remaining speech into the final partial batch. Earlier batches were
+    // queued as they sealed, so most of them usually have their text already.
+    flushUtteranceInProgress();
     sealCurrentBatch(vadBatchStateRef.current);
-    dispatchSealedBatches();
-    const liveBatches = liveBatchesRef.current;
+    enqueueSealedBatches();
+    await batchWritesRef.current;
+    vadBatchStateRef.current = newVadBatchState();
 
-    // The recording is archived to IndexedDB only AFTER a transcript is produced
-    // (see below). A failed or empty transcription must not leave a saved meeting
-    // sitting in Arkiv with no referat and no way to act on it.
+    return settleStoppedRecording();
+  }
 
+  // Saves the stopped recording once every batch has its text. Until then the
+  // meeting is `processing` and the waiting panel shows; the effect below calls this
+  // again when the queue has sent everything, however long that takes. A call while
+  // another call settles it reports `waiting`; the other call reports the result.
+  async function settleStoppedRecording(): Promise<StopOutcome> {
+    const stopped = stoppedRef.current;
+    if (!stopped || settlingRef.current) return 'waiting';
+    settlingRef.current = true;
+    const resumedAt = resumedAtRef.current;
     try {
-      // Await the in-flight batch requests (most resolved during recording) and
-      // give failed ones a single retry now that the live-caption traffic is gone.
-      const totalSeconds = liveBatches.reduce((s, e) => s + e.batch.totalWavDuration, 0);
-      setBatchProgress({ completed: 0, total: liveBatches.length, completedSeconds: 0, totalSeconds });
-      let done = 0;
-      let completedSeconds = 0;
-      let failedBatches = 0;
-      const segmentArrays = await Promise.all(liveBatches.map(async (entry): Promise<TranscriptSegment[]> => {
-        let segs = await entry.promise;
-        if (segs === null) segs = await postBatch(entry.batch);
-        if (segs === null) failedBatches++;
-        completedSeconds += entry.batch.totalWavDuration;
-        setBatchProgress({ completed: ++done, total: liveBatches.length, completedSeconds, totalSeconds });
-        return segs ?? [];
-      }));
-      const segments = segmentArrays.flat().sort((a, b) => a.start - b.start);
-      if (failedBatches > 0) {
-        console.error(`[transcribe] ${failedBatches}/${liveBatches.length} batches failed (speech service unreachable?)`);
-      }
-
-      if (segments.length === 0) {
-        // No transcript was produced — the speech service was unreachable, VAD
-        // never initialised, or the recording was genuinely silent. We have NOT
-        // archived the audio (that only happens on success below), so nothing is
-        // left saved: the recording is discarded and the user re-records. Surface
-        // a message that matches what actually happened — no false "retry" promise.
-        void diarizationPromise.catch(() => {});
-        setError(
-          liveCaptionsUnavailable
-            ? 'Transskription kunne ikke startes. Genindlæs siden (Cmd/Ctrl+Shift+R) og prøv igen.'
-            : failedBatches > 0
-              ? 'Transskriptionen fejlede — taletjenesten kunne ikke nås. Optagelsen blev ikke gemt. Prøv at optage igen.'
-              : 'Ingen tale fundet i optagelsen. Var mikrofonen aktiv og ikke slået fra?',
-        );
+      // This screen holds the recording and diarizes it below, stored or not.
+      const outcome = await finishRecording(meetingId, { diarizing: true });
+      setWaitingForQueue(outcome === 'waiting');
+      if (outcome === 'waiting') return 'waiting';
+      stoppedRef.current = null;
+      if (outcome === 'empty') {
+        setError('Ingen tale fundet i optagelsen. Var mikrofonen aktiv og ikke slået fra?');
         setIsUploading(false);
-        setBatchProgress(null);
-        return;
+        return 'empty';
       }
-
-      const rawText = segments.map((s) => s.text).join(' ');
-      // Saved with default labels and diarizationStatus 'pending' — the review
-      // screen shows an uncertainty state for speakers until diarization lands.
-      await saveTranscript(meetingId, { rawText, segments, chapters: [], piiReplacements: [], diarizationStatus: 'pending' });
-      await updateMeeting(meetingId, { status: 'review' });
-
-      // Patch in speaker labels (and clear the pending state) once diarization finishes.
-      void diarizationPromise.then((turns) => finishDiarization(meetingId, turns));
+      // The transcript is saved with diarizationStatus 'pending'; patch in speaker
+      // labels (and clear the pending state) once diarization finishes.
+      void (stopped.diarization ?? startDiarization(meetingId, stopped.blob))
+        .then((turns) => finishDiarization(meetingId, turns, resumedAt));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Noget gik galt under transskription');
       setIsUploading(false);
-      setBatchProgress(null);
-      return;
+      return 'failed';
+    } finally {
+      settlingRef.current = false;
     }
 
-    // Release batch memory before navigating.
-    vadBatchStateRef.current = newVadBatchState();
-    liveBatchesRef.current = [];
-
-    // Now that a transcript exists, archive the audio for playback during review.
-    try {
-      await saveAudio(meetingId, blob, mimeType);
-      await updateMeeting(meetingId, { audioSizeBytes: blob.size, audioDurationSeconds: durationSeconds });
-    } catch (err) {
-      // The transcript is already saved; only the audio archive failed (e.g. quota
-      // exceeded or private-browsing). Warn so the user knows playback may not work,
-      // but the review is still available via the transcript.
-      console.error('[archive] save failed:', err);
+    if (stopped.archiveFailed) {
+      // The transcript is saved; only the audio archive failed (e.g. quota exceeded
+      // or private browsing). Warn so the user knows playback may not work, but the
+      // review is still available via the transcript.
       setError('Transskriptionen er gemt, men lydfilen kunne ikke gemmes lokalt (muligvis fuld lageropbevaring). Gennemgang er stadig tilgængelig.');
       setIsUploading(false);
-      return;
+      return 'saved-without-audio';
     }
+    return 'saved';
+  }
+
+  function openReview() {
+    // The navigation that stopped the recording may still be loading its page when
+    // the queue drains; the review must not take its place.
+    if (leavingRef.current) return;
     onRecordingComplete?.();
     router.push(`/meeting/${meetingId}/review`);
   }
 
+  useEffect(() => {
+    if (!waitingForQueue || queueState.waiting > 0) return;
+    if (!stoppedRef.current) {
+      void finishWithoutAudio();
+      return;
+    }
+    void settleStoppedRecording().then((outcome) => {
+      if (outcome === 'saved') openReview();
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingForQueue, queueState.waiting]);
+
+  const recordingNow = recordingState === 'recording' || recordingState === 'paused';
+
+  // The app's own navigation (the top bar) pauses the recording through this guard
+  // and waits, briefly, for its batches to be stored before it leaves. A tab close,
+  // reload or Back across documents is not asked about (see leave-guard.ts); what the
+  // checkpoints stored is then reopened as a paused recording too.
+  useEffect(() => {
+    setLeaveGuard(recordingNow ? async () => {
+      recordLeave(meetingId, leaveRecording());
+      await leftAudio(meetingId);
+    } : null);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recordingNow]);
+
+  // Back online, the next caption is sent at once rather than at the next probe.
+  useEffect(() => {
+    if (online && captionsPausedRef.current) pauseCaptions(false);
+  }, [online]);
+
+  // Each transcribed batch fills the caption gaps it covers, and shows that
+  // transcription answers again.
+  useEffect(() => queue.onTranscribed(({ intervals, segments }) => {
+    const span = spanOf(intervals, segments);
+    if (span) setTranscribedSpans((spans) => [...spans, span]);
+    if (captionsPausedRef.current) pauseCaptions(false);
+  }), [queue]);
+
+  // A hidden tab may be closed or discarded without warning; store the open batch first.
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && mediaRecorderRef.current?.state === 'recording') {
+        checkpointOpenBatch();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function confirmOverwrite() {
     setIsOverwriting(true);
+    // The old recording must not be played back, or diarized, as the new one.
+    await deleteAudio(meetingId);
     await updateMeeting(meetingId, {
       status: 'recording',
       audioDeleted: false,
@@ -1194,49 +1629,64 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       mediaRecorderRef.current.stop();
       mediaRecorderRef.current.stream.getTracks().forEach((t) => t.stop());
     }
+    // A batch write still in progress would otherwise put rows back after the delete.
+    await batchWritesRef.current;
     await deleteMeeting(meetingId);
     router.push('/dashboard');
   }
 
   useEffect(() => {
+    const onPageHide = () => { pageHidingRef.current = true; };
+    // Back from the browser's page cache: the page is in use again.
+    const onPageShow = () => { pageHidingRef.current = false; };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
-      recordingActiveRef.current = false;
-      clearIntervals();
-      vadRef.current?.destroy();
-      vadRef.current = null;
-      pcmWorkletNodeRef.current?.disconnect();
-      pcmWorkletNodeRef.current = null;
-      audioContextRef.current?.close();
-      audioContextRef.current = null;
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
-      }
-      mediaRecorderRef.current?.stream.getTracks().forEach((t) => t.stop());
-      mediaRecorderRef.current = null;
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Remove an abandoned empty recording so it doesn't clutter the Arkiv: if the
-  // user leaves while the meeting is still an in-progress recording that produced
-  // nothing — no transcript and no saved audio — delete it on unmount. A real
-  // stop (stopAndSave) writes a transcript and flips the status to 'review' before
-  // navigating, and a failed stop still keeps its saved audio, so neither is
-  // matched here. The async read also doubles as a StrictMode guard: dev's
-  // mount→cleanup→mount remounts before the read resolves, so instanceMountedRef
-  // is true again and we skip.
+  // Leaving mid-recording other than through the guard above pauses the recording the
+  // same way: the browser's back button or a meeting tab (an unmount inside the app,
+  // which keeps the session's audio), or a page that goes away (a closed tab: it
+  // unmounts nothing, but tests and a dying page may). A recording that left nothing
+  // behind — no transcript, no saved audio and no ledger rows — is deleted, so it
+  // doesn't clutter the Arkiv. The async read also doubles as a StrictMode guard:
+  // dev's mount→cleanup→mount remounts before the read resolves, so
+  // instanceMountedRef is true again and we skip.
   const instanceMountedRef = useRef(false);
   useEffect(() => {
     instanceMountedRef.current = true;
     return () => {
       instanceMountedRef.current = false;
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        const leaving = leaveRecording();
+        if (pageHidingRef.current) {
+          void leaving.catch((err: unknown) => {
+            console.error('[RecordingScreen] pausing the recording as the page goes failed:', err);
+          });
+        } else {
+          recordLeave(meetingId, leaving);
+        }
+      }
+      setLeaveGuard(null);
+      releaseMicrophone();
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      recorder?.stream.getTracks().forEach((t) => t.stop());
+      mediaRecorderRef.current = null;
+
       void (async () => {
-        const [m, t, a] = await Promise.all([
-          getMeeting(meetingId), getTranscript(meetingId), getAudio(meetingId),
+        await leftAudio(meetingId);
+        await batchWritesRef.current;
+        const [m, t, a, ledger] = await Promise.all([
+          getMeeting(meetingId), getTranscript(meetingId), getAudio(meetingId), getRecordingSummary(meetingId),
         ]);
         if (instanceMountedRef.current) return; // remounted (StrictMode) — not a real unmount
-        if (m && m.status === 'recording' && !t && !a) {
-          await deleteMeeting(meetingId).catch((err) => {
+        if (m && m.status === 'recording' && !t && !a && !ledger) {
+          forgetLeave(meetingId);
+          await deleteMeeting(meetingId, { trigger: 'auto_empty' }).catch((err) => {
             console.error('[RecordingScreen] abandoned-meeting cleanup failed:', err);
           });
         }
@@ -1251,7 +1701,49 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const seconds = elapsed % 60;
   const elapsedFormatted = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
 
-  const showLivePanel = recordingState === 'recording' || recordingState === 'paused' || liveSegments.length > 0;
+  const cancelDialog = (
+    <Dialog open={showCancelDialog} onOpenChange={setShowCancelDialog}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Annullér optagelse?</DialogTitle>
+          <DialogDescription>
+            Optagelsen og mødet slettes permanent. Denne handling kan ikke fortrydes.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => setShowCancelDialog(false)}>Tilbage</Button>
+          <Button variant="destructive" onClick={cancelRecording}>Slet og annullér</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+
+  // ── Interrupted (reopened after leaving mid-recording) ───────────────────────
+  // Stays until a session has started, so a failed resume shows its error here.
+  if (interrupted && recordingState === 'idle') {
+    return (
+      <div style={{ minHeight: 'calc(100vh - 56px - 47px)', padding: isMobile ? '24px 20px 24px' : '32px 48px 24px' }}>
+        <InterruptedRecordingPanel
+          savedSeconds={interrupted.summary.timelineEnd}
+          deadline={interrupted.deadline}
+          resumeBlocked={interrupted.resumeBlocked}
+          keepsAudio={interrupted.keepsAudio}
+          onResume={() => void resumeInterrupted(interrupted.summary)}
+          onFinish={() => void finishLeftRecording()}
+        />
+        {error && (
+          <div style={{
+            marginTop: 16, padding: '12px 16px', borderRadius: 'var(--radius)',
+            background: 'var(--kill-wash)', borderLeft: '3px solid var(--kill)',
+            fontSize: 13.5, color: 'var(--kill)',
+          }}>
+            {error}
+          </div>
+        )}
+        {cancelDialog}
+      </div>
+    );
+  }
 
   // ── Completed state (navigated back after recording) ─────────────────────────
   if (existingRecording && recordingState === 'idle') {
@@ -1324,6 +1816,19 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     const m = Math.floor(s / 60), sec = Math.floor(s % 60);
     return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
   };
+  // The live text, with each caption gap filled from the batch text so far and marked
+  // where speech is still waiting for it.
+  const filledGaps = fillGaps(captionGaps, transcribedSpans);
+  const liveRows = [
+    ...liveSegments.map((seg) => ({ kind: 'text' as const, at: seg.start, key: `live-${seg.start}`, seg })),
+    ...filledGaps.flatMap(({ segments }) => segments.map((s) => ({
+      kind: 'text' as const, at: s.start, key: `filled-${s.start}`,
+      seg: { ...s, speaker: '—', preRevealedWords: 0, waveElapsedAtCommitMs: Number.MAX_SAFE_INTEGER, waveIntervalMs: LIVE_WAVE_INTERVAL_MS },
+    }))),
+    ...filledGaps.flatMap(({ gap, missingFrom }) => missingFrom === null ? [] : [
+      { kind: 'gap' as const, at: missingFrom, key: `gap-${gap.from}`, from: missingFrom, to: gap.to },
+    ]),
+  ].sort((a, b) => a.at - b.at);
 
   return (
     <div style={{ height: isMobile ? 'auto' : 'calc(100vh - 56px - 47px)', minHeight: isMobile ? 'calc(100vh - 56px - 47px)' : undefined, padding: isMobile ? '24px 20px 40px' : '32px 48px 64px', display: 'flex', flexDirection: 'column' }}>
@@ -1382,8 +1887,32 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         </div>
       )}
 
+      {/* Offline — recording continues, live captions wait for the connection */}
+      {!online && (recordingState === 'recording' || recordingState === 'paused') && (
+        <div role="status" style={{
+          marginTop: 16, padding: '10px 14px', borderRadius: 'var(--radius)',
+          borderLeft: '3px solid var(--accent)',
+          background: 'var(--accent-wash)',
+          fontSize: 13.5, color: 'var(--ink-2)',
+        }}>
+          Ingen forbindelse til serveren. Optagelsen fortsætter. Live-teksten kommer tilbage, når forbindelsen er genoprettet, og alt det optagne bliver transskriberet.
+        </div>
+      )}
+
+      {/* Captions paused after a failed one — recording and the batches carry on */}
+      {captionsPaused && online && (recordingState === 'recording' || recordingState === 'paused') && (
+        <div role="status" style={{
+          marginTop: 16, padding: '10px 14px', borderRadius: 'var(--radius)',
+          borderLeft: '3px solid var(--accent)',
+          background: 'var(--accent-wash)',
+          fontSize: 13.5, color: 'var(--ink-2)',
+        }}>
+          Live-teksten holder pause, fordi transskriptionen ikke svarer. Optagelsen fortsætter, og den manglende tekst bliver udfyldt, når transskriptionen svarer igen.
+        </div>
+      )}
+
       {/* Live captions unavailable — recording still works */}
-      {liveCaptionsUnavailable && (recordingState === 'recording' || recordingState === 'paused') && (
+      {liveCaptionsUnavailable && online && (recordingState === 'recording' || recordingState === 'paused') && (
         <div style={{
           marginTop: 16, padding: '10px 14px', borderRadius: 'var(--radius)',
           borderLeft: '3px solid var(--accent)',
@@ -1444,7 +1973,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             maskImage: 'linear-gradient(to bottom, black 82%, transparent 100%)',
             WebkitMaskImage: 'linear-gradient(to bottom, black 82%, transparent 100%)',
           }}>
-            {liveSegments.length === 0 && !interimText ? (
+            {liveRows.length === 0 && !interimText ? (
               <div style={{
                 padding: '20px 18px', fontFamily: 'var(--mono)', fontSize: 12.5,
                 color: 'var(--muted)', fontStyle: 'italic',
@@ -1453,9 +1982,26 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
               </div>
             ) : (
               <>
-                {liveSegments.map((seg) => {
+                {liveRows.map((row) => {
+                  if (row.kind === 'gap') {
+                    const { from, to } = row;
+                    return (
+                      <div key={row.key} style={{
+                        display: 'grid', gridTemplateColumns: isMobile ? '44px 1fr 14px' : '60px 1fr 20px',
+                        gap: 12, padding: '5px 18px',
+                        fontFamily: 'var(--mono)', fontSize: 12.5, lineHeight: 1.65,
+                      }}>
+                        <span style={{ color: 'var(--muted)' }}>{fmtSec(from)}</span>
+                        <span style={{ color: 'var(--muted)', fontStyle: 'italic' }}>
+                          {`Live-teksten mangler fra ${fmtSec(from)} til ${fmtSec(to)}. Den udfyldes, når lyden er transskriberet, og kommer med i den endelige transskription.`}
+                        </span>
+                        <span />
+                      </div>
+                    );
+                  }
+                  const seg = row.seg;
                   return (
-                    <div key={seg.start} style={{
+                    <div key={row.key} style={{
                       display: 'grid', gridTemplateColumns: isMobile ? '44px 1fr 14px' : '60px 1fr 20px',
                       gap: 12, padding: '5px 18px',
                       fontFamily: 'var(--mono)', fontSize: 12.5, lineHeight: 1.65,
@@ -1625,7 +2171,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
             </button>
             <OnboardingHint stepId="recording.start-button">
               <button
-                onClick={startRecording}
+                onClick={() => startRecording()}
                 style={{
                   width: 56, height: 56, borderRadius: 999,
                   background: 'var(--ink)', border: 'none', cursor: 'pointer',
@@ -1707,56 +2253,20 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           </>
         )}
 
-        {(recordingState === 'stopped' || isUploading) && (() => {
-          const pct = batchProgress && batchProgress.totalSeconds > 0
-            ? Math.min(100, Math.round(batchProgress.completedSeconds / batchProgress.totalSeconds * 100))
-            : 0;
-          return (
-            <div style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--muted)', width: '100%' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 7 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                  <span style={{
-                    display: 'inline-block', width: 11, height: 11, borderRadius: 999, flexShrink: 0,
-                    border: '2px solid var(--accent)', borderTopColor: 'transparent',
-                    animation: 'spin 0.8s linear infinite',
-                  }} />
-                  <span>
-                    {batchProgress && batchProgress.total > 0
-                      ? `transskriberer ${batchProgress.completed} / ${batchProgress.total} segmenter…`
-                      : 'transskriberer og gemmer…'}
-                  </span>
-                </div>
-                {batchProgress && batchProgress.total > 0 && (
-                  <span style={{ color: 'var(--accent)', fontWeight: 500 }}>{pct}%</span>
-                )}
-              </div>
-              <div style={{ height: 3, borderRadius: 999, background: 'var(--line)', overflow: 'hidden' }}>
-                <div style={{
-                  height: '100%', borderRadius: 999, background: 'var(--accent)',
-                  width: `${pct}%`,
-                  transition: 'width 0.5s ease-out',
-                }} />
-              </div>
-            </div>
-          );
-        })()}
+        {isUploading && (
+          <WaitingForTranscriptionPanel
+            total={nextSeqRef.current}
+            waiting={queueState.waiting}
+            online={online}
+            authRequired={queueState.authRequired}
+            persistFailed={queueState.persistFailed}
+            onRetry={() => void queue.adoptPersisted()}
+          />
+        )}
       </div>
 
       {/* Dialogs */}
-      <Dialog open={showCancelDialog} onOpenChange={setShowCancelDialog}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Annullér optagelse?</DialogTitle>
-            <DialogDescription>
-              Optagelsen og mødet slettes permanent. Denne handling kan ikke fortrydes.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="secondary" onClick={() => setShowCancelDialog(false)}>Tilbage</Button>
-            <Button variant="destructive" onClick={cancelRecording}>Slet og annullér</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {cancelDialog}
 
       <Dialog open={showOverwriteDialog} onOpenChange={setShowOverwriteDialog}>
         <DialogContent>

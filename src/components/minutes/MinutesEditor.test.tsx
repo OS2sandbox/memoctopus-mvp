@@ -2,7 +2,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { MinutesEditor } from './MinutesEditor';
 import { renderWithOnboarding } from '@/test/onboarding';
 import type { MinutesContent } from '@/types';
@@ -99,6 +98,7 @@ function defaultProps(
     version: 1,
     activeVersionId: 'v1',
     versions: [v1],
+    onExport: () => {},
     ...overrides,
   };
 }
@@ -758,6 +758,30 @@ describe('MinutesEditor — version dropdown and version restore', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Eksportér
+// ---------------------------------------------------------------------------
+describe('MinutesEditor — Eksportér', () => {
+  // The button used to set window.location.href, a full page load that dropped
+  // the in-memory state and raced the unmount save against the export page's read.
+  it('saves pending edits, then hands over to the export tab without a page load', async () => {
+    const hrefBefore = window.location.href;
+    const onExport = vi.fn(() => {
+      expect(mockSaveMinutes).toHaveBeenCalledWith(
+        MEETING_ID,
+        expect.objectContaining({ body: 'Ny tekst' }),
+      );
+    });
+    render(<MinutesEditor {...defaultProps({ onExport })} />);
+    fireEvent.change(screen.getByTestId('rich-editor'), { target: { value: 'Ny tekst' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Eksportér' }));
+
+    await waitFor(() => expect(onExport).toHaveBeenCalledTimes(1));
+    expect(window.location.href).toBe(hrefBefore);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Flush on visibility change / page hide
 // ---------------------------------------------------------------------------
 describe('MinutesEditor — flush on page hide', () => {
@@ -807,5 +831,36 @@ describe('MinutesEditor — flush on page hide', () => {
         expect.objectContaining({ body: 'Pagehide body' }),
       ),
     );
+  });
+});
+
+describe('MinutesEditor — template provenance', () => {
+  afterEach(() => cleanup());
+
+  it('shows "Skabelon: <navn> (central, v3)" for a central template', () => {
+    render(
+      <MinutesEditor
+        {...defaultProps({ templateRef: { source: 'central', id: 'c-1', version: 3, name: 'Bestyrelsesmøde' } })}
+      />,
+    );
+    expect(screen.getByTestId('template-provenance')).toHaveTextContent('Skabelon: Bestyrelsesmøde (central, v3)');
+  });
+
+  it('falls back to the version alone when the name is unknown', () => {
+    render(<MinutesEditor {...defaultProps({ templateRef: { source: 'central', id: 'c-1', version: 3 } })} />);
+    expect(screen.getByTestId('template-provenance')).toHaveTextContent('Skabelon: central, v3');
+  });
+
+  it('shows nothing for personal, none or missing provenance', () => {
+    // Separate renders (not rerender): rerender would drop the OnboardingProvider that render() adds.
+    for (const templateRef of [
+      undefined,
+      { source: 'personal' as const, id: 'p', version: null },
+      { source: 'none' as const, id: null, version: null },
+    ]) {
+      const { unmount } = render(<MinutesEditor {...defaultProps(templateRef ? { templateRef } : undefined)} />);
+      expect(screen.queryByTestId('template-provenance')).not.toBeInTheDocument();
+      unmount();
+    }
   });
 });

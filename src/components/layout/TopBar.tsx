@@ -4,12 +4,18 @@ import React, { useMemo, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { DeleteAudioDialog } from '@/components/meeting/DeleteAudioDialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 import { useIsMobile } from '@/lib/use-is-mobile';
-import { signOut, useSession } from '@/lib/auth-client';
+import { useSession } from '@/lib/auth-client';
+import { signOutAfterFlush } from '@/lib/sign-out';
 import { clearPendingUploads } from '@/lib/pending-upload';
 import { useReviewAudio } from '@/lib/review-audio-context';
+import { useLeaveGuard, pauseBeforeLeaving } from '@/lib/recording/leave-guard';
 import { useOnboarding } from '@/lib/onboarding/context';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
+import { useMe } from '@/lib/hooks/use-me';
+import { visibleSectionsForMe } from '@/lib/authz/me';
 
 export function TopBar() {
   const pathname = usePathname();
@@ -19,12 +25,23 @@ export function TopBar() {
   const [pendingHref, setPendingHref] = useState<string | null>(null);
   const { data: session } = useSession();
   const { hasAudio } = useReviewAudio();
+  const recording = useLeaveGuard();
+  const [leaveHref, setLeaveHref] = useState<string | null>(null);
+  // The recording is being paused before leaving; the dialog stays until it is stored.
+  const [stoppingToLeave, setStoppingToLeave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const { openWelcome } = useOnboarding();
+
+  // Advisory: the link is only a shortcut. /admin is gated server-side, and
+  // while /api/me is loading (or failed) `me` is null, so ordinary users never
+  // see the link flash.
+  const { data: me } = useMe();
+  const showAdmin = me !== null && visibleSectionsForMe(me).length > 0;
 
   const nav = [
     { href: '/dashboard', label: 'Optag', exact: true },
     { href: '/arkiv', label: 'Arkiv' },
+    ...(showAdmin ? [{ href: '/admin', label: 'Administration', exact: false }] : []),
   ];
 
   const reviewMeetingId = useMemo(
@@ -43,8 +60,28 @@ export function TopBar() {
     });
   }
 
+  // Navigates only once the recording is paused and what it recorded is stored, so it
+  // can be continued or finished when the meeting is opened again.
+  async function stopAndLeave() {
+    if (!leaveHref) return;
+    setStoppingToLeave(true);
+    try {
+      await pauseBeforeLeaving();
+      navigate(leaveHref);
+    } catch (err) {
+      console.error('[TopBar] pausing the recording before leaving failed, staying on it:', err);
+    } finally {
+      setStoppingToLeave(false);
+      setLeaveHref(null);
+    }
+  }
+
   function handleNavClick(e: React.MouseEvent, href: string) {
     e.preventDefault();
+    if (recording) {
+      setLeaveHref(href);
+      return;
+    }
     if (reviewMeetingId && hasAudio) {
       setPendingHref(href);
       setShowConfirm(true);
@@ -68,6 +105,23 @@ export function TopBar() {
           onDeleted={() => navigate(pendingHref ?? '/dashboard')}
         />
       )}
+
+      <Dialog open={leaveHref !== null} onOpenChange={(open) => { if (!open && !stoppingToLeave) setLeaveHref(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Forlad optagelsen?</DialogTitle>
+            <DialogDescription>
+              Optagelsen sættes på pause og gemmes, før du forlader siden. Når du åbner mødet igen, kan du fortsætte optagelsen eller gå til gennemgang.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="secondary" disabled={stoppingToLeave} onClick={() => setLeaveHref(null)}>Bliv</Button>
+            <Button disabled={stoppingToLeave} onClick={() => void stopAndLeave()}>
+              {stoppingToLeave ? 'Sætter optagelsen på pause…' : 'Forlad og sæt på pause'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <header style={{
         position: 'sticky', top: 0, zIndex: 40,
@@ -168,12 +222,7 @@ export function TopBar() {
                 // Drop any in-memory upload picked by this user before the next one
                 // signs in (these module singletons survive an SPA sign-out).
                 clearPendingUploads();
-                signOut()
-                  .then(() => router.push('/'))
-                  .catch((err) => {
-                    console.error('signOut failed', err);
-                    router.push('/');
-                  });
+                void signOutAfterFlush().then(() => router.push('/'));
               }}
               style={{
                 fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--muted)',
