@@ -178,9 +178,18 @@ meeting opened by URL or reloaded), so a closed tab, a reload or such a Back lea
 recording paused from what the checkpoints stored. The open
 checkpoint also holds the utterance in progress, so a reload loses seconds, not a run
 of speech. A leave inside the app keeps the session's audio in memory for the tab's
-lifetime (`left-recordings.ts`), so "gå til gennemgang →" stores and diarizes it as the
+lifetime, at most the 24 hours below (`left-recordings.ts`), so "gå til gennemgang →" stores and diarizes it as the
 stop button would; a closed tab's audio is gone. A resumed meeting keeps no playback
 audio and diarizes only its last session.
+A paused recording can be continued for 24 hours from the recorder's last ledger write
+(`lastRecordedAt`; `PAUSED_RECORDING_TTL_MS`, defined beside `PENDING_AUDIO_TTL_MS` and
+equal to it; in development `localStorage['os2taletiltekst.pausedRecordingTtlMs']` can
+shorten it). After that it is finished without audio (`paused-expiry.ts`): its waiting
+audio is deleted unsent, its held audio dropped, the text it has becomes the transcript
+and `meeting.recording_stop` is reported with `trigger: auto_expired`. The browser does
+this, when the meeting is opened, when its paused screen reaches the deadline, and in
+RecordingRecovery's runs; the server cannot, since it holds nothing of an in-person
+meeting. A recording live in this tab (`setRecordingLive`) is never expired.
 
 **Notes** (`src/lib/storage/notes.ts`, `src/components/note/`, `/note/[id]`): personal
 dictation, started from the dashboard (shortcut N). A note is a `StoredMeeting` with

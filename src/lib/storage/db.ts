@@ -118,7 +118,12 @@ export interface StoredRecordingBatch {
   segments: TranscriptSegment[] | null;
   attempts: number;
   createdAt: string;
+  // Any write, sending and transcription included.
   updatedAt: string;
+  // The recorder's own last write (a checkpoint, the seal, how far it reached): a
+  // recording still going writes one every few seconds, so the newest of these is
+  // when a left recording was paused. Rows written before it existed have none.
+  lastRecordedAt?: string;
 }
 
 // The only place untranscribed audio rests, for at most PENDING_AUDIO_TTL_MS.

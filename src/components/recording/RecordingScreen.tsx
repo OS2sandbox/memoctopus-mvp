@@ -36,6 +36,9 @@ import {
 } from '@/lib/audio/vad-batch';
 import { getBatchQueue } from '@/lib/recording/batch-queue';
 import { recordLeave, leftAudio, forgetLeave, type LeftAudio } from '@/lib/recording/left-recordings';
+import {
+  expirePausedRecording, isPausedRecordingExpired, pausedDeadline, setRecordingLive,
+} from '@/lib/recording/paused-expiry';
 import { getMinutes } from '@/lib/storage/minutes';
 import { connectivity, useConnectivity } from '@/lib/recording/connectivity';
 import { addMissedSlice, fillGaps, spanOf, type CaptionGap, type TimeRange, type TranscribedSpan } from '@/lib/recording/caption-gaps';
@@ -221,6 +224,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     resumeBlocked: ResumeBlocked;
     // Left inside this tab as a first session: going to Gennemgang keeps its audio.
     keepsAudio: boolean;
+    // After this (ms), it can no longer be continued and is finished without audio.
+    deadline: number;
   } | null>(null);
   // True when the transcription server keeps answering with no text — the batch
   // transcript still works, but the live interim captions won't show. A lost
@@ -945,6 +950,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       };
 
       recorder.start(1000);
+      setRecordingLive(meetingId, true);
       // A resumed recording goes on from where the interrupted one reached, so its
       // timestamps continue the meeting's timeline, as they do after a pause.
       const resumedAt = resume?.timelineEnd ?? 0;
@@ -1064,7 +1070,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       const left = await leftAudio(meetingId, { waitMs: PAUSE_WAIT_MS });
       const [meeting, summary] = await Promise.all([getMeeting(meetingId), getRecordingSummary(meetingId)]);
       if (summary) nextSeqRef.current = summary.nextSeq;
-      if (summary && meeting?.status === 'recording') {
+      if (summary && meeting?.status === 'recording' && isPausedRecordingExpired(summary.pausedAt)) {
+        await expireAndOpen();
+      } else if (summary && meeting?.status === 'recording') {
         // A re-recording of a meeting that already has a referat is only finished:
         // continuing it would append to a recording the referat no longer matches.
         const minutes = await getMinutes(meetingId);
@@ -1072,6 +1080,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
           summary,
           resumeBlocked: minutes ? 'minutes' : meeting.audioDeleted ? 'audio_deleted' : null,
           keepsAudio: left !== null && left.resumedAt === undefined,
+          deadline: pausedDeadline(summary.pausedAt),
         });
       } else if (summary && meeting?.status === 'processing') await finishWithoutAudio();
       else if (isActiveRecording) router.replace('/dashboard');
@@ -1082,11 +1091,41 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // A paused recording past its time limit: finished without audio, then opened like
+  // any finished meeting.
+  async function expireAndOpen() {
+    await expirePausedRecording(meetingId);
+    await finishWithoutAudio();
+  }
+
+  // The paused screen does not outlive the time limit when left open.
+  useEffect(() => {
+    if (!interrupted) return;
+    const timer = setTimeout(() => {
+      if (choosingRef.current) return;
+      choosingRef.current = true;
+      void expireAndOpen().finally(() => { choosingRef.current = false; });
+    }, Math.max(0, interrupted.deadline - Date.now()));
+    return () => clearTimeout(timer);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interrupted]);
+
   // Continues an interrupted recording as a new session: batches the interruption
   // left untranscribed are sent again, and the earlier text is shown (see below).
   async function resumeInterrupted(summary: RecordingSummary) {
     if (choosingRef.current) return;
     choosingRef.current = true;
+    // Another tab, or a recovery run, may have finished it since the screen opened.
+    const current = await getRecordingSummary(meetingId).catch(() => null);
+    if ((await getMeeting(meetingId))?.status !== 'recording' || !current || isPausedRecordingExpired(current.pausedAt)) {
+      try {
+        if (current) await expirePausedRecording(meetingId);
+        await finishWithoutAudio();
+      } finally {
+        choosingRef.current = false;
+      }
+      return;
+    }
     // A resumed recording keeps no playback audio, so the earlier session's is dropped.
     forgetLeave(meetingId);
     try {
@@ -1317,6 +1356,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // Everything that listens stops: the VAD, the PCM worklet, the audio context and
   // the timers. The recorder itself is stopped by the caller.
   function releaseMicrophone() {
+    setRecordingLive(meetingId, false);
     recordingActiveRef.current = false;
     clearIntervals();
     vadRef.current?.destroy();
@@ -1685,6 +1725,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       <div style={{ minHeight: 'calc(100vh - 56px - 47px)', padding: isMobile ? '24px 20px 24px' : '32px 48px 24px' }}>
         <InterruptedRecordingPanel
           savedSeconds={interrupted.summary.timelineEnd}
+          deadline={interrupted.deadline}
           resumeBlocked={interrupted.resumeBlocked}
           keepsAudio={interrupted.keepsAudio}
           onResume={() => void resumeInterrupted(interrupted.summary)}

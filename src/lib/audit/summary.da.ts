@@ -62,12 +62,13 @@ const LOGIN_FAILED_REASON: Record<string, string> = {
   rate_limited: 'for mange forsøg',
 };
 
-// Deletes the app made on its own say so; a user delete or a missing trigger reads as the person's own.
+// What the app did on its own say so; a user delete or a missing trigger reads as the person's own.
 const AUTO_TRIGGER_TEXT: Record<string, string> = {
   auto_generate: ' (automatisk efter referatet blev genereret)',
   auto_leave: ' (automatisk, da siden blev forladt)',
   auto_pagehide: ' (automatisk, da fanen blev lukket)',
   auto_empty: ' (automatisk, fordi optagelsen var tom)',
+  auto_expired: ' (automatisk, fordi den havde været sat på pause for længe)',
 };
 const autoText = (d: Record<string, unknown>) => AUTO_TRIGGER_TEXT[String(d.trigger)] ?? '';
 
@@ -198,7 +199,7 @@ const SENTENCES: Record<EventType, (c: Ctx) => string> = {
   'meeting.recording_start': (c) => `${c.actor} startede en optagelse`,
   'meeting.recording_pause': (c) => `${c.actor} satte en optagelse på pause`,
   'meeting.recording_resume': (c) => `${c.actor} genoptog en optagelse`,
-  'meeting.recording_stop': (c) => `${c.actor} stoppede en optagelse`,
+  'meeting.recording_stop': (c) => `${c.actor} stoppede en optagelse${autoText(c.details)}`,
   'meeting.minutes_save': (c) => `${c.actor} redigerede et referat`,
   'meeting.transcript_edit': (c) => `${c.actor} redigerede en transskription`,
   'meeting.metadata_edit': (c) => {

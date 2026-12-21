@@ -46,11 +46,15 @@ const mockUpdateMeeting = vi.fn();
 const mockDeleteMeeting = vi.fn();
 const mockCreateNote = vi.fn();
 const mockListRecordingIds = vi.fn();
+const mockPausedAt = new Map<string, number>();
 const mockGetMeeting = vi.fn();
 
 vi.mock('@/lib/storage', () => ({
   getAllMeetings: (...args: unknown[]) => mockGetAllMeetings(...args),
   listMeetingIdsWithRecordingState: (...args: unknown[]) => mockListRecordingIds(...args),
+  // Ledgers as ids, each paused just now unless a test sets mockPausedAt.
+  listRecordingLedgers: async (...args: unknown[]) =>
+    new Map(((await mockListRecordingIds(...args)) as string[]).map((id) => [id, mockPausedAt.get(id) ?? Date.now()])),
   getMeeting: (...args: unknown[]) => mockGetMeeting(...args),
   createMeeting: (...args: unknown[]) => mockCreateMeeting(...args),
   updateMeeting: (...args: unknown[]) => mockUpdateMeeting(...args),

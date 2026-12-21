@@ -27,7 +27,8 @@ export const meetingEvents = {
   'meeting.recording_start': defineEvent({ ...base, details: noDetails() }),
   'meeting.recording_pause': defineEvent({ ...base, details: noDetails() }),
   'meeting.recording_resume': defineEvent({ ...base, details: noDetails() }),
-  'meeting.recording_stop': defineEvent({ ...base, details: noDetails() }),
+  // `auto_expired`: a paused recording finished by the app at its time limit.
+  'meeting.recording_stop': defineEvent({ ...base, details: z.object({ trigger: z.enum(['auto_expired']).optional() }).strict() }),
 
   // Edits are coalesced in the browser (one event per window).
   'meeting.minutes_save': defineEvent({ ...base, details: noDetails() }),

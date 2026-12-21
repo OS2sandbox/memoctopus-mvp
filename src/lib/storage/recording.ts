@@ -11,6 +11,23 @@ import { formatDuration } from '@/lib/utils';
 // How long untranscribed audio may rest in the browser before it is given up.
 export const PENDING_AUDIO_TTL_MS = 24 * 60 * 60 * 1000;
 
+// How long a left (paused) recording can be continued; after that it is finished
+// without audio (src/lib/recording/paused-expiry.ts). The same limit as the pending
+// audio's, so no audio of a paused recording outlives it.
+export const PAUSED_RECORDING_TTL_MS = PENDING_AUDIO_TTL_MS;
+
+// Development only: localStorage[PAUSED_TTL_OVERRIDE_KEY] = milliseconds shortens the
+// limit, so expiry can be tried without waiting a day. Ignored in a production build.
+export const PAUSED_TTL_OVERRIDE_KEY = 'os2taletiltekst.pausedRecordingTtlMs';
+
+export function pausedRecordingTtlMs(): number {
+  if (process.env.NODE_ENV !== 'production' && typeof localStorage !== 'undefined') {
+    const override = Number(localStorage.getItem(PAUSED_TTL_OVERRIDE_KEY));
+    if (Number.isFinite(override) && override > 0) return Math.min(override, PAUSED_RECORDING_TTL_MS);
+  }
+  return PAUSED_RECORDING_TTL_MS;
+}
+
 type BatchKey = [string, number];
 
 // Writes a batch row: an `open` checkpoint (rewritten as the batch fills) or the
@@ -36,6 +53,7 @@ export async function putBatch(
     attempts: existing?.attempts ?? 0,
     createdAt,
     updatedAt: now.toISOString(),
+    lastRecordedAt: now.toISOString(),
   });
   if (wav) {
     await tx.objectStore('pendingAudio').put({
@@ -81,7 +99,8 @@ export async function markRecordedUntil(meetingId: string, seq: number, recorded
   const tx = db.transaction('recordingBatches', 'readwrite');
   const existing = await tx.store.get([meetingId, seq]);
   if (existing && recordedUntil > (existing.recordedUntil ?? 0)) {
-    await tx.store.put({ ...existing, recordedUntil, updatedAt: new Date().toISOString() });
+    const now = new Date().toISOString();
+    await tx.store.put({ ...existing, recordedUntil, updatedAt: now, lastRecordedAt: now });
   }
   await tx.done;
 }
@@ -114,10 +133,14 @@ export async function getRecordingSummary(meetingId: string): Promise<{
   nextSeq: number;
   nextSession: number;
   timelineEnd: number;
+  // When the recorder last wrote (ms since the epoch): for a left recording, when it
+  // was paused.
+  pausedAt: number;
 } | null> {
   const rows = await listBatches(meetingId);
   if (rows.length === 0) return null;
   return {
+    pausedAt: lastRecordedAt(rows),
     nextSeq: Math.max(...rows.map((r) => r.seq)) + 1,
     nextSession: Math.max(...rows.map((r) => r.session)) + 1,
     timelineEnd: Math.max(0, ...rows.flatMap((r) => [
@@ -125,6 +148,39 @@ export async function getRecordingSummary(meetingId: string): Promise<{
       ...(r.recordedUntil === undefined ? [] : [r.recordedUntil]),
     ])),
   };
+}
+
+function lastRecordedAt(rows: StoredRecordingBatch[]): number {
+  return Math.max(...rows.map((r) => Date.parse(r.lastRecordedAt ?? r.createdAt)));
+}
+
+/** Every meeting with ledger rows, with when its recorder last wrote (ms). */
+export async function listRecordingLedgers(): Promise<Map<string, number>> {
+  const db = await getDB();
+  const byMeeting = new Map<string, StoredRecordingBatch[]>();
+  for (const row of await db.getAll('recordingBatches')) {
+    byMeeting.set(row.meetingId, [...(byMeeting.get(row.meetingId) ?? []), row]);
+  }
+  return new Map([...byMeeting].map(([id, rows]) => [id, lastRecordedAt(rows)]));
+}
+
+// Gives up a paused recording's audio at its time limit, whatever the audio's own
+// expiry: every batch without text becomes `lost` (a marker line in the transcript),
+// and all of the meeting's waiting audio is deleted.
+export async function dropRecordingAudio(meetingId: string): Promise<void> {
+  const db = await getDB();
+  const tx = db.transaction(['recordingBatches', 'pendingAudio'], 'readwrite');
+  const now = new Date().toISOString();
+  for (const row of await tx.objectStore('recordingBatches').index('by-meeting').getAll(meetingId)) {
+    if (row.status !== 'done' && row.status !== 'lost') {
+      await tx.objectStore('recordingBatches').put({ ...row, status: 'lost', updatedAt: now });
+    }
+  }
+  const audio = tx.objectStore('pendingAudio');
+  for (const key of await audio.getAllKeys(IDBKeyRange.bound([meetingId, -Infinity], [meetingId, Infinity]))) {
+    await audio.delete(key);
+  }
+  await tx.done;
 }
 
 export async function listMeetingIdsWithRecordingState(): Promise<string[]> {

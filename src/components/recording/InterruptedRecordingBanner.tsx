@@ -2,20 +2,24 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { getMeeting, listMeetingIdsWithRecordingState, type StoredMeeting } from '@/lib/storage';
+import { getMeeting, listRecordingLedgers, type StoredMeeting } from '@/lib/storage';
+import { isPausedRecordingExpired } from '@/lib/recording/paused-expiry';
 
 // Recordings left mid-meeting (closed tab, navigation, crash). A meeting still
 // `recording` with ledger rows is one; a `processing` one with rows was stopped and
-// is finished by RecordingRecovery, so it is not listed. The link opens the meeting,
-// whose page offers to resume, finish or delete it. The Arkiv badges the same
+// is finished by RecordingRecovery, so it is not listed, and neither is one past its
+// time limit, which can no longer be continued. The link opens the meeting, whose
+// page offers to continue it or go to Gennemgang. The Arkiv badges the same
 // meetings; arkiv/page.test.tsx replays both against one set of cases.
 export function InterruptedRecordingBanner() {
   const [interrupted, setInterrupted] = useState<StoredMeeting[]>([]);
 
   useEffect(() => {
     let cancelled = false;
-    listMeetingIdsWithRecordingState()
-      .then((ids) => Promise.all(ids.map((id) => getMeeting(id))))
+    listRecordingLedgers()
+      .then((ledgers) => Promise.all([...ledgers]
+        .filter(([, pausedAt]) => !isPausedRecordingExpired(pausedAt))
+        .map(([id]) => getMeeting(id))))
       .then((rows) => {
         if (cancelled) return;
         setInterrupted(rows.filter((m): m is StoredMeeting => m?.status === 'recording'));

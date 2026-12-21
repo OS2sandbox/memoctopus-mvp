@@ -10,6 +10,8 @@ export type ResumeBlocked = 'minutes' | 'audio_deleted' | null;
 interface InterruptedRecordingPanelProps {
   // How far the meeting's timeline reached before it was left.
   savedSeconds: number;
+  // When it can no longer be continued (ms since the epoch).
+  deadline: number;
   resumeBlocked: ResumeBlocked;
   // Going to Gennemgang keeps the audio for playback (it was left inside the app).
   keepsAudio: boolean;
@@ -25,7 +27,18 @@ const BLOCKED_REASON: Record<Exclude<ResumeBlocked, null>, string> = {
 // Shown when a recording that was left mid-meeting (the back button, a meeting tab,
 // the top bar, a closed tab, a crash) is opened again, however it was left. It only
 // offers the choices; RecordingScreen carries them out.
-export function InterruptedRecordingPanel({ savedSeconds, resumeBlocked, keepsAudio, onResume, onFinish }: InterruptedRecordingPanelProps) {
+// "i dag kl. 14.32", "i morgen kl. 14.32", else "23. december kl. 14.32".
+export function formatDeadline(deadline: number, now = Date.now()): string {
+  const at = new Date(deadline);
+  const time = `kl. ${String(at.getHours()).padStart(2, '0')}.${String(at.getMinutes()).padStart(2, '0')}`;
+  const dayStart = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((dayStart(at) - dayStart(new Date(now))) / 86_400_000);
+  if (days === 0) return `i dag ${time}`;
+  if (days === 1) return `i morgen ${time}`;
+  return `${at.toLocaleDateString('da-DK', { day: 'numeric', month: 'long' })} ${time}`;
+}
+
+export function InterruptedRecordingPanel({ savedSeconds, deadline, resumeBlocked, keepsAudio, onResume, onFinish }: InterruptedRecordingPanelProps) {
   const isMobile = useIsMobile();
   const text = resumeBlocked
     ? `${BLOCKED_REASON[resumeBlocked]}${keepsAudio || resumeBlocked === 'audio_deleted' ? '' : ' Teksten er gemt, men lyden kan ikke afspilles bagefter.'}`
@@ -61,6 +74,11 @@ export function InterruptedRecordingPanel({ savedSeconds, resumeBlocked, keepsAu
       <p style={{ marginTop: 20, maxWidth: 520, fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5 }}>
         {text}
       </p>
+      {!resumeBlocked && (
+        <p style={{ marginTop: 8, maxWidth: 520, fontSize: 13.5, color: 'var(--ink-2)', lineHeight: 1.5 }}>
+          Du kan fortsætte optagelsen indtil {formatDeadline(deadline)}. Derefter afsluttes den automatisk uden lyd.
+        </p>
+      )}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 24, flexWrap: 'wrap' }}>
         {!resumeBlocked && (
           <button type="button" onClick={onResume} style={primary}>

@@ -10,13 +10,18 @@ vi.mock('next/link', () => ({
 }));
 
 const mockListRecordingIds = vi.fn();
+const mockPausedAt = new Map<string, number>();
 const mockGetMeeting = vi.fn();
 vi.mock('@/lib/storage', () => ({
   listMeetingIdsWithRecordingState: (...args: unknown[]) => mockListRecordingIds(...args),
+  // Ledgers as ids, each paused just now unless a test sets mockPausedAt.
+  listRecordingLedgers: async (...args: unknown[]) =>
+    new Map(((await mockListRecordingIds(...args)) as string[]).map((id) => [id, mockPausedAt.get(id) ?? Date.now()])),
   getMeeting: (...args: unknown[]) => mockGetMeeting(...args),
 }));
 
 import { InterruptedRecordingBanner } from './InterruptedRecordingBanner';
+import { PAUSED_RECORDING_TTL_MS } from '@/lib/storage/recording';
 
 const meetings: Record<string, { id: string; title: string; status: string }> = {
   r1: { id: 'r1', title: 'Budgetmøde', status: 'recording' },
@@ -38,6 +43,19 @@ describe('InterruptedRecordingBanner', () => {
 
     expect(await screen.findByRole('link', { name: 'Fortsæt optagelsen af Budgetmøde' })).toHaveAttribute('href', '/meeting/r1');
     expect(screen.getByRole('link', { name: 'Fortsæt optagelsen af Styregruppe' })).toHaveAttribute('href', '/meeting/r2');
+  });
+
+  it('does not offer continuing one past its time limit', async () => {
+    mockListRecordingIds.mockResolvedValue(['r1', 'r2']);
+    mockPausedAt.set('r2', Date.now() - PAUSED_RECORDING_TTL_MS);
+    try {
+      render(<InterruptedRecordingBanner />);
+
+      expect(await screen.findByRole('link', { name: 'Fortsæt optagelsen af Budgetmøde' })).toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'Fortsæt optagelsen af Styregruppe' })).toBeNull();
+    } finally {
+      mockPausedAt.clear();
+    }
   });
 
   it.each([

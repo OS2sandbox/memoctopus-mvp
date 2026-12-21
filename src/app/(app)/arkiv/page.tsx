@@ -2,7 +2,8 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { getAllMeetings, listMeetingIdsWithRecordingState, StoredMeeting } from '@/lib/storage';
+import { getAllMeetings, listRecordingLedgers, StoredMeeting } from '@/lib/storage';
+import { isPausedRecordingExpired } from '@/lib/recording/paused-expiry';
 import { deleteMeetingAndUnregister } from '@/lib/teams/client-delete';
 import { importOutlookMeetings, type ServerTeamsMeeting } from '@/lib/outlook/import-meetings';
 import { ArchiveMeetingRow } from '@/components/archive-meeting-row';
@@ -38,7 +39,7 @@ function serverBadgeState(m: ServerTeamsMeeting): string {
 }
 
 export default function ArkivPage() {
-  const [meetings, setMeetings] = useState<(Meeting & { durationSeconds: number | null; interrupted: boolean })[]>([]);
+  const [meetings, setMeetings] = useState<(Meeting & { durationSeconds: number | null; interrupted: boolean; pauseExpired: boolean })[]>([]);
   const [teamsStates, setTeamsStates] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<Tab>('meetings');
@@ -65,12 +66,14 @@ export default function ArkivPage() {
       .catch(() => null)
       .then((server) => {
         if (server) setTeamsStates(Object.fromEntries(server.map((m) => [m.id, serverBadgeState(m)])));
-        return Promise.all([getAllMeetings(), listMeetingIdsWithRecordingState()] as const);
+        return Promise.all([getAllMeetings(), listRecordingLedgers()] as const);
       })
-      .then(([rows, ledgerIds]) => {
-        const withLedger = new Set(ledgerIds);
+      .then(([rows, ledgers]) => {
         // InterruptedRecordingBanner applies the same rule; page.test.tsx pins the two together.
-        const isInterrupted = (r: StoredMeeting) => r.status === 'recording' && withLedger.has(r.id);
+        const isInterrupted = (r: StoredMeeting) => r.status === 'recording' && ledgers.has(r.id);
+        // Past its time limit it can no longer be continued; RecordingRecovery or
+        // opening it finishes it without audio.
+        const pauseExpired = (r: StoredMeeting) => isInterrupted(r) && isPausedRecordingExpired(ledgers.get(r.id)!);
         const mapped = rows
           // Notes have their own tab (NoteList).
           .filter((r) => r.kind !== 'note')
@@ -89,6 +92,7 @@ export default function ArkivPage() {
             updatedAt: new Date(r.updatedAt),
             durationSeconds: r.audioDurationSeconds,
             interrupted: isInterrupted(r),
+            pauseExpired: pauseExpired(r),
           }));
         setMeetings(mapped);
       })

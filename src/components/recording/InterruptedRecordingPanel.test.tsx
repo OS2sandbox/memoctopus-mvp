@@ -2,11 +2,11 @@
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { InterruptedRecordingPanel, type ResumeBlocked } from './InterruptedRecordingPanel';
+import { InterruptedRecordingPanel, formatDeadline, type ResumeBlocked } from './InterruptedRecordingPanel';
 
 function renderPanel(props: Partial<React.ComponentProps<typeof InterruptedRecordingPanel>> = {}) {
   const handlers = { onResume: vi.fn(), onFinish: vi.fn() };
-  render(<InterruptedRecordingPanel savedSeconds={65} resumeBlocked={null} keepsAudio={false} {...handlers} {...props} />);
+  render(<InterruptedRecordingPanel savedSeconds={65} deadline={Date.now() + 3_600_000} resumeBlocked={null} keepsAudio={false} {...handlers} {...props} />);
   return handlers;
 }
 
@@ -56,5 +56,26 @@ describe('InterruptedRecordingPanel', () => {
   ] as const)('blocked by %s without the audio, says playback is lost: %s', (resumeBlocked, says) => {
     renderPanel({ resumeBlocked, keepsAudio: false });
     expect(!!screen.queryByText(/lyden kan ikke afspilles bagefter/)).toBe(says);
+  });
+
+  it('tells the deadline when continuing is possible, and not when it is not', () => {
+    renderPanel({ deadline: new Date(2026, 2, 11, 14, 32).getTime() });
+    expect(screen.getByText(/^Du kan fortsætte optagelsen indtil .* kl\. 14\.32\. Derefter afsluttes den automatisk uden lyd\.$/)).toBeInTheDocument();
+  });
+
+  it('leaves the deadline out once continuing is blocked', () => {
+    renderPanel({ resumeBlocked: 'minutes' });
+    expect(screen.queryByText(/Du kan fortsætte optagelsen indtil/)).toBeNull();
+  });
+});
+
+describe('formatDeadline', () => {
+  const now = new Date(2026, 2, 10, 13, 32).getTime();
+  it.each([
+    [new Date(2026, 2, 10, 23, 5), 'i dag kl. 23.05'],
+    [new Date(2026, 2, 11, 13, 32), 'i morgen kl. 13.32'],
+    [new Date(2026, 2, 13, 9, 0), '13. marts kl. 09.00'],
+  ])('%s → %s', (at, text) => {
+    expect(formatDeadline(at.getTime(), now)).toBe(text);
   });
 });

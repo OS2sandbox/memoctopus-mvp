@@ -25,6 +25,8 @@ type ArchiveMeeting = Pick<Meeting, 'id' | 'title' | 'participants' | 'status' |
   teamsState?: string;
   /** A `recording` meeting with ledger rows: left mid-meeting, and resumable. */
   interrupted?: boolean;
+  /** An interrupted one past its time limit: no longer resumable, finished on opening. */
+  pauseExpired?: boolean;
 };
 
 /**
@@ -39,7 +41,7 @@ function badgeFor(m: ArchiveMeeting): { label: string; variant: ReturnType<typeo
     // Armed from Outlook and over, but never opened: opening it starts the fetch.
     if (m.teamsState === 'deferred') return { label: 'Åbn for at hente', variant: 'default' };
   }
-  if (m.interrupted) return { label: 'På pause', variant: 'secondary' };
+  if (m.interrupted) return { label: m.pauseExpired ? 'Udløbet' : 'På pause', variant: 'secondary' };
   // The removed Playwright bot's state, no longer in MeetingStatus but still on
   // meetings it left in IndexedDB. It never finished joining, so nothing was
   // recorded by it after that — the meeting page explains this.

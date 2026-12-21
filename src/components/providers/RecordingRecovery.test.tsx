@@ -9,11 +9,17 @@ import { saveAudio } from '@/lib/storage/audio';
 import { getTranscript } from '@/lib/storage/transcripts';
 import {
   putBatch,
+  completeBatch,
   listBatches,
   getPendingAudio,
   PENDING_AUDIO_TTL_MS,
+  PAUSED_RECORDING_TTL_MS,
 } from '@/lib/storage/recording';
+import { setRecordingLive } from '@/lib/recording/paused-expiry';
 import { RecordingRecovery } from './RecordingRecovery';
+
+const mockReport = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/audit/client', () => ({ reportAuditEvent: mockReport }));
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -134,5 +140,70 @@ describe('RecordingRecovery', () => {
     await until(async () => (await getMeeting(meetingId))?.status === 'review');
 
     expect((await getTranscript(meetingId))?.segments.at(-1)?.text).toBe('Hej.');
+  });
+
+  // A paused recording can be continued for a day; after that it is finished from
+  // the text it has, without audio, whichever page of the app is opened.
+  describe('a paused recording at its time limit', () => {
+    // Paused at T0 with one transcribed slice and one whose audio still waits.
+    async function pausedAtT0() {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(T0);
+      const meeting = await createMeeting({ title: 'Møde', status: 'recording' });
+      await putBatch(batch(meeting.id, 0), wav());
+      await completeBatch(batch(meeting.id, 0), [{ speaker: 'Taler 1', start: 0, end: 27, text: 'Sagt før pausen.' }]);
+      await putBatch(batch(meeting.id, 1), wav());
+      return meeting.id;
+    }
+
+    it('finishes it after 24 hours, keeping the text and deleting the waiting audio unsent', async () => {
+      fetchMock.mockResolvedValue(ok('Hej.'));
+      mockReport.mockClear();
+      const meetingId = await pausedAtT0();
+      vi.setSystemTime(T0 + PAUSED_RECORDING_TTL_MS);
+
+      render(<RecordingRecovery />);
+      await until(async () => (await getMeeting(meetingId))?.status === 'review');
+
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'review', audioDeleted: true });
+      expect((await getTranscript(meetingId))?.segments.map((x) => x.text)).toEqual([
+        'Sagt før pausen.',
+        '[Lyden fra 00:27 til 00:54 kunne ikke transskriberes]',
+      ]);
+      expect(await getPendingAudio(meetingId, 1)).toBeNull();
+      expect(await listBatches(meetingId)).toEqual([]);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(mockReport).toHaveBeenCalledWith('meeting.recording_stop', meetingId, { trigger: 'auto_expired' });
+    });
+
+    it('leaves it to be continued a minute before', async () => {
+      fetchMock.mockResolvedValue(ok('Hej.'));
+      const meetingId = await pausedAtT0();
+      vi.setSystemTime(T0 + PAUSED_RECORDING_TTL_MS - 60_000);
+
+      render(<RecordingRecovery />);
+      await until(async () => (await listBatches(meetingId))[1]?.status === 'done');
+
+      expect((await getMeeting(meetingId))?.status).toBe('recording');
+    });
+
+    // Paused with its own Pause button, a recording writes nothing; it is not left.
+    it('leaves a recording going on in this tab alone', async () => {
+      fetchMock.mockResolvedValue(ok('Hej.'));
+      const meetingId = await pausedAtT0();
+      vi.setSystemTime(T0 + PAUSED_RECORDING_TTL_MS);
+      setRecordingLive(meetingId, true);
+      try {
+        render(<RecordingRecovery />);
+        // The slice's own audio limit has passed too, so the sweep gives it up.
+        await until(async () => (await listBatches(meetingId))[1]?.status === 'lost');
+        // Let the rest of the run (the expiry step comes after the sweep) finish.
+        for (let i = 0; i < 50; i++) await act(() => new Promise((resolve) => setImmediate(resolve)));
+        expect((await getMeeting(meetingId))?.status).toBe('recording');
+        expect(mockReport).not.toHaveBeenCalledWith('meeting.recording_stop', meetingId, { trigger: 'auto_expired' });
+      } finally {
+        setRecordingLive(meetingId, false);
+      }
+    });
   });
 });

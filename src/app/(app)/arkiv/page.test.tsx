@@ -2,6 +2,7 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { screen, fireEvent, waitFor, within, act } from '@testing-library/react';
+import { PAUSED_RECORDING_TTL_MS } from '@/lib/storage/recording';
 import { renderWithOnboarding } from '@/test/onboarding';
 
 // "Rediger arkiv" is wrapped in an OnboardingHint, whose useOnboarding() throws
@@ -20,10 +21,14 @@ const mockGetMeeting = vi.fn();
 const mockCreateMeeting = vi.fn();
 const mockListNotes = vi.fn();
 const mockListRecordingIds = vi.fn();
+const mockPausedAt = new Map<string, number>();
 vi.mock('@/lib/storage', () => ({
   getAllMeetings: (...args: unknown[]) => mockGetAllMeetings(...args),
   listNotes: (...args: unknown[]) => mockListNotes(...args),
   listMeetingIdsWithRecordingState: (...args: unknown[]) => mockListRecordingIds(...args),
+  // Ledgers as ids, each paused just now unless a test sets mockPausedAt.
+  listRecordingLedgers: async (...args: unknown[]) =>
+    new Map(((await mockListRecordingIds(...args)) as string[]).map((id) => [id, mockPausedAt.get(id) ?? Date.now()])),
   getMeeting: (...args: unknown[]) => mockGetMeeting(...args),
   createMeeting: (...args: unknown[]) => mockCreateMeeting(...args),
 }));
@@ -149,6 +154,20 @@ describe('ArkivPage — interrupted recordings', () => {
     expect(within(link).getByText('På pause')).toBeInTheDocument();
     expect(screen.queryByText('Opgivet møde')).toBeNull();
     expect(screen.getByText('1 møder')).toBeInTheDocument();
+  });
+
+  it('badges one past its time limit Udløbet, not På pause', async () => {
+    mockGetAllMeetings.mockResolvedValue([leftRecording('r1', 'Budgetmøde'), leftRecording('r2', 'Gammelt møde')]);
+    mockListRecordingIds.mockResolvedValue(['r1', 'r2']);
+    mockPausedAt.set('r2', Date.now() - PAUSED_RECORDING_TTL_MS);
+    try {
+      render(<ArkivPage />);
+
+      expect(within(await screen.findByRole('link', { name: /Gammelt møde/ })).getByText('Udløbet')).toBeInTheDocument();
+      expect(within(screen.getByRole('link', { name: /Budgetmøde/ })).getByText('På pause')).toBeInTheDocument();
+    } finally {
+      mockPausedAt.clear();
+    }
   });
 
   // The Arkiv and the dashboard banner each decide which meetings are interrupted.

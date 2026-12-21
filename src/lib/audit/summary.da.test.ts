@@ -114,6 +114,7 @@ const VARIANTS: Array<[SummarisableEvent, string]> = [
   [ev('meeting.audio_delete', { source: 'client', details: { trigger: 'auto_generate' } }), `${NAME} slettede lyden fra et møde (automatisk efter referatet blev genereret)`],
   [ev('meeting.delete', { source: 'client', details: { trigger: 'auto_pagehide' } }), `${NAME} slettede et møde med transskription, referatversioner og lyd (automatisk, da fanen blev lukket)`],
   [ev('meeting.delete', { source: 'client', details: { trigger: 'user' } }), `${NAME} slettede et møde med transskription, referatversioner og lyd`],
+  [ev('meeting.recording_stop', { source: 'client', details: { trigger: 'auto_expired' } }), `${NAME} stoppede en optagelse (automatisk, fordi den havde været sat på pause for længe)`],
   [ev('meeting.recording_start', { source: 'client', outcome: 'error' }), `${NAME} startede en optagelse (handlingen mislykkedes)`],
   [ev('legacy.thing'), `${NAME}: Ukendt hændelsestype (legacy.thing)`],
   [ev('audio.upload', { details: { channel: 'live', bytes: 5 } }), `${NAME} uploadede lyd fra en live optagelse til transskribering`],
