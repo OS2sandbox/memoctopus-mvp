@@ -49,7 +49,7 @@ export default function ArkivPage() {
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Allow deep-linking to a tab (e.g. Skabeloner from the old /templates route).
+  // Allow deep-linking to the Skabeloner tab.
   useEffect(() => {
     const param = new URLSearchParams(window.location.search).get('tab');
     const linked = (Object.keys(TAB_PARAMS) as (keyof typeof TAB_PARAMS)[]).find((t) => TAB_PARAMS[t] === param);

@@ -1,11 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockConnect = vi.fn();
-vi.mock('@/lib/db', () => ({ pool: { connect: (...a: unknown[]) => mockConnect(...a) }, db: {} }));
+const mockPoolQuery = vi.fn();
+vi.mock('@/lib/db', () => ({
+  pool: { connect: (...a: unknown[]) => mockConnect(...a), query: (...a: unknown[]) => mockPoolQuery(...a) },
+  db: {},
+}));
 
 // graph-client (for GraphError) pulls in better-auth, which needs a real DB.
 vi.mock('@/lib/auth', () => ({ auth: { api: {} } }));
 
+// The audit helpers are asserted on below; what they would write is covered by audit.test.ts.
+vi.mock('./audit', () => ({
+  recordTeamsArtifactsFetch: vi.fn().mockResolvedValue(undefined),
+  recordTeamsRecordingDelete: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('@/lib/pending-artifacts', () => ({ acknowledgePendingTranscript: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('./pipeline', () => ({ processTeamsMeeting: vi.fn() }));
 vi.mock('./meeting-resolver', () => ({ getMeeting: vi.fn() }));
 vi.mock('./recording-cleanup', () => ({ deleteRecordingFromDrive: vi.fn() }));
@@ -26,7 +37,7 @@ vi.mock('./store', async (importOriginal) => {
     setTeamsMeetingState: vi.fn().mockResolvedValue(undefined),
     refreshTeamsMeetingSchedule: vi.fn(),
     listPendingRecordingCleanups: vi.fn().mockResolvedValue([]),
-    settleRecordingCleanup: vi.fn().mockResolvedValue(undefined),
+    settleRecordingCleanup: vi.fn().mockResolvedValue(true),
     markTeamsMeetingOpened: vi.fn(),
   };
 });
@@ -47,6 +58,8 @@ import {
   RECORDING_STALL_LIMIT,
 } from './poller';
 import { GraphError } from './graph-client';
+import { acknowledgePendingTranscript } from '@/lib/pending-artifacts';
+import { recordTeamsArtifactsFetch, recordTeamsRecordingDelete } from './audit';
 import { processTeamsMeeting, type PipelineOutcome } from './pipeline';
 import { deleteRecordingFromDrive } from './recording-cleanup';
 import { getMeeting } from './meeting-resolver';
@@ -76,6 +89,8 @@ const mockRefresh = vi.mocked(refreshTeamsMeetingSchedule);
 const mockDeleteRecording = vi.mocked(deleteRecordingFromDrive);
 const mockListCleanups = vi.mocked(listPendingRecordingCleanups);
 const mockSettle = vi.mocked(settleRecordingCleanup);
+const mockAuditFetch = vi.mocked(recordTeamsArtifactsFetch);
+const mockAuditDelete = vi.mocked(recordTeamsRecordingDelete);
 const mockMarkOpened = vi.mocked(markTeamsMeetingOpened);
 
 /** What getMeeting answers by default: the same window the row already has. */
@@ -140,11 +155,13 @@ beforeEach(() => {
   mockRefresh.mockImplementation(async (_u, _id, f) =>
     row({ scheduledStart: f.scheduledStart, scheduledEnd: f.scheduledEnd, subject: f.subject }));
   mockQuery.mockResolvedValue([]);
+  mockPoolQuery.mockResolvedValue({ rows: [], rowCount: 0 });
   mockSetState.mockResolvedValue(row());
   mockListCleanups.mockResolvedValue([]);
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   delete process.env.TEAMS_GRAPH_ENABLED;
   delete process.env.TEAMS_DELETE_RECORDING;
   delete process.env.TEAMS_ARTIFACT_MODE;
@@ -593,6 +610,31 @@ describe('pollMeeting', () => {
     spy.mockRestore();
   });
 
+  it('removes the stash, keeps the recording and audits nothing when the meeting was deleted mid-run', async () => {
+    const live = row();
+    mockGet.mockResolvedValueOnce(live).mockResolvedValue(null);
+    mockProcess.mockResolvedValueOnce({
+      status: 'ready', mode: 'recording+transcript', transcriptId: 't1', recordingId: 'r1', recordingBytes: 4242, recordingSizes: [4242],
+    });
+    mockMark.mockRejectedValue(new Error('markPollAttempt: no such Teams meeting: m1'));
+
+    await expect(pollMeeting('u1', 'm1', NOW)).resolves.toBe(live);
+
+    expect(vi.mocked(acknowledgePendingTranscript)).toHaveBeenCalledWith('m1', 'u1');
+    expect(mockMark).toHaveBeenCalledTimes(1);
+    expect(mockDeleteRecording).not.toHaveBeenCalled();
+    expect(mockAuditDelete).not.toHaveBeenCalled();
+    expect(mockAuditFetch).not.toHaveBeenCalled();
+  });
+
+  it('does not touch the stash when a failing poll finds its row still there', async () => {
+    mockGet.mockResolvedValue(row());
+    mockProcess.mockRejectedValueOnce(new Error('socket hang up'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await pollMeeting('u1', 'm1', NOW);
+    expect(vi.mocked(acknowledgePendingTranscript)).not.toHaveBeenCalled();
+  });
+
   it('returns the row markPollAttempt just wrote, via RETURNING, without a re-SELECT', async () => {
     const after = row({ state: 'ready' });
     mockGet.mockResolvedValueOnce(row());
@@ -619,7 +661,7 @@ describe('pollDueMeetings', () => {
       if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked }] };
       return { rows: [] };
     });
-    return { query, release: vi.fn() };
+    return { query, release: vi.fn(), on: vi.fn(), removeListener: vi.fn() };
   }
 
   it('skips the run when another instance holds the advisory lock', async () => {
@@ -632,6 +674,22 @@ describe('pollDueMeetings', () => {
       POLL_LOCK_KEY,
     ]);
     expect(c.release).toHaveBeenCalled();
+  });
+
+  it('survives an error event on the held connection, removes its listener and discards the client', async () => {
+    const c = client(true);
+    mockConnect.mockResolvedValueOnce(c);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockListUsers.mockImplementationOnce(async () => {
+      const onError = c.on.mock.calls.find(([e]) => e === 'error')?.[1] as (err: Error) => void;
+      expect(() => onError(new Error('terminated'))).not.toThrow();
+      return [];
+    });
+
+    expect(await pollDueMeetings(NOW)).toEqual({ polled: 0 });
+    expect(c.removeListener).toHaveBeenCalledWith('error', c.on.mock.calls[0][1]);
+    expect(c.removeListener.mock.invocationCallOrder[0]).toBeLessThan(c.release.mock.invocationCallOrder[0]);
+    expect(c.release).toHaveBeenCalledWith(true);
   });
 
   it('polls every due meeting of every user and releases the lock', async () => {
@@ -670,6 +728,39 @@ describe('pollDueMeetings', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(await pollDueMeetings(NOW)).toEqual({ polled: 0 });
     spy.mockRestore();
+  });
+
+  describe('a disabled directory user', () => {
+    beforeEach(() => {
+      mockConnect.mockResolvedValue(client(true));
+      mockListUsers.mockResolvedValue(['u1']);
+      mockListDue.mockResolvedValue([row()]);
+    });
+
+    it('gets no Graph call, no poll and no recording cleanup', async () => {
+      mockPoolQuery.mockResolvedValue({ rows: [{ '?column?': 1 }], rowCount: 1 });
+      mockListCleanups.mockResolvedValue([row({ recordingCleanup: 'pending' })]);
+
+      expect(await pollDueMeetings(NOW)).toEqual({ polled: 0 });
+      expect(mockPoolQuery).toHaveBeenCalledWith(expect.stringContaining('public.directory_users'), ['u1']);
+      expect(mockListDue).not.toHaveBeenCalled();
+      expect(mockListCleanups).not.toHaveBeenCalled();
+      expect(mockGetMeeting).not.toHaveBeenCalled();
+      expect(mockDeleteRecording).not.toHaveBeenCalled();
+    });
+
+    it('is not assumed for a user with no directory row', async () => {
+      mockGet.mockResolvedValue(row());
+      mockProcess.mockResolvedValue({ status: 'pending' });
+      expect(await pollDueMeetings(NOW)).toEqual({ polled: 1 });
+    });
+
+    it('is skipped for the tick when the lookup fails', async () => {
+      mockPoolQuery.mockRejectedValue(new Error('db down'));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      expect(await pollDueMeetings(NOW)).toEqual({ polled: 0 });
+      expect(mockListDue).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -713,7 +804,7 @@ describe('startPoller', () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('TEAMS_POLL_INTERVAL_MS', '1000');
 
-    const c = { query: vi.fn().mockResolvedValue({ rows: [{ locked: false }] }), release: vi.fn() };
+    const c = { query: vi.fn().mockResolvedValue({ rows: [{ locked: false }] }), release: vi.fn(), on: vi.fn(), removeListener: vi.fn() };
     mockConnect.mockResolvedValue(c);
 
     const stop = startPoller();
@@ -1232,6 +1323,8 @@ describe('deleting the recording from OneDrive', () => {
     mockConnect.mockResolvedValue({
       query: vi.fn().mockResolvedValue({ rows: [{ locked: true }] }),
       release,
+      on: vi.fn(),
+      removeListener: vi.fn(),
     });
     mockListUsers.mockResolvedValue(['u1']);
     mockListDue.mockResolvedValue([]);
@@ -1242,6 +1335,101 @@ describe('deleting the recording from OneDrive', () => {
 
     expect(result).toEqual({ polled: 0 });
     expect(mockSettle).toHaveBeenCalledWith('u1', 'm1', 'deleted');
+  });
+});
+
+describe('audit events of the Teams poller', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockGet.mockResolvedValue(row());
+  });
+
+  const ready = (over: Partial<Extract<PipelineOutcome, { status: 'ready' }>> = {}): PipelineOutcome => ({
+    status: 'ready', mode: 'recording+transcript', transcriptId: 't1', recordingId: 'r1', recordingBytes: 4242, recordingSizes: [4242], ...over,
+  });
+
+  it.each([
+    ['recording + transcript', ready(), undefined, { trigger: 'poller', transcript: true, recording: true }],
+    ['transcript only, manual', ready({ mode: 'transcript-only', recordingId: null, recordingBytes: null }), { force: true, trigger: 'manual' as const }, { trigger: 'manual', transcript: true, recording: false }],
+    ['recording only', ready({ mode: 'recording-only', transcriptId: null }), undefined, { trigger: 'poller', transcript: false, recording: true }],
+  ])('a fetch (%s) is exactly one ready event with only these keys', async (_n, outcome, opts, expected) => {
+    process.env.TEAMS_DELETE_RECORDING = 'false';
+    mockProcess.mockResolvedValueOnce(outcome);
+    await pollMeeting('u1', 'm1', NOW, opts);
+    expect(mockAuditFetch).toHaveBeenCalledTimes(1);
+    expect(mockAuditFetch).toHaveBeenCalledWith({ userId: 'u1', meetingId: 'm1', result: 'ready', ...expected });
+  });
+
+  it('failures are failed events with a closed code, never the message', async () => {
+    mockProcess.mockResolvedValueOnce({ status: 'failed', reason: 'Mødet "Lønforhandling" fejlede', code: 'http_502' });
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenCalledWith({
+      userId: 'u1', meetingId: 'm1', trigger: 'poller', result: 'failed', transcript: false, recording: false, code: 'http_502',
+    });
+
+    mockProcess.mockRejectedValueOnce(new GraphError('http', 'Graph said: Kvartalsrapport', { status: 400 }));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenLastCalledWith(expect.objectContaining({ result: 'failed', code: 'http_400' }));
+    mockProcess.mockRejectedValueOnce(new GraphError('transcripts_disabled', 'x', { status: 403 }));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenLastCalledWith(expect.objectContaining({ result: 'failed', code: 'transcripts_disabled' }));
+    expect(JSON.stringify(mockAuditFetch.mock.calls)).not.toMatch(/Lønforhandling|Kvartalsrapport/);
+  });
+
+  it('giving up and a meeting that is gone are failed events', async () => {
+    const end = new Date(NOW.getTime() - POLL_GIVE_UP_MS - 1000);
+    const old = { scheduledStart: null, scheduledEnd: end, createdAt: new Date(end.getTime() - 1000), lastPolledAt: new Date(NOW.getTime() - 3_600_000) };
+    mockGetMeeting.mockResolvedValue(graphMeeting({ scheduledStart: null, scheduledEnd: end.toISOString() }));
+    mockGet.mockResolvedValue(row(old));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenLastCalledWith(expect.objectContaining({ result: 'failed', code: 'gave_up' }));
+    mockGet.mockResolvedValue(row({ ...old, state: 'needs_reauth' }));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenLastCalledWith(expect.objectContaining({ result: 'failed', code: 'reauth_required' }));
+
+    mockGet.mockResolvedValue(row());
+    mockGetMeeting.mockRejectedValueOnce(new GraphError('not_found', 'weg', { status: 404 }));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).toHaveBeenLastCalledWith(expect.objectContaining({ result: 'failed', code: 'meeting_gone' }));
+  });
+
+  it('nothing fetched, nothing yet, throttled or a new sign-in needed is not an event', async () => {
+    mockProcess.mockResolvedValueOnce(ready({ transcriptId: null, recordingId: null, recordingBytes: null }));
+    await pollMeeting('u1', 'm1', NOW);
+    mockProcess.mockResolvedValueOnce({ status: 'pending' });
+    await pollMeeting('u1', 'm1', NOW);
+    mockProcess.mockRejectedValueOnce(new GraphError('unavailable', 'throttled', { status: 429, retryable: true }));
+    await pollMeeting('u1', 'm1', NOW);
+    mockProcess.mockRejectedValueOnce(new GraphError('reauth_required', 'weg', { status: 401 }));
+    await pollMeeting('u1', 'm1', NOW);
+    expect(mockAuditFetch).not.toHaveBeenCalled();
+  });
+
+  it('reports the recording delete once, with its final status, and not while it is merely postponed', async () => {
+    const pending = row({ state: 'ready', lastPolledAt: new Date('2026-09-08T11:50:00Z'), recordingCleanup: 'pending', recordingBytes: 4242 });
+    mockDeleteRecording.mockResolvedValueOnce('recycled');
+    await cleanUpRecording('u1', pending, NOW);
+    expect(mockAuditDelete).toHaveBeenCalledExactlyOnceWith({ userId: 'u1', meetingId: 'm1', status: 'recycled' });
+
+    mockAuditDelete.mockClear();
+    mockDeleteRecording.mockResolvedValueOnce('ambiguous');
+    await cleanUpRecording('u1', pending, NOW);
+    expect(mockAuditDelete).toHaveBeenCalledWith({ userId: 'u1', meetingId: 'm1', status: 'failed' });
+
+    mockAuditDelete.mockClear();
+    mockDeleteRecording.mockRejectedValueOnce(new GraphError('unavailable', 'throttled', { status: 429, retryable: true }));
+    await cleanUpRecording('u1', pending, NOW);
+    expect(mockAuditDelete).not.toHaveBeenCalled();
+  });
+
+  it('a verdict that was not written, or another run already settled, is not reported', async () => {
+    const pending = row({ state: 'ready', recordingCleanup: 'pending', recordingBytes: 4242 });
+    mockDeleteRecording.mockResolvedValue('deleted');
+    mockSettle.mockRejectedValueOnce(new Error('db down')).mockResolvedValueOnce(false);
+    await cleanUpRecording('u1', pending, NOW);
+    expect(await cleanUpRecording('u1', pending, NOW)).toBe(pending);
+    expect(mockAuditDelete).not.toHaveBeenCalled();
   });
 });
 

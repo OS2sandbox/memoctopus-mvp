@@ -40,10 +40,13 @@ export async function transcribeBatchesOnServer(
   handlers?: {
     onMeta?: (meta: TranscribeMeta) => void;
     onBatch?: (update: TranscribeBatchUpdate) => void;
+    /** 'upload' for a file the person chose, 'recording' (default) for audio recorded here or by the bot. Only used for the audit log. */
+    source?: 'upload' | 'recording';
   },
 ): Promise<TranscribeResult> {
   const fd = new FormData();
   fd.append('audio', audio, 'recording');
+  if (handlers?.source === 'upload') fd.append('channel', 'upload');
 
   const res = await fetch(`/api/meetings/${meetingId}/transcribe-batches`, {
     method: 'POST',
@@ -52,6 +55,9 @@ export async function transcribeBatchesOnServer(
     // long recordings. Individual batches have their own server-side timeouts.
     signal: AbortSignal.timeout(600_000),
   });
+  if (res.status === 401) {
+    throw new Error('Du er blevet logget ud. Log ind igen, og prøv igen. Optagelsen er stadig gemt på denne computer.');
+  }
   if (!res.ok || !res.body) {
     throw new Error(`Transskriptionsserveren svarede ${res.status}`);
   }

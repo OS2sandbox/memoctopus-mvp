@@ -55,6 +55,8 @@ vi.mock('next/navigation', () => ({
 // (fake-indexeddb), one database per test. Only the audio archive is replaced:
 // jsdom's Blob cannot be stored, and the archive-failure tests make it throw.
 const mockSaveAudio = vi.fn().mockResolvedValue(undefined);
+const mockReport = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/audit/client', () => ({ reportAuditEvent: mockReport }));
 
 vi.mock('@/lib/storage/audio', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/storage/audio')>();
@@ -747,6 +749,56 @@ describe('RecordingScreen — cancel / discard flow', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// 5b. Audit: recording steps are reported as actions (the meeting id only)
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('RecordingScreen — audit reporting of the recording steps', () => {
+  const steps = () => mockReport.mock.calls.map((c) => c.slice(0, 2));
+
+  beforeEach(() => mockReport.mockClear());
+
+  it('reports start, pause, resume and stop, in order, with only the meeting id', async () => {
+    renderScreen();
+    expect(mockReport).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Fortsæt' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Fortsæt' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await act(async () => {
+      fireEvent.click(screen.getByText(/gem.*fortsæt/i));
+    });
+    expect(steps()).toEqual([
+      ['meeting.recording_start', meetingId],
+      ['meeting.recording_pause', meetingId],
+      ['meeting.recording_resume', meetingId],
+      ['meeting.recording_stop', meetingId],
+    ]);
+    for (const call of mockReport.mock.calls) expect(call).toHaveLength(2);
+  });
+
+  it('reports a FAILED start (outcome error, no details) when the microphone is refused', async () => {
+    (navigator.mediaDevices.getUserMedia as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new DOMException('denied', 'NotAllowedError'),
+    );
+    renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByText(/Mikrofonens tilladelse er afvist/));
+    expect(mockReport).toHaveBeenCalledTimes(1);
+    expect(mockReport).toHaveBeenCalledWith('meeting.recording_start', expect.any(String), undefined, { outcome: 'error' });
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // 6. Stop and save
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -822,6 +874,19 @@ describe('RecordingScreen — stopAndSave', () => {
       expect(screen.getByText(/Ingen tale fundet/)).toBeInTheDocument();
     }, { timeout: 5000 });
     expect(await getMeeting(meetingId)).toBeNull();
+  });
+
+  // From #117 (f0a6db6a), in this branch's terms: the slices stay queued, nothing navigates.
+  it('keeps the recording when the session expired mid-recording (401) and asks the user to sign in again', async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+    await startAndStop();
+    await waitFor(() => {
+      expect(screen.getByText(/Du er blevet logget ud/)).toBeInTheDocument();
+    }, { timeout: 5000 });
+    expect((await getMeeting(meetingId))?.status).toBe('processing');
+    expect(await getPendingAudio(meetingId, 0)).not.toBeNull();
+    // No navigation: the page would only bounce to the login screen and lose the message.
+    expect(mockPush).not.toHaveBeenCalled();
   });
 
   it('calls onRecordingComplete after successful save', async () => {
@@ -1169,6 +1234,20 @@ describe('RecordingScreen — recorder.onerror surfaces to the UI (HIGH)', () =>
       expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
       expect(screen.queryByText(/gem.*fortsæt/i)).toBeNull();
     });
+  });
+
+  it('reports a recording stop when the recorder fails on its own, and only once', async () => {
+    mockReport.mockClear();
+    renderScreen();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Start optagelse' }));
+    });
+    await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+    await act(async () => {
+      latestRecorder?.onerror?.({ type: 'error' });
+    });
+    latestRecorder?.onerror?.({ type: 'error' });
+    expect(mockReport.mock.calls.filter((c) => c[0] === 'meeting.recording_stop')).toEqual([['meeting.recording_stop', meetingId]]);
   });
 
   it('logs the error via console.error when recorder fires onerror', async () => {

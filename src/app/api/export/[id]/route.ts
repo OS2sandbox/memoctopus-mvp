@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { headers } from 'next/headers';
-import { auth } from '@/lib/auth';
 import { MinutesContent } from '@/types';
 import { minutesToBody } from '@/lib/minutes-format';
 import { withHandler } from '@/lib/api-handler';
+import { emitAudit } from '@/app/api/meetings/ai-audit';
+import { asEntityUuid } from '@/lib/ids';
+import { requireAppAccess } from '@/lib/authz/app-access';
 
-async function postHandler(req: NextRequest): Promise<NextResponse> {
-  const session = await auth.api.getSession({ headers: await headers() });
-  if (!session) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+async function postHandler(req: NextRequest, ctx: { params: Promise<{ id: string }> }): Promise<NextResponse> {
+  const access = await requireAppAccess();
+  if (access instanceof NextResponse) return access;
+  const { session } = access;
 
   const body = await req.json() as { title?: string; content?: MinutesContent; format?: string };
   const { title = 'Referat', content, format = 'pdf' } = body;
@@ -22,18 +24,41 @@ async function postHandler(req: NextRequest): Promise<NextResponse> {
   const docDate = content.header?.date?.trim() || null;
   const markdown = normalizeMarkdown(minutesToBody(content));
 
-  if (format === 'pdf') {
-    return exportPdf(docTitle, docDate, markdown);
-  } else if (format === 'docx') {
-    return exportDocx(docTitle, docDate, markdown);
-  } else if (format === 'md') {
-    return exportMarkdown(docTitle, docDate, markdown);
+  if (!isExportFormat(format)) {
+    return NextResponse.json({ error: 'Unknown format' }, { status: 400 });
   }
 
-  return NextResponse.json({ error: 'Unknown format' }, { status: 400 });
+  // The URL id is unverified: an audit entity only when a UUID. Title and content are never logged.
+  const meetingId = asEntityUuid((await ctx.params).id);
+  const audit = (outcome: 'success' | 'error') =>
+    emitAudit(req, { type: 'export.download', actorUserId: session.user.id, outcome, entityId: meetingId, details: { format } });
+
+  let res: NextResponse;
+  try {
+    res = await RENDERERS[format](docTitle, docDate, markdown);
+  } catch (err) {
+    await audit('error');
+    throw err;
+  }
+  await audit('success');
+  return res;
 }
 
 export const POST = withHandler('export', postHandler);
+
+// Every format the export tab offers (ExportTab.tsx). All of them pass the same access check and
+// write the same export.download event above.
+type Renderer = (title: string, date: string | null, markdown: string) => NextResponse | Promise<NextResponse>;
+const RENDERERS = {
+  pdf: exportPdf,
+  docx: exportDocx,
+  md: exportMarkdown,
+} satisfies Record<string, Renderer>;
+type ExportFormat = keyof typeof RENDERERS;
+
+function isExportFormat(format: string): format is ExportFormat {
+  return Object.hasOwn(RENDERERS, format);
+}
 
 // The rich-text editor serialises soft line breaks as CommonMark hard breaks — a
 // trailing backslash before the newline (and a lone "\" for an empty break line).
@@ -241,7 +266,7 @@ async function exportDocx(title: string, date: string | null, markdown: string):
   });
 
   const buffer = await Packer.toBuffer(doc);
-  return new NextResponse(buffer as unknown as BodyInit, {
+  return new NextResponse(new Uint8Array(buffer), {
     headers: {
       'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'Content-Disposition': `attachment; filename="referat.docx"`,

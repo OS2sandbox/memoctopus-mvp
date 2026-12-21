@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 
+// requireAppAccess: a plain bruger unless a test says otherwise.
+vi.mock('@/lib/authz/principal', async () => ({ resolvePrincipal: vi.fn(async () => (await import('@/test/helpers')).makePrincipal()) }));
+vi.mock('@/lib/audit/authz-denied', () => ({ recordAuthzDenied: vi.fn() }));
+
 vi.mock('next/headers', () => ({ headers: vi.fn().mockResolvedValue(new Headers()) }));
 vi.mock('@/lib/auth', () => ({ auth: { api: { getSession: vi.fn() } } }));
 vi.mock('@/lib/db', () => ({ pool: {}, db: {} }));
@@ -20,13 +24,18 @@ vi.mock('@/lib/teams/store', async (importOriginal) => ({
   // No other occurrence of the same series is registered (register.test.ts covers those).
   listTeamsMeetingsByGraphId: vi.fn().mockResolvedValue([]),
 }));
-vi.mock('@/lib/pending-artifacts', () => ({ readPendingTranscript: vi.fn() }));
-vi.mock('@/lib/teams/poller', () => ({ pollMeeting: vi.fn() }));
+vi.mock('@/lib/pending-artifacts', () => ({
+  readPendingTranscript: vi.fn(),
+  acknowledgePendingTranscript: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('@/lib/teams/audit', () => ({ recordTeamsUnregister: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('@/lib/teams/poller', () => ({ pollMeeting: vi.fn(), cleanUpRecording: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@/lib/teams/meeting-arm', () => ({ disarmMeeting: vi.fn() }));
 
 import { GET, DELETE, POST } from './route';
 import { auth } from '@/lib/auth';
 import { GraphError } from '@/lib/teams/graph-client';
+import { recordTeamsUnregister } from '@/lib/teams/audit';
 import { disarmMeeting } from '@/lib/teams/meeting-arm';
 import { pollMeeting } from '@/lib/teams/poller';
 import {
@@ -39,7 +48,7 @@ import {
   requestRecollect,
   type TeamsMeetingRow,
 } from '@/lib/teams/store';
-import { readPendingTranscript } from '@/lib/pending-artifacts';
+import { acknowledgePendingTranscript, readPendingTranscript } from '@/lib/pending-artifacts';
 import { FAKE_SESSION } from '@/test/helpers';
 
 const mockGetSession = vi.mocked(auth.api.getSession);
@@ -51,6 +60,8 @@ const mockDelete = vi.mocked(deleteTeamsMeeting);
 const mockRecollect = vi.mocked(requestRecollect);
 const mockMarkOpened = vi.mocked(markTeamsMeetingOpened);
 const mockReadStash = vi.mocked(readPendingTranscript);
+const mockAudit = vi.mocked(recordTeamsUnregister);
+const mockAck = vi.mocked(acknowledgePendingTranscript);
 
 function row(over: Partial<TeamsMeetingRow> = {}): TeamsMeetingRow {
   return {
@@ -202,7 +213,7 @@ describe('GET /api/teams/meetings/[id]', () => {
 
     // force: this endpoint is also the "Prøv igen" button, which must be able to
     // revive a row the poller has already written off as failed.
-    expect(mockPoll).toHaveBeenCalledWith('user-123', 'm1', expect.any(Date), { force: true });
+    expect(mockPoll).toHaveBeenCalledWith('user-123', 'm1', expect.any(Date), { force: true, trigger: 'manual' });
     expect(body.state).toBe('ready');
   });
 
@@ -351,6 +362,46 @@ describe('DELETE /api/teams/meetings/[id]', () => {
     expect(mockDelete).toHaveBeenCalledWith('user-123', 'm1');
     expect(spy).toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe('DELETE /api/teams/meetings/[id]: stash and audit event', () => {
+  // A queued OneDrive delete before the row goes: register.test.ts (unregisterTeamsMeeting).
+  it('removes the server-held transcript stash with the row, and answers ok when that fails (no message logged)', async () => {
+    mockGet.mockResolvedValueOnce(row({ state: 'ready', armed: false }));
+    await DELETE(req(), { params });
+    expect(mockAck).toHaveBeenCalledWith('m1', 'user-123');
+    mockGet.mockResolvedValueOnce(row({ armed: false }));
+    mockAck.mockRejectedValueOnce(new Error('EACCES'));
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await DELETE(req(), { params })).status).toBe(200);
+    expect(spy).toHaveBeenCalledWith(expect.not.stringContaining('EACCES'));
+    spy.mockRestore();
+  });
+
+  it.each([
+    ['armed', row({ armed: true })],
+    ['never armed', row({ armed: false, armResult: 'not_organizer' })],
+  ])('records the unregistration of an %s meeting as disarmed', async (_n, r) => {
+    mockGet.mockResolvedValueOnce(r);
+    await DELETE(req(), { params });
+    expect(mockAudit.mock.calls).toEqual([[expect.anything(), { userId: 'user-123', meetingId: 'm1', disarmed: true }]]);
+  });
+
+  it('records disarmed false with the closed code when Teams could not be undone, without the message', async () => {
+    mockGet.mockResolvedValueOnce(row({ armed: true }));
+    mockDisarm.mockRejectedValueOnce(new GraphError('http', 'Graph sagde: Lønforhandling', { status: 503 }));
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await DELETE(req(), { params });
+    expect(mockAudit.mock.calls[0][1]).toEqual({ userId: 'user-123', meetingId: 'm1', disarmed: false, code: 'http_503' });
+    expect(JSON.stringify(mockAudit.mock.calls)).not.toMatch(/Lønforhandling|Ugentligt|graph-1/);
+    spy.mockRestore();
+  });
+
+  it('records nothing when the meeting is not the caller’s', async () => {
+    mockGet.mockResolvedValueOnce(null);
+    await DELETE(req(), { params });
+    expect(mockAudit).not.toHaveBeenCalled();
   });
 });
 

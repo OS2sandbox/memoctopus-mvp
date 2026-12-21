@@ -11,7 +11,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { VolumeBar } from './VolumeBar';
 import { WaitingForTranscriptionPanel } from './WaitingForTranscriptionPanel';
 import { InterruptedRecordingPanel } from './InterruptedRecordingPanel';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
@@ -25,6 +24,7 @@ import {
   getRecordingSummary, listBatches, deleteAudio,
 } from '@/lib/storage';
 import { startDiarization, finishDiarization } from '@/lib/audio/diarize-client';
+import { reportAuditEvent } from '@/lib/audit/client';
 import {
   micConstraints, loadCaptureMode, saveCaptureMode,
   CAPTURE_MODE_LABELS, type CaptureMode,
@@ -238,6 +238,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   const interimTextRef = useRef('');
   const recordingActiveRef = useRef(false);
+  // The recorder failed on its own and the stop was already reported (so saving afterwards does not report a second stop).
+  const stopReportedRef = useRef(false);
   // Silero VAD instance (created by loadVAD and assigned in startRecording,
   // destroyed on stop/cancel).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -787,6 +789,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     if (resume) nextSeqRef.current = resume.nextSeq;
     // Tracked outside try so the catch can release it if setup fails after getUserMedia
     let stream: MediaStream | null = null;
+    // Whether the start was reported as done: a later setup error must not turn it into a failed start.
+    let startReported = false;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         // Ref, not state: autostart calls startRecording from an effect that may
@@ -857,6 +861,11 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       // corrupt or truncate the final blob.
       recorder.onerror = (e) => {
         console.error('[recorder] error:', e);
+        // The recording ended without the person pressing stop: that is still a stop of the recording.
+        if (!stopReportedRef.current) {
+          stopReportedRef.current = true;
+          reportAuditEvent('meeting.recording_stop', meetingId);
+        }
         // Stop recording cleanly and surface the fault so the user knows the
         // recording was interrupted (rather than seeing a silently empty result).
         recordingActiveRef.current = false;
@@ -880,6 +889,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       recordingActiveRef.current = true;
       setRecordingState('recording');
       setElapsed(Math.floor(resumedAt));
+      // Recording steps are reported as actions (the meeting id only); see lib/audit/client.ts.
+      stopReportedRef.current = false;
+      reportAuditEvent('meeting.recording_start', meetingId);
+      startReported = true;
 
       timerRef.current = setInterval(tick, 500);
 
@@ -898,6 +911,8 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       audioContextRef.current = null;
       analyserRef.current = null;
       console.error('[startRecording]', err);
+      // The microphone or recorder could not be started: a failed start (no details, never the error text).
+      if (!startReported) reportAuditEvent('meeting.recording_start', meetingId, undefined, { outcome: 'error' });
 
       if (err instanceof VadUnavailableError) {
         setError('Optagelsen blev ikke startet, fordi talegenkendelsen ikke kunne indlæses. Genindlæs siden, og prøv igen.');
@@ -921,6 +936,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     stopClarifyTimer();
     setVolumeLevel(0);
     setRecordingState('paused');
+    reportAuditEvent('meeting.recording_pause', meetingId);
 
     // Pause VAD processing, flush the recorded tail, then pause the recorder.
     if (partialTimerRef.current) { clearInterval(partialTimerRef.current); partialTimerRef.current = null; }
@@ -956,6 +972,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     if (analyserRef.current) animFrameRef.current = requestAnimationFrame(pollVolume);
     startClarifyTimer();
     setRecordingState('recording');
+    reportAuditEvent('meeting.recording_resume', meetingId);
     vadRef.current?.start();
   }
 
@@ -1209,6 +1226,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     if (!mediaRecorderRef.current) return 'waiting';
     const recorder = mediaRecorderRef.current;
     recordingActiveRef.current = false;
+    if (!stopReportedRef.current) {
+      stopReportedRef.current = true;
+      reportAuditEvent('meeting.recording_stop', meetingId);
+    }
     clearIntervals();
     vadRef.current?.destroy();
     vadRef.current = null;
@@ -1463,7 +1484,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         ]);
         if (instanceMountedRef.current) return; // remounted (StrictMode) — not a real unmount
         if (m && m.status === 'recording' && !t && !a && !ledger) {
-          await deleteMeeting(meetingId).catch((err) => {
+          await deleteMeeting(meetingId, { trigger: 'auto_empty' }).catch((err) => {
             console.error('[RecordingScreen] abandoned-meeting cleanup failed:', err);
           });
         }
@@ -1477,8 +1498,6 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const minutes = Math.floor((elapsed % 3600) / 60);
   const seconds = elapsed % 60;
   const elapsedFormatted = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-
-  const showLivePanel = recordingState === 'recording' || recordingState === 'paused' || liveSegments.length > 0;
 
   const cancelDialog = (
     <Dialog open={showCancelDialog} onOpenChange={setShowCancelDialog}>

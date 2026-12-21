@@ -89,11 +89,11 @@ async function settleOnce(meetingId: string): Promise<Outcome> {
   if (meeting.status !== 'recording' && meeting.status !== 'processing') return 'saved';
 
   if (!(await getTranscript(meetingId))?.segments.length) {
-    await deleteMeeting(meetingId);
+    await deleteMeeting(meetingId, { trigger: 'auto_empty' });
     return 'empty';
   }
   silentRetakes.add(meetingId);
-  await deleteAudio(meetingId);
+  await deleteAudio(meetingId, { trigger: 'auto_empty' });
   await updateMeeting(meetingId, { status: 'review', audioDeleted: true });
   return 'empty';
 }

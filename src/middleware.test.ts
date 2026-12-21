@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { NextRequest } from 'next/server';
-import { middleware } from './middleware';
+import { config, middleware } from './middleware';
 
 function makeReq(pathname: string, cookies: Record<string, string> = {}): NextRequest {
   const url = `http://localhost${pathname}`;
@@ -42,12 +42,23 @@ describe('middleware', () => {
       expect(res.headers.get('location')).toBe('http://localhost/dashboard');
     });
 
+    it('serves / and drops both cookies (the __Secure- one with Secure) when the layout sent a stale cookie back with ?expired', () => {
+      // Without this, / -> /dashboard -> / loops forever for a cookie whose session row is gone.
+      const res = middleware(makeReq('/?expired=1', { [SESSION_COOKIE]: TOKEN, [SECURE_SESSION_COOKIE]: TOKEN }));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('location')).toBeNull();
+      const cookies = res.headers.getSetCookie();
+      expect(cookies.some((c) => c.startsWith(`${SESSION_COOKIE}=;`))).toBe(true);
+      // The browser ignores a delete of a __Secure- cookie without the Secure attribute.
+      expect(cookies.find((c) => c.startsWith(`${SECURE_SESSION_COOKIE}=;`))).toMatch(/;\s*Secure/i);
+    });
+
     // The middleware only sees that a cookie exists; (app)/layout.tsx is what
     // actually validates it. A cookie that outlives its session row makes the two
     // disagree, and bouncing it to /dashboard just to be sent back here is an
     // infinite loop that locks the user out of the login page. The layout sets
     // this marker precisely to stop that.
-    it('renders the landing page for a rejected session instead of looping', () => {
+    it('still honours the earlier session_expired marker instead of looping', () => {
       const res = middleware(makeReq('/?session_expired=1', { [SESSION_COOKIE]: TOKEN }));
       expect(res.headers.get('location')).toBeNull();
       expect(res.status).toBe(200);
@@ -110,5 +121,20 @@ describe('middleware', () => {
       const res = middleware(makeReq('/settings'));
       expect(res.status).toBe(307);
     });
+  });
+});
+
+// The IdP's POST to the SAML ACS arrives with no session cookie and from another origin: the auth API is outside the matcher.
+describe('middleware matcher', () => {
+  const matcher = new RegExp(`^${config.matcher[0]}$`);
+
+  it.each([
+    ['/api/auth/sso/saml2/sp/acs/kommune', false],
+    ['/api/auth/oauth2/callback/fka', false],
+    ['/api/auth/callback/microsoft', false],
+    ['/', true],
+    ['/admin/users', true],
+  ])('%s -> runs: %s', (pathname, runs) => {
+    expect(matcher.test(pathname)).toBe(runs);
   });
 });
