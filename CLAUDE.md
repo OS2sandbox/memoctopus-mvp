@@ -164,16 +164,20 @@ cannot *start* offline (VAD assets come from the server). `finish.ts`
 (`finishRecording`) is the only code that turns a ledger into the transcript: a stopped
 meeting with untranscribed batches stays `processing` and is settled when its queue
 drains, with the screen open or not. `RecordingRecovery` (mounted in the app layout)
-picks up what a closed tab left. A `recording` meeting with ledger rows is an
-interrupted recording: reopening it offers to resume (the timeline continues from
-where it stopped), finish or delete, and Arkiv and the dashboard list it. The open
+picks up what a closed tab left. Leaving a recording, however it is left, pauses it
+(`leaveRecording`): the speech so far is sealed into the ledger and the meeting stays
+`recording`. A `recording` meeting with ledger rows is a paused recording: reopening it
+shows the same two choices, "fortsæt optagelse" (the timeline continues from where it
+stopped) and "gå til gennemgang →" (finishes it), and Arkiv ("På pause") and the
+dashboard list it. Continuing is refused once the meeting has a referat or its audio is
+deleted. TopBar asks first and waits, through `leave-guard.ts`, until the pause is
+stored; the browser's back button or a meeting tab pause on unmount; a page that goes
+away (`pagehide`: a closed tab, a reload) only gets the beforeunload question. The open
 checkpoint also holds the utterance in progress, so a reload loses seconds, not a run
-of speech. Leaving inside the app is not an interruption: TopBar asks first and runs
-the stop RecordingScreen registered in `leave-guard.ts`, and any other unmount while
-recording (the browser's back button, a meeting tab) stops the same way; the recording
-is settled like a press on stop. Only a page that goes away (`pagehide`: a closed tab,
-a reload) leaves it interrupted. A resumed meeting keeps no playback audio and diarizes
-only its last session.
+of speech. A leave inside the app keeps the session's audio in memory for the tab's
+lifetime (`left-recordings.ts`), so "gå til gennemgang →" stores and diarizes it as the
+stop button would; a closed tab's audio is gone. A resumed meeting keeps no playback
+audio and diarizes only its last session.
 
 **Notes** (`src/lib/storage/notes.ts`, `src/components/note/`, `/note/[id]`): personal
 dictation, started from the dashboard (shortcut N). A note is a `StoredMeeting` with

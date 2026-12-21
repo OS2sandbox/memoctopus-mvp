@@ -138,7 +138,7 @@ describe('ArkivPage — interrupted recordings', () => {
     return { ...stored(id, title), status: 'recording', audioSizeBytes: 0 };
   }
 
-  it('keeps a recording that has ledger rows, badged Afbrudt and opening the meeting', async () => {
+  it('keeps a recording that has ledger rows, badged På pause and opening the meeting', async () => {
     mockGetAllMeetings.mockResolvedValue([leftRecording('r1', 'Budgetmøde'), leftRecording('r2', 'Opgivet møde')]);
     mockListRecordingIds.mockResolvedValue(['r1']);
 
@@ -146,7 +146,7 @@ describe('ArkivPage — interrupted recordings', () => {
 
     const link = await screen.findByRole('link', { name: /Budgetmøde/ });
     expect(link).toHaveAttribute('href', '/meeting/r1');
-    expect(within(link).getByText('Afbrudt')).toBeInTheDocument();
+    expect(within(link).getByText('På pause')).toBeInTheDocument();
     expect(screen.queryByText('Opgivet møde')).toBeNull();
     expect(screen.getByText('1 møder')).toBeInTheDocument();
   });
@@ -167,7 +167,7 @@ describe('ArkivPage — interrupted recordings', () => {
     const arkiv = render(<ArkivPage />);
     await waitFor(() => expect(mockGetAllMeetings).toHaveBeenCalled());
     await act(async () => {});
-    expect(!!within(arkiv.container).queryByText('Afbrudt')).toBe(interrupted);
+    expect(!!within(arkiv.container).queryByText('På pause')).toBe(interrupted);
     arkiv.unmount();
 
     const banner = render(<InterruptedRecordingBanner />);

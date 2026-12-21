@@ -187,9 +187,9 @@ describe('ArchiveMeetingRow — status badge', () => {
   });
 
   // Left mid-meeting with transcribed batches saved: the meeting page offers to resume it.
-  it('shows "Afbrudt" for an interrupted recording and opens the meeting', () => {
+  it('shows "På pause" for an interrupted recording and opens the meeting', () => {
     renderRow(makeRow({ id: 'abc', status: 'recording', interrupted: true }));
-    expect(screen.getByText('Afbrudt')).toBeInTheDocument();
+    expect(screen.getByText('På pause')).toBeInTheDocument();
     expect(screen.queryByText('Optager')).toBeNull();
     expect(screen.getByRole('link', { name: /Ugentligt statusmøde/ })).toHaveAttribute('href', '/meeting/abc');
   });
@@ -197,7 +197,7 @@ describe('ArchiveMeetingRow — status badge', () => {
   // The Arkiv decides what is interrupted; the row does not work it out a second time.
   it('takes the interrupted flag as given', () => {
     renderRow(makeRow({ status: 'processing', interrupted: true }));
-    expect(screen.getByText('Afbrudt')).toBeInTheDocument();
+    expect(screen.getByText('På pause')).toBeInTheDocument();
   });
 
   it('shows the raw status string for an unknown status', () => {

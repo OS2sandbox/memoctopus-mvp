@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { setLeaveGuard, isLeaveGuarded, useLeaveGuard, stopBeforeLeaving } from './leave-guard';
+import { setLeaveGuard, isLeaveGuarded, useLeaveGuard, pauseBeforeLeaving } from './leave-guard';
 
 function leave(): boolean {
   const event = new Event('beforeunload', { cancelable: true });
@@ -42,7 +42,7 @@ describe('leave guard', () => {
     expect(leave()).toBe(false);
   });
 
-  it('stops the recording with the stop registered last, and waits for it', async () => {
+  it('pauses the recording with the pause registered last, and waits for it', async () => {
     let finish = () => {};
     const first = vi.fn(stop);
     const latest = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
@@ -50,7 +50,7 @@ describe('leave guard', () => {
     setLeaveGuard(latest);
 
     let stopped = false;
-    const leaving = stopBeforeLeaving().then(() => { stopped = true; });
+    const leaving = pauseBeforeLeaving().then(() => { stopped = true; });
     await Promise.resolve();
     expect(latest).toHaveBeenCalledTimes(1);
     expect(first).not.toHaveBeenCalled();
@@ -61,7 +61,7 @@ describe('leave guard', () => {
     expect(stopped).toBe(true);
   });
 
-  it('has nothing to stop when no recording guards leaving', async () => {
-    await expect(stopBeforeLeaving()).resolves.toBeUndefined();
+  it('has nothing to pause when no recording guards leaving', async () => {
+    await expect(pauseBeforeLeaving()).resolves.toBeUndefined();
   });
 });

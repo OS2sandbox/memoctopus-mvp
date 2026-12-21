@@ -11,7 +11,7 @@ import { useSession } from '@/lib/auth-client';
 import { signOutAfterFlush } from '@/lib/sign-out';
 import { clearPendingUploads } from '@/lib/pending-upload';
 import { useReviewAudio } from '@/lib/review-audio-context';
-import { useLeaveGuard, stopBeforeLeaving } from '@/lib/recording/leave-guard';
+import { useLeaveGuard, pauseBeforeLeaving } from '@/lib/recording/leave-guard';
 import { useOnboarding } from '@/lib/onboarding/context';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 import { useMe } from '@/lib/hooks/use-me';
@@ -27,7 +27,7 @@ export function TopBar() {
   const { hasAudio } = useReviewAudio();
   const recording = useLeaveGuard();
   const [leaveHref, setLeaveHref] = useState<string | null>(null);
-  // The recording is being stopped before leaving; the dialog stays until it is stored.
+  // The recording is being paused before leaving; the dialog stays until it is stored.
   const [stoppingToLeave, setStoppingToLeave] = useState(false);
   const [isPending, startTransition] = useTransition();
   const { openWelcome } = useOnboarding();
@@ -60,16 +60,16 @@ export function TopBar() {
     });
   }
 
-  // Navigates only once the recording is stopped and stored, so it is settled like
-  // pressing stop rather than left interrupted.
+  // Navigates only once the recording is paused and what it recorded is stored, so it
+  // can be continued or finished when the meeting is opened again.
   async function stopAndLeave() {
     if (!leaveHref) return;
     setStoppingToLeave(true);
     try {
-      await stopBeforeLeaving();
+      await pauseBeforeLeaving();
       navigate(leaveHref);
     } catch (err) {
-      console.error('[TopBar] stopping the recording before leaving failed, staying on it:', err);
+      console.error('[TopBar] pausing the recording before leaving failed, staying on it:', err);
     } finally {
       setStoppingToLeave(false);
       setLeaveHref(null);
@@ -111,13 +111,13 @@ export function TopBar() {
           <DialogHeader>
             <DialogTitle>Forlad optagelsen?</DialogTitle>
             <DialogDescription>
-              Optagelsen stoppes og gemmes, før du forlader siden. Du kan ikke fortsætte den bagefter.
+              Optagelsen sættes på pause og gemmes, før du forlader siden. Når du åbner mødet igen, kan du fortsætte optagelsen eller gå til gennemgang.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="secondary" disabled={stoppingToLeave} onClick={() => setLeaveHref(null)}>Bliv</Button>
             <Button disabled={stoppingToLeave} onClick={() => void stopAndLeave()}>
-              {stoppingToLeave ? 'Stopper optagelsen…' : 'Forlad og stop optagelse'}
+              {stoppingToLeave ? 'Sætter optagelsen på pause…' : 'Forlad og sæt på pause'}
             </Button>
           </DialogFooter>
         </DialogContent>

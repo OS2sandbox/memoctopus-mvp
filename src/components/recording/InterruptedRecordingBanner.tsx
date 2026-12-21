@@ -40,7 +40,7 @@ export function InterruptedRecordingBanner() {
           display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap',
           fontFamily: 'var(--mono)', fontSize: 12.5, padding: '2px 0',
         }}>
-          <span style={{ color: 'var(--muted)' }}>optagelsen blev afbrudt</span>
+          <span style={{ color: 'var(--muted)' }}>optagelsen er sat på pause</span>
           <span style={{ color: 'var(--ink)', flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {m.title}
           </span>

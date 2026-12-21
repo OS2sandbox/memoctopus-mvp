@@ -443,25 +443,25 @@ describe('TopBar — leaving a recording asks first', () => {
     setLeaveGuard(null);
   });
 
-  it('opens a confirm dialog that promises no resuming instead of navigating', () => {
+  it('opens a confirm dialog that says the recording can be continued, instead of navigating', () => {
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
 
     const dialog = screen.getByRole('dialog', { name: 'Forlad optagelsen?' });
-    expect(dialog).toHaveTextContent('Du kan ikke fortsætte den bagefter.');
+    expect(dialog).toHaveTextContent('Når du åbner mødet igen, kan du fortsætte optagelsen eller gå til gennemgang.');
     expect(mockPush).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
   });
 
-  it('stops the recording and navigates only once the stop is stored', async () => {
+  it('pauses the recording and navigates only once it is stored', async () => {
     let stored = () => {};
     stop.mockImplementation(() => new Promise<void>((resolve) => { stored = resolve; }));
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
 
     expect(stop).toHaveBeenCalledTimes(1);
-    expect(await screen.findByRole('button', { name: 'Stopper optagelsen…' })).toBeDisabled();
+    expect(await screen.findByRole('button', { name: 'Sætter optagelsen på pause…' })).toBeDisabled();
     expect(mockPush).not.toHaveBeenCalled();
 
     await act(async () => { stored(); });
@@ -469,15 +469,14 @@ describe('TopBar — leaving a recording asks first', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
-  // The recording screen's guard rejects like this when the stop fails or finds no
-  // speech ('keeps the user on the recording with its message…' in RecordingScreen.test.tsx).
-  it('stays on the recording when stopping it fails', async () => {
-    stop.mockRejectedValue(new Error("stopping the recording ended 'failed'"));
+  // The recording screen's guard rejects when storing what was recorded fails.
+  it('stays on the recording when pausing it fails', async () => {
+    stop.mockRejectedValue(new Error('QuotaExceededError'));
     vi.spyOn(console, 'error').mockImplementation(() => {});
     renderTopBar();
     fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
     await act(async () => {
-      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og stop optagelse' }));
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
     });
 
     expect(mockPush).not.toHaveBeenCalled();

@@ -12,7 +12,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { WaitingForTranscriptionPanel } from './WaitingForTranscriptionPanel';
-import { InterruptedRecordingPanel } from './InterruptedRecordingPanel';
+import { InterruptedRecordingPanel, type ResumeBlocked } from './InterruptedRecordingPanel';
 import { OnboardingHint } from '@/components/onboarding/OnboardingHint';
 import { OnboardingTooltip } from '@/components/onboarding/OnboardingTooltip';
 import { formatDuration, formatFileSize } from '@/lib/utils';
@@ -35,6 +35,8 @@ import {
   type VadBatchState,
 } from '@/lib/audio/vad-batch';
 import { getBatchQueue } from '@/lib/recording/batch-queue';
+import { recordLeave, leftAudio, forgetLeave, type LeftAudio } from '@/lib/recording/left-recordings';
+import { getMinutes } from '@/lib/storage/minutes';
 import { connectivity, useConnectivity } from '@/lib/recording/connectivity';
 import { addMissedSlice, fillGaps, spanOf, type CaptionGap, type TimeRange, type TranscribedSpan } from '@/lib/recording/caption-gaps';
 import { setLeaveGuard } from '@/lib/recording/leave-guard';
@@ -214,7 +216,12 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const [waitingForQueue, setWaitingForQueue] = useState(false);
   // Opened on a recording that was left mid-meeting; the screen offers to resume,
   // finish or delete it until one is chosen.
-  const [interrupted, setInterrupted] = useState<RecordingSummary | null>(null);
+  const [interrupted, setInterrupted] = useState<{
+    summary: RecordingSummary;
+    resumeBlocked: ResumeBlocked;
+    // Left inside this tab as a first session: going to Gennemgang keeps its audio.
+    keepsAudio: boolean;
+  } | null>(null);
   // True when the transcription server keeps answering with no text — the batch
   // transcript still works, but the live interim captions won't show. A lost
   // connection is reported by connectivity instead.
@@ -311,16 +318,17 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     archiveFailed: boolean;
   } | null>(null);
   const settlingRef = useRef(false);
-  // The stop in progress. The stop button and leaving through the app's navigation
-  // share it, so a recording is stopped, stored and diarized once.
+  // The stop in progress. A double click on stop shares it, so a recording is
+  // stopped, stored and diarized once.
   const stopRef = useRef<Promise<StopOutcome> | null>(null);
-  // Stopped by the app's own navigation, which decides where to go next.
+  // Left (paused) by navigation, which decides where to go next.
   const leavingRef = useRef(false);
   // The page itself is going away (tab closed, reloaded, left for another site). It
   // never unmounts this screen then, so an unmount without it is navigation in the app.
   const pageHidingRef = useRef(false);
-  // A resume of an interrupted recording is starting; a second click must not start another.
-  const resumingRef = useRef(false);
+  // A choice on the interrupted panel is being carried out; a second click (a double
+  // click, or the other button) must not start another.
+  const choosingRef = useRef(false);
   // PCM accumulation for live transcription (16 kHz Int16 frames from the AudioWorklet).
   const pcmFramesRef = useRef<Int16Array[]>([]);
   // Frame index into pcmFramesRef where the current utterance started (with pre-roll).
@@ -947,7 +955,7 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       setElapsed(Math.floor(resumedAt));
       // Recording steps are reported as actions (the meeting id only); see lib/audit/client.ts.
       stopReportedRef.current = false;
-      reportAuditEvent('meeting.recording_start', meetingId);
+      reportAuditEvent(resume ? 'meeting.recording_resume' : 'meeting.recording_start', meetingId);
       startReported = true;
 
       timerRef.current = setInterval(tick, 500);
@@ -1051,10 +1059,20 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       return;
     }
     void (async () => {
+      // Leaving this recording in this tab may still be storing its last batch.
+      const left = await leftAudio(meetingId);
       const [meeting, summary] = await Promise.all([getMeeting(meetingId), getRecordingSummary(meetingId)]);
       if (summary) nextSeqRef.current = summary.nextSeq;
-      if (summary && meeting?.status === 'recording') setInterrupted(summary);
-      else if (summary && meeting?.status === 'processing') await finishWithoutAudio();
+      if (summary && meeting?.status === 'recording') {
+        // A re-recording of a meeting that already has a referat is only finished:
+        // continuing it would append to a recording the referat no longer matches.
+        const minutes = await getMinutes(meetingId);
+        setInterrupted({
+          summary,
+          resumeBlocked: minutes ? 'minutes' : meeting.audioDeleted ? 'audio_deleted' : null,
+          keepsAudio: left !== null && left.resumedAt === undefined,
+        });
+      } else if (summary && meeting?.status === 'processing') await finishWithoutAudio();
       else if (isActiveRecording) router.replace('/dashboard');
     })().catch((err: unknown) => {
       console.error('[RecordingScreen] reading the recording ledger failed:', err);
@@ -1066,8 +1084,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   // Continues an interrupted recording as a new session: batches the interruption
   // left untranscribed are sent again, and the earlier text is shown (see below).
   async function resumeInterrupted(summary: RecordingSummary) {
-    if (resumingRef.current) return;
-    resumingRef.current = true;
+    if (choosingRef.current) return;
+    choosingRef.current = true;
+    // A resumed recording keeps no playback audio, so the earlier session's is dropped.
+    forgetLeave(meetingId);
     try {
       try {
         await queue.adoptPersisted();
@@ -1078,7 +1098,31 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       }
       await startRecording({ nextSeq: summary.nextSeq, session: summary.nextSession, timelineEnd: summary.timelineEnd });
     } finally {
-      resumingRef.current = false;
+      choosingRef.current = false;
+    }
+  }
+
+  // "gå til gennemgang →" on a recording that was left: ends it. One left inside this
+  // tab still has its audio, which is kept and diarized as the stop button would.
+  async function finishLeftRecording() {
+    if (choosingRef.current) return;
+    choosingRef.current = true;
+    try {
+      reportAuditEvent('meeting.recording_stop', meetingId);
+      const left = await leftAudio(meetingId);
+      forgetLeave(meetingId);
+      if (!left) {
+        await finishWithoutAudio();
+        return;
+      }
+      setInterrupted(null);
+      setRecordingState('stopped');
+      setIsUploading(true);
+      resumedAtRef.current = left.resumedAt;
+      stoppedRef.current = await keepAudio(left.blob, left.mimeType, left.durationSeconds);
+      if (await settleStoppedRecording() === 'saved') openReview();
+    } finally {
+      choosingRef.current = false;
     }
   }
 
@@ -1269,29 +1313,10 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     return { start: utteranceStartRef.current, end: currentElapsed(), audio };
   }
 
-  // The stop button: settles the recording and opens the review once it is saved.
-  async function stopAndSave() {
-    // A second click gets the first stop's outcome; only the first opens the review.
-    const first = !stopRef.current;
-    if (await stopAndSettle() === 'saved' && first) openReview();
-  }
-
-  // Stops recording and settles what was recorded; a second call while the first is
-  // in progress (a double click, or leaving while the stop button stops) gets the
-  // first one's outcome.
-  function stopAndSettle(): Promise<StopOutcome> {
-    stopRef.current ??= stopAndSettleOnce();
-    return stopRef.current;
-  }
-
-  async function stopAndSettleOnce(): Promise<StopOutcome> {
-    if (!mediaRecorderRef.current) return 'waiting';
-    const recorder = mediaRecorderRef.current;
+  // Everything that listens stops: the VAD, the PCM worklet, the audio context and
+  // the timers. The recorder itself is stopped by the caller.
+  function releaseMicrophone() {
     recordingActiveRef.current = false;
-    if (!stopReportedRef.current) {
-      stopReportedRef.current = true;
-      reportAuditEvent('meeting.recording_stop', meetingId);
-    }
     clearIntervals();
     vadRef.current?.destroy();
     vadRef.current = null;
@@ -1299,26 +1324,26 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     pcmWorkletNodeRef.current = null;
     audioContextRef.current?.close();
     audioContextRef.current = null;
+  }
 
-    // Compute accurate duration from refs before resuming the recorder (which would
-    // change recorder.state). The React `elapsed` state may be up to 500 ms stale,
-    // and doesn't account for the ongoing pause when stopped while paused.
+  // How far the meeting's timeline has reached, from refs: the React `elapsed` state
+  // may be up to 500 ms stale, and misses the ongoing pause when stopped while paused.
+  function recordedSeconds(recorder: MediaRecorder): number {
     const ongoingPauseMs = recorder.state === 'paused' ? Date.now() - pauseStartRef.current : 0;
-    const durationSeconds = Math.max(0, Math.floor(
-      (Date.now() - startTimeRef.current - pausedDurationRef.current - ongoingPauseMs) / 1000
-    ));
+    return Math.max(0, (Date.now() - startTimeRef.current - pausedDurationRef.current - ongoingPauseMs) / 1000);
+  }
 
-    // Resume before stopping so the recorder flushes its buffer into a
-    // final ondataavailable event — paused recorders may not do this reliably.
+  // Stops the recorder (at once, before anything is awaited) and resolves once it has
+  // flushed its final chunk, but NEVER hangs on it. A recorder whose audio device was
+  // disrupted mid-recording (e.g. another app — a screen/video recorder — grabbed the
+  // mic) can already be 'inactive' or never emit 'stop', and recorder.stop() then
+  // throws InvalidStateError. The transcript comes from the VAD batches (not this
+  // blob), so a stuck recorder must not block it.
+  function stopRecorder(recorder: MediaRecorder): Promise<void> {
+    // Resume first so the recorder flushes its buffer into a final ondataavailable
+    // event — paused recorders may not do this reliably.
     if (recorder.state === 'paused') recorder.resume();
-
-    // Wait for the recorder to flush its final chunk, but NEVER hang on it. A
-    // recorder whose audio device was disrupted mid-recording (e.g. another app —
-    // a screen/video recorder — grabbed the mic) can already be 'inactive' or
-    // never emit 'stop', and recorder.stop() then throws InvalidStateError. The
-    // final transcript comes from the VAD batches (not this blob), so a stuck
-    // recorder must not block transcript assembly + diarization below.
-    await new Promise<void>((resolve) => {
+    return new Promise<void>((resolve) => {
       if (recorder.state === 'inactive') { resolve(); return; }
       let settled = false;
       const finish = () => { if (!settled) { settled = true; resolve(); } };
@@ -1327,20 +1352,16 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       setTimeout(finish, 5000); // fallback: a stuck recorder can't hang the flow
       try { recorder.stop(); } catch { finish(); }
     });
-    recorder.stream.getTracks().forEach((t) => t.stop());
+  }
 
-    setRecordingState('stopped');
-    setIsUploading(true);
-
-    const mimeType = recorder.mimeType || 'audio/webm';
-    const blob = new Blob(chunksRef.current, { type: mimeType });
-    // Diarize the full recording in parallel with transcription, but DON'T block on
-    // it — the transcript is saved and shown with default labels, and speaker labels
-    // are patched in (and the review screen refreshed) when diarization lands.
-    // Offline, it is started once the transcript is saved.
-    // A resumed recording's earlier sessions have no audio left, so none is kept.
-    // Otherwise the audio is stored for playback now, before anything can settle the
-    // recording, so whoever settles it sees that it has audio.
+  // What settling a stopped recording needs from its audio. Diarization runs in
+  // parallel with transcription without blocking it: the transcript is saved and shown
+  // with default labels, and speaker labels are patched in (and the review screen
+  // refreshed) when it lands. Offline, it is started once the transcript is saved.
+  // A resumed recording's earlier sessions have no audio left, so none is kept.
+  // Otherwise the audio is stored for playback now, before anything can settle the
+  // recording, so whoever settles it sees that it has audio.
+  async function keepAudio(blob: Blob, mimeType: string, durationSeconds: number) {
     let archiveFailed = false;
     if (resumedAtRef.current === undefined) {
       try {
@@ -1351,10 +1372,80 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
         archiveFailed = true;
       }
     }
-    stoppedRef.current = {
+    return {
       blob, archiveFailed,
       diarization: connectivity.isOnline() ? startDiarization(meetingId, blob) : null,
     };
+  }
+
+  // Leaving mid-recording pauses it, however it is left: what was said is sealed and
+  // queued, the microphone released, and the meeting stays `recording` with its
+  // batches in the ledger, so reopening it offers to continue or go to Gennemgang.
+  // Resolves, once the batches are stored, with the session's audio, for a leave
+  // inside the app to hold (left-recordings); a closed tab's goes with the page.
+  // Null when nothing was said, which leaves no batch: such a meeting is removed.
+  async function leaveRecording(): Promise<LeftAudio | null> {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') return null;
+    leavingRef.current = true;
+    setLeaveGuard(null);
+    if (recorder.state === 'recording') reportAuditEvent('meeting.recording_pause', meetingId);
+    const reached = recordedSeconds(recorder);
+    flushUtteranceInProgress();
+    sealCurrentBatch(vadBatchStateRef.current);
+    enqueueSealedBatches();
+    // Resuming continues the timeline from here, silence after the last speech included.
+    if (nextSeqRef.current > 0) {
+      const seq = nextSeqRef.current - 1;
+      writeBatch(() => queue.markRecordedUntil(seq, reached));
+    }
+    releaseMicrophone();
+    mediaRecorderRef.current = null;
+    await stopRecorder(recorder);
+    recorder.stream.getTracks().forEach((t) => t.stop());
+    await batchWritesRef.current;
+    if (nextSeqRef.current === 0) return null;
+    const mimeType = recorder.mimeType || 'audio/webm';
+    return {
+      blob: new Blob(chunksRef.current, { type: mimeType }),
+      mimeType,
+      durationSeconds: Math.floor(reached),
+      resumedAt: resumedAtRef.current,
+    };
+  }
+
+  // The stop button: settles the recording and opens the review once it is saved.
+  async function stopAndSave() {
+    // A second click gets the first stop's outcome; only the first opens the review.
+    const first = !stopRef.current;
+    if (await stopAndSettle() === 'saved' && first) openReview();
+  }
+
+  // Stops recording and settles what was recorded; a second call while the first is
+  // in progress (a double click) gets the first one's outcome.
+  function stopAndSettle(): Promise<StopOutcome> {
+    stopRef.current ??= stopAndSettleOnce();
+    return stopRef.current;
+  }
+
+  async function stopAndSettleOnce(): Promise<StopOutcome> {
+    if (!mediaRecorderRef.current) return 'waiting';
+    const recorder = mediaRecorderRef.current;
+    if (!stopReportedRef.current) {
+      stopReportedRef.current = true;
+      reportAuditEvent('meeting.recording_stop', meetingId);
+    }
+    releaseMicrophone();
+    const durationSeconds = Math.floor(recordedSeconds(recorder));
+    await stopRecorder(recorder);
+    recorder.stream.getTracks().forEach((t) => t.stop());
+
+    setRecordingState('stopped');
+    setIsUploading(true);
+
+    const mimeType = recorder.mimeType || 'audio/webm';
+    const blob = new Blob(chunksRef.current, { type: mimeType });
+    stoppedRef.current = await keepAudio(blob, mimeType, durationSeconds);
 
     // Seal the remaining speech into the final partial batch. Earlier batches were
     // queued as they sealed, so most of them usually have their text already.
@@ -1432,19 +1523,14 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
 
   const recordingNow = recordingState === 'recording' || recordingState === 'paused';
 
-  // The app's own navigation stops the recording through this guard before it leaves,
-  // and the leaver goes where it was headed rather than to the review. A stop that
-  // failed or found no speech rejects, so the leaver stays on this screen, where its
-  // message is. The browser asks before a tab close or reload, which leaves the
-  // recording interrupted.
+  // The app's own navigation (the top bar) pauses the recording through this guard
+  // and waits for its batches to be stored before it leaves. A tab close or reload
+  // only gets the browser's question; what the checkpoints stored is then reopened as
+  // a paused recording too.
   useEffect(() => {
     setLeaveGuard(recordingNow ? async () => {
-      leavingRef.current = true;
-      const outcome = await stopAndSettle();
-      if (outcome === 'failed' || outcome === 'empty') {
-        leavingRef.current = false;
-        throw new Error(`stopping the recording ended '${outcome}'`);
-      }
+      recordLeave(meetingId, leaveRecording());
+      await leftAudio(meetingId);
     } : null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [recordingNow]);
@@ -1520,56 +1606,45 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     };
   }, []);
 
-  // Leaving mid-recording inside the app other than through the guard above (the
-  // browser's back button, a meeting tab) stops and saves the recording, as the
-  // guard does; the leaver goes where it was headed. Only when the page itself goes
-  // away (a closed tab: it unmounts nothing, but tests and a dying page may) is the
-  // recording kept as interrupted: the open batch, with the utterance in progress,
-  // is sealed and queued (the queue outlives this screen), and the meeting stays
-  // `recording` with ledger rows. A recording that left nothing behind — no
-  // transcript, no saved audio and no ledger rows — is deleted, so it doesn't
-  // clutter the Arkiv. The async read also doubles as a StrictMode guard: dev's
-  // mount→cleanup→mount remounts before the read resolves, so instanceMountedRef is
-  // true again and we skip.
+  // Leaving mid-recording other than through the guard above pauses the recording the
+  // same way: the browser's back button or a meeting tab (an unmount inside the app,
+  // which keeps the session's audio), or a page that goes away (a closed tab: it
+  // unmounts nothing, but tests and a dying page may). A recording that left nothing
+  // behind — no transcript, no saved audio and no ledger rows — is deleted, so it
+  // doesn't clutter the Arkiv. The async read also doubles as a StrictMode guard:
+  // dev's mount→cleanup→mount remounts before the read resolves, so
+  // instanceMountedRef is true again and we skip.
   const instanceMountedRef = useRef(false);
   useEffect(() => {
     instanceMountedRef.current = true;
     return () => {
       instanceMountedRef.current = false;
       const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== 'inactive' && !pageHidingRef.current) {
-        setLeaveGuard(null);
-        leavingRef.current = true;
-        void stopAndSettle().catch((err: unknown) => {
-          console.error('[RecordingScreen] stopping on leave failed, the recording stays interrupted:', err);
-        });
-        return;
-      }
       if (recorder && recorder.state !== 'inactive') {
-        flushUtteranceInProgress();
-        sealCurrentBatch(vadBatchStateRef.current);
-        enqueueSealedBatches();
+        const leaving = leaveRecording();
+        if (pageHidingRef.current) {
+          void leaving.catch((err: unknown) => {
+            console.error('[RecordingScreen] pausing the recording as the page goes failed:', err);
+          });
+        } else {
+          recordLeave(meetingId, leaving);
+        }
       }
       setLeaveGuard(null);
-      recordingActiveRef.current = false;
-      clearIntervals();
-      vadRef.current?.destroy();
-      vadRef.current = null;
-      pcmWorkletNodeRef.current?.disconnect();
-      pcmWorkletNodeRef.current = null;
-      audioContextRef.current?.close();
-      audioContextRef.current = null;
+      releaseMicrophone();
       if (recorder && recorder.state !== 'inactive') recorder.stop();
       recorder?.stream.getTracks().forEach((t) => t.stop());
       mediaRecorderRef.current = null;
 
       void (async () => {
+        await leftAudio(meetingId);
         await batchWritesRef.current;
         const [m, t, a, ledger] = await Promise.all([
           getMeeting(meetingId), getTranscript(meetingId), getAudio(meetingId), getRecordingSummary(meetingId),
         ]);
         if (instanceMountedRef.current) return; // remounted (StrictMode) — not a real unmount
         if (m && m.status === 'recording' && !t && !a && !ledger) {
+          forgetLeave(meetingId);
           await deleteMeeting(meetingId, { trigger: 'auto_empty' }).catch((err) => {
             console.error('[RecordingScreen] abandoned-meeting cleanup failed:', err);
           });
@@ -1608,10 +1683,11 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
     return (
       <div style={{ minHeight: 'calc(100vh - 56px - 47px)', padding: isMobile ? '24px 20px 24px' : '32px 48px 24px' }}>
         <InterruptedRecordingPanel
-          savedSeconds={interrupted.timelineEnd}
-          onResume={() => void resumeInterrupted(interrupted)}
-          onFinish={() => void finishWithoutAudio()}
-          onDelete={() => setShowCancelDialog(true)}
+          savedSeconds={interrupted.summary.timelineEnd}
+          resumeBlocked={interrupted.resumeBlocked}
+          keepsAudio={interrupted.keepsAudio}
+          onResume={() => void resumeInterrupted(interrupted.summary)}
+          onFinish={() => void finishLeftRecording()}
         />
         {error && (
           <div style={{
