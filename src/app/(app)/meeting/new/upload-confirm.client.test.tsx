@@ -944,6 +944,28 @@ describe('UploadConfirmScreen — several files', () => {
     expect(mockTranscribeBatchesOnServer).not.toHaveBeenCalled();
   });
 
+  it('says the files are too large, and sends nothing, when one passes the per-file limit', async () => {
+    const big = makeFile('stor.wav', 1);
+    Object.defineProperty(big, 'size', { value: 600 * 1024 * 1024 });
+    await act(async () => {
+      render(<UploadConfirmScreen files={[makeFile('a.mp3', 10), big]} onCancel={vi.fn()} />);
+    });
+
+    expect(screen.getByText(/højst fylde 500 MB/)).toBeInTheDocument();
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(mockCreateMeeting).not.toHaveBeenCalled();
+  });
+
+  it('says the files are too large when the server refuses them (413)', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 413, blob: async () => new Blob() });
+    await act(async () => {
+      render(<UploadConfirmScreen files={abc()} onCancel={vi.fn()} />);
+    });
+
+    expect(screen.getByText(/højst fylde 500 MB/)).toBeInTheDocument();
+    expect(mockCreateMeeting).not.toHaveBeenCalled();
+  });
+
   it('does not join a single file', async () => {
     const file = makeFile('solo.mp3', 10);
     await renderAndWaitForDone(file);

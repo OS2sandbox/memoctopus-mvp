@@ -9,6 +9,7 @@ import { createMeeting, saveAudio, saveTranscript, updateMeeting, deleteMeeting 
 import type { StoredMeeting } from '@/lib/storage/db';
 import type { TranscriptSegment } from '@/types';
 import { isDefaultSpeakerLabel } from '@/lib/audio/speaker-labels';
+import { CONCAT_TOO_LARGE_MESSAGE, exceedsConcatLimits } from '@/lib/audio/concat-limits';
 
 // Deterministic waveform — doubles as the progress bar fill indicator.
 const WAVE = Array.from({ length: 92 }, (_, i) =>
@@ -28,6 +29,13 @@ function baseName(file: File): string {
   return file.name.replace(/\.[^.]+$/, '');
 }
 
+// Too large to join: its message is the one the user sees.
+class FilesTooLarge extends Error {
+  constructor() {
+    super(CONCAT_TOO_LARGE_MESSAGE);
+  }
+}
+
 /**
  * Joins several recordings of one meeting, in the order given, into one FLAC on
  * the server, so the rest of the upload pipeline (and its single diarization
@@ -35,9 +43,11 @@ function baseName(file: File): string {
  * recording, from the part lengths the server measured on what it joined.
  */
 async function joinInOrder(files: File[]): Promise<{ file: File; parts: NonNullable<StoredMeeting['audioParts']> }> {
+  if (exceedsConcatLimits(files.map((f) => f.size))) throw new FilesTooLarge();
   const form = new FormData();
   for (const f of files) form.append('audio', f);
   const res = await fetch('/api/audio/concat', { method: 'POST', body: form });
+  if (res.status === 413) throw new FilesTooLarge();
   if (!res.ok) throw new Error(`POST /api/audio/concat answered ${res.status}`);
   const header = res.headers.get('X-Audio-Part-Seconds') ?? '';
   const seconds = z.array(z.number().finite().nonnegative()).length(files.length)
@@ -125,6 +135,7 @@ export function UploadConfirmScreen({ files, onCancel }: Props) {
           try {
             ({ file, parts: audioParts } = await joinInOrder(files));
           } catch (err) {
+            if (err instanceof FilesTooLarge) throw err;
             console.error('[upload-confirm] joining the files failed:', err);
             throw new Error('Lydfilerne kunne ikke samles. Prøv igen, eller upload filerne én ad gangen.');
           }

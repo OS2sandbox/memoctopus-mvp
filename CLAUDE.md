@@ -186,6 +186,9 @@ temp dir, and the single-file pipeline runs on that, so diarization stays one pa
 Each file is decoded to 16 kHz PCM before joining, so the route can report every part's
 exact length (`X-Audio-Part-Seconds`); the meeting keeps them as `audioParts`, and
 Gennemgang and the copied transcript mark where each file after the first begins.
+The route holds the files in memory, so it takes at most 500 MB a file and 1 GB in all
+(`src/lib/audio/concat-limits.ts`), counting the body as it arrives; the upload screen
+checks the same limits before sending.
 A meeting made from an upload carries `deleteOriginalReminder`, and Gennemgang reminds
 the user, by the player, to delete the original file from their device.
 
