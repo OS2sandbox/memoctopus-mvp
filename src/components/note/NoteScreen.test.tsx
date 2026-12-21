@@ -14,7 +14,10 @@ const router = { push, replace };
 vi.mock('next/navigation', () => ({ useRouter: () => router }));
 
 const downloadExport = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/export-client', () => ({ downloadExport }));
+vi.mock('@/lib/export-client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/export-client')>()),
+  downloadExport,
+}));
 
 // The test plays the VAD's part by calling the speech-end callback the screen handed it.
 const vad = vi.hoisted(() => ({ start: vi.fn(), destroy: vi.fn() }));
@@ -226,7 +229,9 @@ describe('NoteScreen', () => {
 
     await waitFor(async () => expect((await getNote(id))?.note.title).toBe('Indkøb'));
     fireEvent.click(screen.getByRole('button', { name: 'hent som PDF' }));
-    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith(expect.objectContaining({ title: 'Indkøb' })));
+    await waitFor(() => expect(downloadExport).toHaveBeenCalledWith(
+      expect.objectContaining({ title: 'Indkøb', filename: 'Indkøb.pdf' }),
+    ));
   });
 
   it('falls back to the date title when the title is emptied', async () => {
@@ -337,12 +342,14 @@ describe('NoteScreen', () => {
     }
   });
 
+  // Regression: every note downloaded as note.docx or note.pdf, whatever it was called.
   it.each([
-    { label: 'hent som Word', format: 'docx', filename: 'note.docx' },
-    { label: 'hent som PDF', format: 'pdf', filename: 'note.pdf' },
-  ])('exports the text through $label', async ({ label, format, filename }) => {
+    { label: 'hent som Word', format: 'docx', filename: 'test note.docx' },
+    { label: 'hent som PDF', format: 'pdf', filename: 'test note.pdf' },
+  ])('exports the text through $label, named after the note', async ({ label, format, filename }) => {
     downloadExport.mockResolvedValue(undefined);
     const id = await noteWith('Hej verden');
+    await saveNoteTitle(id, 'test note');
     render(<NoteScreen noteId={id} autostart={false} />, { wrapper: TooltipProvider });
 
     await waitFor(() => expect(textField().value).toBe('Hej verden'));

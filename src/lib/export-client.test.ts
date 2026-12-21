@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { downloadExport } from './export-client';
+import { downloadExport, fileNameFor } from './export-client';
 
 const OPTIONS = {
   meetingId: 'mtg-1',
@@ -57,5 +57,23 @@ describe('downloadExport', () => {
 
     await expect(downloadExport(OPTIONS)).rejects.toThrow('Eksport fejlede');
     expect(clicked).toHaveLength(0);
+  });
+});
+
+describe('fileNameFor', () => {
+  it.each([
+    ['test note', 'docx', 'test note.docx'],
+    ['Note · 10. december', 'pdf', 'Note · 10. december.pdf'],
+    ['Møde 14:00 / budget?', 'docx', 'Møde 14-00 - budget-.docx'],
+    ['  to   mellemrum  ', 'pdf', 'to mellemrum.pdf'],
+    ['Slutter med punktum.', 'docx', 'Slutter med punktum.docx'],
+    ['', 'docx', 'note.docx'],
+    ['...', 'pdf', 'note.pdf'],
+  ])('%j as %s is %j', (title, extension, expected) => {
+    expect(fileNameFor(title, extension, 'note')).toBe(expected);
+  });
+
+  it('cuts a very long title so the name stays within what file systems allow', () => {
+    expect(fileNameFor('a'.repeat(400), 'docx', 'note')).toBe(`${'a'.repeat(200)}.docx`);
   });
 });

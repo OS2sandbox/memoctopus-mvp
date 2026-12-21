@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import { useCopyToClipboard } from '@/lib/use-copy';
-import { downloadExport } from '@/lib/export-client';
+import { downloadExport, fileNameFor } from '@/lib/export-client';
 import { appendNoteText, createNote, deleteMeeting, getNote, saveNoteText, saveNoteTitle } from '@/lib/storage';
 import { BoldIcon, CheckIcon, CopyIcon, DownloadIcon, HeadingIcon, ItalicIcon, ListIcon, TrashIcon } from '@/components/ui/icons';
 import { useNoteRecorder } from './use-note-recorder';
@@ -31,8 +31,8 @@ const actionButton: React.CSSProperties = {
 const noteText: React.CSSProperties = { boxSizing: 'border-box', margin: 0, padding: '8px 18px 16px', fontSize: 15, lineHeight: 1.6, color: 'var(--ink)' };
 
 const EXPORTS = [
-  { format: 'docx', label: 'hent som Word', tag: 'word', filename: 'note.docx' },
-  { format: 'pdf', label: 'hent som PDF', tag: 'pdf', filename: 'note.pdf' },
+  { format: 'docx', label: 'hent som Word', tag: 'word' },
+  { format: 'pdf', label: 'hent som PDF', tag: 'pdf' },
 ] as const;
 
 // `key` is the shortcut with Ctrl or ⌘ held, in the text.
@@ -161,11 +161,13 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
     }
   }
 
-  async function exportAs(format: (typeof EXPORTS)[number]['format'], filename: string) {
+  async function exportAs(format: (typeof EXPORTS)[number]['format']) {
     setBusy(true);
     setError(null);
     try {
       const title = await saveTitle();
+      // The file is named after the note, as it is stored.
+      const filename = fileNameFor(title, format, 'note');
       await downloadExport({ meetingId: noteId, title, content: { body: text }, format, filename });
     } catch (err) {
       // downloadExport throws only Error, with its own Danish fallback message.
@@ -302,7 +304,7 @@ export function NoteScreen({ noteId, autostart }: { noteId: string; autostart: b
               <ToolButton
                 key={e.format}
                 label={e.label}
-                onClick={() => void exportAs(e.format, e.filename)}
+                onClick={() => void exportAs(e.format)}
                 disabled={!hasText || !idle || busy}
               >
                 <DownloadIcon size={18} />
