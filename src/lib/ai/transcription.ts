@@ -1,6 +1,8 @@
 import OpenAI from 'openai';
+import { FormData } from 'undici';
 import { TranscriptSegment } from '@/types';
 import { mimeTypeToExt } from './mime';
+import { fetchFailureReason, fetchFromSlowServer } from './slow-server-fetch';
 import { DEFAULT_SPEAKER_LABEL, speakerLabel } from '@/lib/audio/speaker-labels';
 
 // ─── Interface ────────────────────────────────────────────────────────────────
@@ -28,6 +30,10 @@ function hasHviskeKey(): boolean {
 
 // Resolved STT endpoint: HVISKE_URL wins; else the hosted syv.ai API when a key is
 // configured; else the self-hosted vLLM ASR.
+// The ensemble call's whole budget: a long meeting can take the hosted service
+// several minutes (9.4 minutes of audio took 121 s).
+export const ENSEMBLE_TIMEOUT_MS = 600_000;
+
 export function hviskeBaseURL(): string {
   const explicit = process.env.HVISKE_URL?.trim();
   if (explicit) return explicit.replace(/\/+$/, '');
@@ -99,28 +105,31 @@ export class HviskeProvider implements TranscriptionProvider {
   // pass — the server does both. Speaker is a 0-indexed integer → 'Taler N'.
   async transcribeEnsemble(audioBuffer: Buffer, mimeType: string): Promise<TranscriptSegment[]> {
     const ext = mimeTypeToExt(mimeType);
-    const file = new File([new Uint8Array(audioBuffer)], `audio.${ext}`, { type: mimeType });
     const form = new FormData();
-    form.append('file', file);
+    form.append('file', new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), `audio.${ext}`);
     form.append('model', this.model);
     form.append('language', this.language);
     form.append('response_format', 'verbose_json');
     form.append('diarize', 'true');
     form.append('temperature', '0');
 
-    const res = await fetch(`${this.baseURL}/audio/transcriptions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${this.apiKey}` },
-      body: form,
-      // Generous: a full-length meeting is one call here (the server fans out
-      // internally), so this covers worst-case long recordings.
-      signal: AbortSignal.timeout(600_000),
-    });
-    if (!res.ok) {
-      throw new Error(`Transcription server returned ${res.status}`);
+    // A whole meeting is one call (the server fans out internally) and can take well
+    // over the 300 s Node's fetch waits for response headers by default.
+    let data: { segments?: VerboseSegment[] };
+    try {
+      data = await fetchFromSlowServer(
+        `${this.baseURL}/audio/transcriptions`,
+        { method: 'POST', headers: { Authorization: `Bearer ${this.apiKey}` }, body: form },
+        ENSEMBLE_TIMEOUT_MS,
+        async (res) => {
+          if (!res.ok) throw new Error(`Transcription server returned ${res.status}`);
+          return (await res.json()) as { segments?: VerboseSegment[] };
+        },
+      );
+    } catch (err) {
+      throw fetchFailureReason(err);
     }
 
-    const data = (await res.json()) as { segments?: VerboseSegment[] };
     const segments = Array.isArray(data.segments) ? data.segments : [];
     return segments
       .map((seg): TranscriptSegment => ({
