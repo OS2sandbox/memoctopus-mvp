@@ -23,10 +23,19 @@ export function recordLeave(meetingId: string, leaving: Promise<LeftAudio | null
 
 /**
  * Waits for the leave in progress, so the ledger is complete before it is read, and
- * returns the audio it left. Null when the recording was not left in this tab.
+ * returns the audio it left. Null when the recording was not left in this tab, or when
+ * `waitMs` passes first (the leave goes on; its audio can be asked for again).
  */
-export async function leftAudio(meetingId: string): Promise<LeftAudio | null> {
-  return (await leaves.get(meetingId)) ?? null;
+export async function leftAudio(meetingId: string, { waitMs }: { waitMs?: number } = {}): Promise<LeftAudio | null> {
+  const leaving = leaves.get(meetingId);
+  if (!leaving) return null;
+  if (waitMs === undefined) return leaving;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([leaving, new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); })]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Drops the held audio: the recording continues, is finished or is deleted. */

@@ -171,8 +171,11 @@ shows the same two choices, "fortsæt optagelse" (the timeline continues from wh
 stopped) and "gå til gennemgang →" (finishes it), and Arkiv ("På pause") and the
 dashboard list it. Continuing is refused once the meeting has a referat or its audio is
 deleted. TopBar asks first and waits, through `leave-guard.ts`, until the pause is
-stored; the browser's back button or a meeting tab pause on unmount; a page that goes
-away (`pagehide`: a closed tab, a reload) only gets the beforeunload question. The open
+stored, at most `PAUSE_WAIT_MS` (the writes go on in the background); the browser's
+back button or a meeting tab pause on unmount. Nothing asks the browser to hold a page
+(no beforeunload): that question also stopped Back whenever Back left the document (a
+meeting opened by URL or reloaded), so a closed tab, a reload or such a Back leaves the
+recording paused from what the checkpoints stored. The open
 checkpoint also holds the utterance in progress, so a reload loses seconds, not a run
 of speech. A leave inside the app keeps the session's audio in memory for the tab's
 lifetime (`left-recordings.ts`), so "gå til gennemgang →" stores and diarizes it as the

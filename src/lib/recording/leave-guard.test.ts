@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { setLeaveGuard, isLeaveGuarded, useLeaveGuard, pauseBeforeLeaving } from './leave-guard';
+import { setLeaveGuard, isLeaveGuarded, useLeaveGuard, pauseBeforeLeaving, PAUSE_WAIT_MS } from './leave-guard';
 
 function leave(): boolean {
   const event = new Event('beforeunload', { cancelable: true });
@@ -16,16 +16,36 @@ afterEach(() => {
 });
 
 describe('leave guard', () => {
-  it('asks before unloading only while guarded', () => {
+  // Regression: the beforeunload question also stopped the back button whenever Back
+  // left the document (a meeting opened by URL or reloaded), trapping the user on a
+  // running recording.
+  it('never asks the browser to hold the page, guarded or not', () => {
     expect(leave()).toBe(false);
 
     setLeaveGuard(stop);
     expect(isLeaveGuarded()).toBe(true);
-    expect(leave()).toBe(true);
+    expect(leave()).toBe(false);
 
     setLeaveGuard(null);
     expect(isLeaveGuarded()).toBe(false);
     expect(leave()).toBe(false);
+  });
+
+  // Leaving must not wait on storage that is slow or stuck.
+  it('stops waiting for the pause after PAUSE_WAIT_MS', async () => {
+    vi.useFakeTimers();
+    try {
+      setLeaveGuard(() => new Promise<void>(() => {}));
+      let left = false;
+      const leaving = pauseBeforeLeaving().then(() => { left = true; });
+      await vi.advanceTimersByTimeAsync(PAUSE_WAIT_MS - 1);
+      expect(left).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await leaving;
+      expect(left).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('re-renders readers when the guard changes', () => {

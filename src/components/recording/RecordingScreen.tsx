@@ -39,7 +39,7 @@ import { recordLeave, leftAudio, forgetLeave, type LeftAudio } from '@/lib/recor
 import { getMinutes } from '@/lib/storage/minutes';
 import { connectivity, useConnectivity } from '@/lib/recording/connectivity';
 import { addMissedSlice, fillGaps, spanOf, type CaptionGap, type TimeRange, type TranscribedSpan } from '@/lib/recording/caption-gaps';
-import { setLeaveGuard } from '@/lib/recording/leave-guard';
+import { setLeaveGuard, PAUSE_WAIT_MS } from '@/lib/recording/leave-guard';
 import { finishRecording } from '@/lib/recording/finish';
 
 // ── PCM live-transcription helpers ───────────────────────────────────────────
@@ -1059,8 +1059,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
       return;
     }
     void (async () => {
-      // Leaving this recording in this tab may still be storing its last batch.
-      const left = await leftAudio(meetingId);
+      // Leaving this recording in this tab may still be storing its last batch. Not
+      // waited on for long: a slow store must not leave this screen blank.
+      const left = await leftAudio(meetingId, { waitMs: PAUSE_WAIT_MS });
       const [meeting, summary] = await Promise.all([getMeeting(meetingId), getRecordingSummary(meetingId)]);
       if (summary) nextSeqRef.current = summary.nextSeq;
       if (summary && meeting?.status === 'recording') {
@@ -1524,9 +1525,9 @@ export function RecordingScreen({ meetingId, existingRecording, isActiveRecordin
   const recordingNow = recordingState === 'recording' || recordingState === 'paused';
 
   // The app's own navigation (the top bar) pauses the recording through this guard
-  // and waits for its batches to be stored before it leaves. A tab close or reload
-  // only gets the browser's question; what the checkpoints stored is then reopened as
-  // a paused recording too.
+  // and waits, briefly, for its batches to be stored before it leaves. A tab close,
+  // reload or Back across documents is not asked about (see leave-guard.ts); what the
+  // checkpoints stored is then reopened as a paused recording too.
   useEffect(() => {
     setLeaveGuard(recordingNow ? async () => {
       recordLeave(meetingId, leaveRecording());

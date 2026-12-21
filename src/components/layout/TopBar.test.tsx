@@ -7,7 +7,7 @@ import { renderWithOnboarding } from '@/test/onboarding';
 import { OnboardingProvider } from '@/lib/onboarding/context';
 import { getStep } from '@/lib/onboarding/steps';
 import { WelcomeTour } from '@/components/onboarding/WelcomeTour';
-import { setLeaveGuard } from '@/lib/recording/leave-guard';
+import { setLeaveGuard, PAUSE_WAIT_MS } from '@/lib/recording/leave-guard';
 
 // Onboarding hints wrap the Arkiv nav link and, on a review page with unsaved
 // audio, the nav links themselves; mark them already-seen (for every meeting
@@ -467,6 +467,23 @@ describe('TopBar — leaving a recording asks first', () => {
     await act(async () => { stored(); });
     expect(mockPush).toHaveBeenCalledWith('/arkiv');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  // Leaving is never held up by storage that is slow or stuck.
+  it('navigates anyway once PAUSE_WAIT_MS has passed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      stop.mockImplementation(() => new Promise<void>(() => {}));
+      renderTopBar();
+      fireEvent.click(screen.getByRole('link', { name: 'Arkiv' }));
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Forlad og sæt på pause' }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(PAUSE_WAIT_MS - 1); });
+      expect(mockPush).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(mockPush).toHaveBeenCalledWith('/arkiv');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // The recording screen's guard rejects when storing what was recorded fails.

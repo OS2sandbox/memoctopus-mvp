@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto';
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
-import { screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MicVAD } from '@ricky0123/vad-web';
 import { tabTo } from '@/test/keyboard';
@@ -2018,6 +2018,32 @@ describe('RecordingScreen — interrupted recording', () => {
       expect(mockStartDiarization.mock.calls.filter(([id]) => id === meetingId)).toHaveLength(1);
       expect(mockReport.mock.calls.filter(([e]) => e === 'meeting.recording_stop')).toHaveLength(1);
       expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1);
+    });
+
+    // Regression: after a reload the meeting is its own document, so Back leaves it, and
+    // the leave guard's beforeunload question held the page: Back did nothing and the
+    // recording went on.
+    it('lets Back leave a recording continued after a reload, and pauses it again', async () => {
+      await recordAndLeave('tab'); // a reload: pagehide, then the page loads again
+      await click('fortsæt optagelse');
+      await waitFor(() => screen.getByRole('button', { name: 'Pause' }));
+      await speak(2);
+
+      const beforeunload = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(beforeunload);
+      expect(beforeunload.defaultPrevented).toBe(false);
+
+      // Back across documents: the page goes away.
+      window.dispatchEvent(new Event('pagehide'));
+      cleanup();
+      await waitFor(async () => expect((await listBatches(meetingId)).map((r) => r.session)).toEqual([0, 1]));
+      expect(await getMeeting(meetingId)).toMatchObject({ status: 'recording' });
+
+      window.dispatchEvent(new Event('pageshow'));
+      renderScreen({ isActiveRecording: true });
+      expect(await screen.findByText('optagelsen er sat på pause')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'fortsæt optagelse' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'gå til gennemgang →' })).toBeInTheDocument();
     });
 
     it('starts one recording on a double click, and ignores the other button meanwhile', async () => {
