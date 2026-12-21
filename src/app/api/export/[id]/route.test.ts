@@ -44,10 +44,33 @@ describe('POST /api/export/[id]', () => {
     mockGetSession.mockResolvedValue(FAKE_SESSION as never);
   });
 
-  it('returns 401 when not authenticated', async () => {
+  it.each(['pdf', 'docx', 'md'])('returns 401 with no document for format %s when not authenticated', async (format) => {
     mockGetSession.mockResolvedValueOnce(null as never);
-    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content, format: 'md' }), PARAMS);
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', { content, format }), PARAMS);
     expect(res.status).toBe(401);
+    expect(res.headers.get('content-disposition')).toBeNull();
+  });
+
+  it('exports a valid Word document with the title, date and sections', async () => {
+    const res = await POST(makeJsonReq(BASE_URL, 'POST', {
+      content: { ...content, header: { title: 'Møde · 17. juni', date: '17. juni 2026' } },
+      format: 'docx',
+    }), PARAMS);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    expect(res.headers.get('Content-Disposition')).toContain('referat.docx');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Array.from(bytes.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]); // a zip container, as .docx is
+    const { default: JSZip } = await import('jszip');
+    const zip = await JSZip.loadAsync(bytes);
+    expect(zip.file('[Content_Types].xml')).not.toBeNull();
+    const xml = await zip.file('word/document.xml')!.async('string');
+    expect(xml).toContain('Møde · 17. juni');
+    expect(xml).toContain('17. juni 2026');
+    expect(xml).toContain('Punkter');
+    expect(xml).toContain('Vi besluttede at gå videre.');
+    expect(xml).not.toContain('Tom sektion'); // empty section dropped, as in the other formats
   });
 
   it('returns 400 when content is missing', async () => {
@@ -166,7 +189,7 @@ describe('audit: export.download', () => {
     mockRecord.mockReset().mockResolvedValue({ status: 'stored' });
   });
 
-  it.each([['pdf', 'pdf'], ['md', 'md'], [undefined, 'pdf']])('format %s: one export.download with the meeting id and only the format %s', async (format, recorded) => {
+  it.each([['pdf', 'pdf'], ['docx', 'docx'], ['md', 'md'], [undefined, 'pdf']])('format %s: one export.download with the meeting id and only the format %s', async (format, recorded) => {
     const res = await POST(makeJsonReq(BASE_URL, 'POST', { title: 'Sag om Bob', content: SECRET, format }), UUID_PARAMS);
     expect(res.status).toBe(200);
     expect(events()).toHaveLength(1);
