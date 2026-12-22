@@ -47,7 +47,7 @@ export const POST = withAuthz('admin/access/sync POST', 'sync.run', async (req, 
   const result = await runSync({
     trigger: 'manual',
     force: parsed.data.force === true,
-    orgOnly: kind === 'org_only',
+    kind,
     actorUserId: principal.userId,
   });
   await recordIntegrationRun({ kind: 'org_sync', trigger: 'manual', result, actorUserId: principal.userId, req });

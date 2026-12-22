@@ -128,7 +128,7 @@ async function login(c: Client, userId: string, upn: string, roles: string[] = [
   await runLoginHooks(userId, { path: '/callback/:id', params: { id: 'microsoft' } });
 }
 let clock = Date.parse('2026-12-22T08:00:00Z');
-const sync = (force = false) => runSync({ trigger: 'cron', orgOnly: true, force }, { now: () => new Date((clock += 60_000)) });
+const sync = (force = false) => runSync({ trigger: 'cron', kind: 'org_only', force }, { now: () => new Date((clock += 60_000)) });
 
 /** Which directory row a person is linked to: its source and Rollekatalog userId. */
 const linkOf = async (c: Client, userId: string) => {
@@ -230,6 +230,9 @@ describe.skipIf(!hasPg)('the organisation-only sync in claims mode (real Postgre
         await login(c, id, upn, ['bygger']);
         expect([why, await linkOf(c, id), (await can(id)).roles]).toEqual([why, [link], ['bygger']]);
       }
+      // A login that now matches another listed person: the own entry is still listed, so the link does not move.
+      await login(c, 'u1', `jens.t@${DOMAIN}`, ['bruger']);
+      expect([await linkOf(c, 'u1'), (await can('u1')).roles]).toEqual([['rollekatalog:anne.p'], ['bruger']]);
       // Another tenant: neither a link nor a role.
       await login(c, 'u9', `jens.t@${DOMAIN}`, ['admin'], '00000000-0000-4000-8000-000000000000');
       expect([await linkOf(c, 'u9'), (await can('u9')).roles]).toEqual([['claims'], []]);
@@ -289,6 +292,13 @@ describe.skipIf(!hasPg)('the organisation-only sync in claims mode (real Postgre
       editUsers((u) => u.slice(0, 2));
       expect(await sync()).toMatchObject({ status: 'aborted', errorCode: 'removal_threshold' });
       expect(await members()).toBe(before);
+      // The same people, but every position names a unit that is not in the answer.
+      mock.resetData();
+      editUsers((u) => u.map((x) => ({ ...x, positions: [{ orgUnitUuid: O(99) }] })));
+      expect(await sync()).toMatchObject({ status: 'aborted', errorCode: 'removal_threshold' });
+      expect(await members()).toBe(before);
+      mock.resetData();
+      editUsers((u) => u.slice(0, 2));
       expect((await sync(true)).status).toBe('success');
       expect(await members()).toBeLessThan(before!);
       expect((await c.query('SELECT 1 FROM directory_users WHERE disabled')).rowCount).toBe(0);

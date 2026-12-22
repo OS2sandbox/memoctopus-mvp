@@ -11,15 +11,15 @@
 // dominate the total), ELEVATED assignments. Every run leaves a sync_runs row; failures are short
 // codes, never messages.
 //
-// Claims mode runs the same pipeline with `orgOnly` (orgOnlyMirror): units and memberships only, with
+// Claims mode runs the same pipeline with kind 'org_only' (orgOnlyMirror): units and memberships only, with
 // the ORG key. The roles come from the login there, so no role assignment is fetched or written, no
 // user is disabled (or re-enabled) and no session is deleted; a person missing upstream (or disabled
 // there) keeps their login and only loses their unit memberships. `synced_at` tells them apart: only the
 // people Rollekatalog lists as active are stamped, and login matching (directory-match.ts) picks only
-// from the latest stamp. The removal guard counts the people who would lose that stamp.
+// from the latest stamp. The removal guard counts the people who would lose every unit.
 import { createRunner, errorLabel, type SqlQueryable } from '@/lib/authz/pg-runner';
 import { createRollekatalogClient, type RollekatalogClient } from './client';
-import { globalRoles, syncConfigIssue, syncMaxRemovalPercent } from './config';
+import { globalRoles, syncConfigIssue, syncMaxRemovalPercent, type SyncKind } from './config';
 import { errorCodeOf } from './errors';
 import { mapToMirror, type MapperInput, type MirrorAssignment, type MirrorOrgUnit, type MirrorSet, type MirrorMember, type MirrorUser } from './mapper';
 import {
@@ -38,8 +38,7 @@ import { emptySyncCounts, type RunSyncOptions, type SyncCounts, type SyncResult 
 
 /** What is in the mirror now, restricted to source='rollekatalog' data. */
 export interface ExistingMirror {
-  /** `listed`: stamped by the latest sync that stamped anybody. */
-  users: Array<MirrorUser & { listed?: boolean }>;
+  users: MirrorUser[];
   orgUnits: MirrorOrgUnit[];
   assignments: Array<{ id: string; directoryUserUuid: string; roleKey: string }>;
   members: MirrorMember[];
@@ -83,8 +82,8 @@ export function orgOnlyMirror(mirror: MirrorSet): MirrorSet {
   };
 }
 
-export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { orgOnly?: boolean } = {}): MirrorPlan {
-  const orgOnly = opts.orgOnly === true;
+export function planMirror(existing: ExistingMirror, mirror: MirrorSet, kind: SyncKind): MirrorPlan {
+  const orgOnly = kind === 'org_only';
   const counts: SyncCounts = { ...emptySyncCounts(), ...mirror.stats };
 
   // ── users ──
@@ -153,7 +152,7 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { 
   const existingKeys = new Set(existing.assignments.map(aKey));
   const newKeys = new Set(mirror.assignments.map(aKey));
   // Organisation only: role rows of an earlier rollekatalog-mode run are left alone (claims mode never counts them).
-  const aInsert = orgOnly ? [] : mirror.assignments.filter((a) => !existingKeys.has(aKey(a)));
+  const aInsert = mirror.assignments.filter((a) => !existingKeys.has(aKey(a)));
   const aRemove = orgOnly ? [] : existing.assignments.filter((a) => !newKeys.has(aKey(a))).map((a) => a.id);
   const removeIds = new Set(aRemove);
   counts.assignmentsUpserted = aInsert.length;
@@ -170,11 +169,11 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { 
     counts,
     removal: {
       users: orgOnly
-        ? // Nobody is disabled, but a truncated answer would empty the units: count who stops being listed.
+        ? // Nobody is disabled, but a truncated answer would empty the units: count who goes from some unit to none.
           (() => {
-            const listed = new Set(mirror.listed ?? []);
-            const before = existing.users.filter((u) => u.listed);
-            return { removed: before.filter((u) => !listed.has(u.uuid)).length, base: before.length };
+            const placed = new Set(mirror.members.map((m) => m.directoryUserUuid));
+            const before = [...new Set(existing.members.map((m) => m.directoryUserUuid))];
+            return { removed: before.filter((uuid) => !placed.has(uuid)).length, base: before.length };
           })()
         : {
             // Everything that goes from enabled to disabled, whichever way it got there.
@@ -182,11 +181,11 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { 
             // Only enabled users can be taken away, so only they are the base (stricter than counting already disabled ones).
             base: existing.users.filter((u) => !u.disabled).length,
           },
-      assignments: { removed: aRemove.length, base: orgOnly ? 0 : existing.assignments.length },
+      assignments: { removed: aRemove.length, base: existing.assignments.length },
       elevatedAssignments: {
         // Rows skipped as invalid are never in the fetch, so they already count as removals here.
         removed: existing.assignments.filter((a) => isElevated(a.roleKey) && removeIds.has(a.id)).length,
-        base: orgOnly ? 0 : existing.assignments.filter((a) => isElevated(a.roleKey)).length,
+        base: existing.assignments.filter((a) => isElevated(a.roleKey)).length,
       },
     },
   };
@@ -216,8 +215,7 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
   type Rows<K extends keyof ExistingMirror> = ExistingMirror[K][number];
   // One statement at a time: a pg client does not support overlapping queries.
   const users = await tx.query<Rows<'users'>>(
-    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", ext_user_id AS "extUserId", name, email, disabled,
-            COALESCE(synced_at = max(synced_at) OVER (), false) AS listed
+    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", ext_user_id AS "extUserId", name, email, disabled
        FROM ${t('directory_users')} WHERE source = 'rollekatalog'`,
   );
   const orgUnits = await tx.query<Rows<'orgUnits'>>(
@@ -241,7 +239,7 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
 }
 
 /** Returns how many sessions were deleted. */
-async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirror: MirrorSet, now: Date, orgOnly: boolean): Promise<number> {
+async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirror: MirrorSet, now: Date, kind: SyncKind): Promise<number> {
   const t = (name: string) => tbl(env, name);
   const userCols = (rows: MirrorUser[]) => [
     rows.map((u) => u.uuid),
@@ -271,12 +269,11 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
   if (plan.users.insert.length > 0) {
     // DO NOTHING (not UPDATE): a uuid that already belongs to a local row is never ours to write.
     await tx.query(
-      `INSERT INTO ${t('directory_users')} (uuid, ext_uuid, ext_user_id, name, email, disabled, source, synced_at)
-       SELECT v.uuid, v.ext_uuid, v.ext_user_id, v.name, v.email, v.disabled, 'rollekatalog', $7::timestamptz
+      `INSERT INTO ${t('directory_users')} (uuid, ext_uuid, ext_user_id, name, email, disabled, source)
+       SELECT v.uuid, v.ext_uuid, v.ext_user_id, v.name, v.email, v.disabled, 'rollekatalog'
          FROM ${UNNEST_USERS}
        ON CONFLICT (uuid) DO NOTHING`,
-      // Organisation only: a new row counts as listed only through the stamp below.
-      [...userCols(plan.users.insert), orgOnly ? null : now],
+      userCols(plan.users.insert),
     );
   }
   if (plan.users.update.length > 0) {
@@ -290,6 +287,7 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
       [...userCols(plan.users.update), now],
     );
   }
+  // The only place that stamps users, new rows included.
   await tx.query(
     `UPDATE ${t('directory_users')} SET synced_at = $2::timestamptz
       WHERE source = 'rollekatalog' AND uuid = ANY($1::uuid[])`,
@@ -360,7 +358,7 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
     );
   }
   // Organisation only: no role rows were read, so none may look fresh, and nobody is logged out.
-  if (orgOnly) return 0;
+  if (kind === 'org_only') return 0;
 
   // Every rollekatalog row left now is in this fetch, so all of them are fresh. The
   // staleness rule (ROLE_STALE_MAX_SECONDS) reads this column, so it must advance on
@@ -382,13 +380,13 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
 async function applyMirror(
   env: SyncEnv,
   mirror: MirrorSet,
-  opts: { force: boolean; maxRemovalPercent: number; now: Date; orgOnly: boolean },
+  opts: { force: boolean; maxRemovalPercent: number; now: Date; kind: SyncKind },
 ): Promise<SyncCounts> {
   const runner = createRunner({ query: (text, params) => queryOnce(env, text, params) }, () => env.connect());
   try {
     return await runner.transaction(async (tx) => {
       const existing = await loadExisting(tx, env, mirror.users.flatMap((u) => (u.extUuid ? [u.extUuid] : [])));
-      const plan = planMirror(existing, mirror, { orgOnly: opts.orgOnly });
+      const plan = planMirror(existing, mirror, opts.kind);
 
       if (!opts.force) {
         const { users, assignments, elevatedAssignments: elevated } = plan.removal;
@@ -404,7 +402,7 @@ async function applyMirror(
           throw new SyncAbort('removal_threshold');
         }
       }
-      plan.counts.sessionsRevoked = await writePlan(tx, env, plan, mirror, opts.now, opts.orgOnly);
+      plan.counts.sessionsRevoked = await writePlan(tx, env, plan, mirror, opts.now, opts.kind);
       return plan.counts;
     });
   } catch (err) {
@@ -419,13 +417,13 @@ async function applyMirror(
 type SyncClient = Pick<RollekatalogClient, 'getOrganisation' | 'getRoleAssignments'>;
 
 /** Sequential on purpose: organisation v3 is a heavy, synchronized call on the Rollekatalog side. */
-async function fetchAll(client: SyncClient, orgOnly: boolean): Promise<MapperInput> {
+async function fetchAll(client: SyncClient, kind: SyncKind): Promise<MapperInput> {
   const organisation = await client.getOrganisation();
   // Checked before the other calls: an empty answer must never become "everybody left".
   if (organisation.users.length === 0 || organisation.orgUnits.length === 0) throw new SyncAbort('empty_response');
 
   // Organisation only: the READ key may not even exist, and the roles come from the login.
-  if (orgOnly) return { organisation, assignments: { rows: [], skipped: 0 } };
+  if (kind === 'org_only') return { organisation, assignments: { rows: [], skipped: 0 } };
   const assignments = await client.getRoleAssignments();
   return { organisation, assignments };
 }
@@ -486,7 +484,7 @@ function classify(err: unknown): { status: 'aborted' | 'error'; code: string } {
 }
 
 /**
- * Runs one full sync. Never throws: every outcome is a SyncResult. Counts are
+ * Runs one sync of the given kind. Never throws: every outcome is a SyncResult. Counts are
  * those of the applied run; a run that aborted or failed changed nothing, so its
  * counts stay zero.
  */
@@ -497,8 +495,7 @@ export async function runSync(opts: RunSyncOptions, deps: SyncDeps = {}): Promis
   let lock: Lock | null = null;
   let runId: string | null = null;
   try {
-    const orgOnly = opts.orgOnly === true;
-    const issue = syncConfigIssue(orgOnly ? 'org_only' : 'full');
+    const issue = syncConfigIssue(opts.kind);
     if (issue) {
       runId = await recordFailedRun(env, issue, now()).catch(() => null);
       return { status: 'error', runId, counts: emptySyncCounts(), errorCode: issue };
@@ -513,14 +510,14 @@ export async function runSync(opts: RunSyncOptions, deps: SyncDeps = {}): Promis
     runId = await startRun(env, now());
 
     const client = deps.client ?? createRollekatalogClient();
-    const fetched = await fetchAll(client, orgOnly);
+    const fetched = await fetchAll(client, opts.kind);
     const mapped = mapToMirror(fetched, { globalRoles: globalRoles() });
-    const mirror = orgOnly ? orgOnlyMirror(mapped) : mapped;
+    const mirror = opts.kind === 'org_only' ? orgOnlyMirror(mapped) : mapped;
     const counts = await applyMirror(env, mirror, {
       force: opts.force === true,
       maxRemovalPercent: syncMaxRemovalPercent(),
       now: now(),
-      orgOnly,
+      kind: opts.kind,
     });
 
     // The data is committed: a failure to close the row must not turn the run into an error.

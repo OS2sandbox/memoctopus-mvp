@@ -33,7 +33,7 @@ import type { centralStateChangeSchema, createCentralTemplateSchema, updateCentr
 import { CENTRAL_CONTENT_FIELDS, principalKey, principalsEqual, sortPrincipal } from './central-types';
 import type {
   CentralChangeType, CentralContentField, CentralCatalogueEntry, CentralPrincipalTarget, CentralPrincipalTargetSnapshot, CentralPrincipalTargetView,
-  CentralScopeOrgUnit, CentralStatus, CentralTarget, CentralTemplateAdmin, CentralTemplateContent, CentralTemplateListItem, CentralTemplateVersion,
+  CentralScopeOrgUnit, CentralStatus, CentralTarget, CentralTargetView, CentralTemplateAdmin, CentralTemplateContent, CentralTemplateListItem, CentralTemplateVersion,
 } from './central-types';
 
 export interface CentralEnv {
@@ -120,7 +120,7 @@ async function inTx<T>(env: CentralEnv, fn: (tx: SqlQueryable) => Promise<T>, re
 
 const iso = (d: unknown): string => (d instanceof Date ? d.toISOString() : String(d));
 
-const sortTargets = (targets: readonly CentralTarget[]): CentralTarget[] =>
+const sortTargets = <T extends CentralTarget>(targets: readonly T[]): T[] =>
   [...targets].sort((a, b) => (a.orgUnitUuid < b.orgUnitUuid ? -1 : a.orgUnitUuid > b.orgUnitUuid ? 1 : 0));
 
 const sameTargets = (a: readonly CentralTarget[], b: readonly CentralTarget[]): boolean =>
@@ -154,13 +154,13 @@ const contentOf = (r: TemplateRow): CentralTemplateContent =>
   Object.fromEntries(CENTRAL_CONTENT_FIELDS.map((f) => [f, r[column(f) as keyof TemplateRow]])) as unknown as CentralTemplateContent;
 
 /** The list fields; the names are snapshots of the version rows, so they survive a rename or deletion of the user. */
-const summaryOf = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateListItem => ({
+const summaryOf = (r: TemplateRow, targets: CentralTargetView[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateListItem => ({
   id: r.id, name: r.name, description: r.description, status: r.status as CentralStatus, currentVersion: r.current_version,
   targets: sortTargets(targets), principalTargets, updatedAt: iso(r.updated_at), createdByName: r.created_by_name ?? null,
   lastEditedByName: r.last_edited_by_name ?? null, lastEditedAt: iso(r.last_edited_at ?? r.updated_at),
 });
 
-const adminView = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateAdmin =>
+const adminView = (r: TemplateRow, targets: CentralTargetView[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateAdmin =>
   ({ ...summaryOf(r, targets, principalTargets), ...contentOf(r), createdAt: iso(r.created_at) });
 
 async function selectRow(env: CentralEnv, q: SqlQueryable, id: string, lock: boolean): Promise<TemplateRow | null> {
@@ -180,13 +180,18 @@ async function selectRow(env: CentralEnv, q: SqlQueryable, id: string, lock: boo
   return rows[0] ?? null;
 }
 
-async function selectTargets(env: CentralEnv, q: SqlQueryable, id: string): Promise<CentralTarget[]> {
-  const { rows } = await q.query<{ org_unit_uuid: string; include_descendants: boolean }>(
-    `SELECT org_unit_uuid, include_descendants FROM ${tbl(env, 'central_template_targets')}
-      WHERE template_id = $1::uuid ORDER BY org_unit_uuid`,
+interface TargetRow { org_unit_uuid: string; include_descendants: boolean; name: string }
+const targetView = (r: TargetRow): CentralTargetView => ({ orgUnitUuid: r.org_unit_uuid, includeDescendants: r.include_descendants, name: r.name });
+
+async function selectTargets(env: CentralEnv, q: SqlQueryable, id: string): Promise<CentralTargetView[]> {
+  const { rows } = await q.query<TargetRow>(
+    `SELECT tg.org_unit_uuid, tg.include_descendants, u.name
+       FROM ${tbl(env, 'central_template_targets')} tg
+       JOIN ${tbl(env, 'org_units')} u ON u.uuid = tg.org_unit_uuid
+      WHERE tg.template_id = $1::uuid ORDER BY tg.org_unit_uuid`,
     [id],
   );
-  return rows.map((r) => ({ orgUnitUuid: r.org_unit_uuid, includeDescendants: r.include_descendants }));
+  return rows.map(targetView);
 }
 
 interface PrincipalRow {
@@ -367,7 +372,7 @@ async function appendVersion(env: CentralEnv, q: SqlQueryable, v: VersionInsert)
        (template_id, version, change_type, change_note, changed_by_user_id, changed_by_name, content, targets, principal_targets)
      VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb)`,
     [v.templateId, v.version, v.changeType, v.changeNote, v.actor.userId, name,
-      JSON.stringify(v.content), JSON.stringify(sortTargets(v.targets)), JSON.stringify(sortPrincipal(v.principalTargets))],
+      JSON.stringify(v.content), JSON.stringify(sortTargets(v.targets).map(({ orgUnitUuid, includeDescendants }) => ({ orgUnitUuid, includeDescendants }))), JSON.stringify(sortPrincipal(v.principalTargets))],
   );
 }
 
@@ -551,16 +556,18 @@ export async function listManageableTemplates(principal: Principal, opts: { stat
   );
   // The audience of every listed template, two statements for the whole page.
   const ids = rows.map((r) => r.id);
-  const orgTargets = new Map<string, CentralTarget[]>();
+  const orgTargets = new Map<string, CentralTargetView[]>();
   const principalTargets = new Map<string, CentralPrincipalTargetView[]>();
   const add = <T>(m: Map<string, T[]>, key: string, v: T) => m.set(key, [...(m.get(key) ?? []), v]);
   if (ids.length > 0) {
-    const org = await q.query<{ template_id: string; org_unit_uuid: string; include_descendants: boolean }>(
-      `SELECT template_id, org_unit_uuid, include_descendants FROM ${tbl(env, 'central_template_targets')}
-        WHERE template_id = ANY($1::uuid[]) ORDER BY org_unit_uuid`,
+    const org = await q.query<TargetRow & { template_id: string }>(
+      `SELECT tg.template_id, tg.org_unit_uuid, tg.include_descendants, u.name
+         FROM ${tbl(env, 'central_template_targets')} tg
+         JOIN ${tbl(env, 'org_units')} u ON u.uuid = tg.org_unit_uuid
+        WHERE tg.template_id = ANY($1::uuid[]) ORDER BY tg.org_unit_uuid`,
       [ids],
     );
-    for (const t of org.rows) add(orgTargets, t.template_id, { orgUnitUuid: t.org_unit_uuid, includeDescendants: t.include_descendants });
+    for (const t of org.rows) add(orgTargets, t.template_id, targetView(t));
     const pr = await q.query<PrincipalRow & { template_id: string }>(
       `SELECT pt.template_id, pt.kind, pt.identifier, er.name, er.active, ${holdersSql(env, 'pt', '$2')} AS holders
          FROM ${tbl(env, 'central_template_principal_targets')} pt

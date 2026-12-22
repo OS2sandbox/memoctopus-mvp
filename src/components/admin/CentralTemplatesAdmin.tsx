@@ -36,7 +36,8 @@ export function CentralTemplatesAdmin() {
   const { data: me, loading: meLoading, error: meError } = useMe();
   const [filter, setFilter] = useState<Filter>('active');
   const [templates, setTemplates] = useState<CentralTemplateListItem[]>([]);
-  const [units, setUnits] = useState<CentralScopeOrgUnit[]>([]);
+  // null until a scope request has succeeded: "not loaded" must not read as "no units".
+  const [units, setUnits] = useState<CentralScopeOrgUnit[] | null>(null);
   const [catalogue, setCatalogue] = useState<CentralCatalogueEntry[]>([]);
   // From the catalogue endpoint: can roles and groups be targeted (claims mode), and may this caller
   // refresh the catalogue from Rollekatalog.
@@ -102,10 +103,10 @@ export function CentralTemplatesAdmin() {
     loadCatalogue();
   };
 
-  const unitName = useMemo(() => unitNameLookup(units), [units]);
+  const unitName = useMemo(() => unitNameLookup(units ?? [], templates.flatMap((t) => t.targets)), [units, templates]);
   const sharing: SharingContext = {
     source: catalogueInfo.source,
-    hasUnits: units.length > 0,
+    hasUnits: units && units.length > 0,
     ownUnitsOnly: catalogueInfo.reason === 'admin_only',
   };
 

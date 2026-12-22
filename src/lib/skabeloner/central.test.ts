@@ -83,7 +83,7 @@ function setup(w: World = {}) {
     if (sql.includes('WITH RECURSIVE tree')) return (w.ownUnits ?? [PARENT, CHILD, OTHER]).map((uuid) => ({ uuid }));
     if (sql.includes('INSERT INTO "public".central_templates')) return [{ id: TPL }];
     if (sql.includes('UPDATE "public".central_templates')) return w.updated ?? [{ current_version: 4 }];
-    if (sql.startsWith('SELECT org_unit_uuid')) return w.targets ?? [];
+    if (sql.startsWith('SELECT tg.org_unit_uuid')) return w.targets ?? [];
     if (sql.includes('FROM "public".central_template_principal_targets pt')) return w.principals ?? [];
     if (sql.includes('FROM "public".external_roles e')) return Array.from({ length: w.catalogueHits ?? (params[0] as unknown[]).length }, () => ({}));
     if (sql.startsWith('SELECT uuid FROM "public".org_units')) return Array.from({ length: w.orgUnitsFound ?? (params[0] as unknown[]).length }, () => ({}));
@@ -142,7 +142,7 @@ describe('createCentralTemplate', () => {
       ],
     });
     await create(admin, { ...input, targets: [], principalTargets: [ROLE, { kind: 'group', identifier: 'social' }, ROLE] }, s.env);
-    expect(s.calls.some((c) => c.sql.includes('org_units'))).toBe(false);
+    expect(s.calls.some((c) => c.sql.startsWith('SELECT uuid FROM "public".org_units'))).toBe(false);
     expect(s.calls.find((c) => c.sql.includes('INSERT INTO "public".central_template_principal_targets'))!.params).toEqual([TPL, ['group', 'role'], ['social', 'sagsbehandler']]);
     expect(JSON.parse(String(s.versionRow()[8]))).toEqual([
       { kind: 'group', identifier: 'social', name: 'Socialforvaltningen' },
@@ -421,14 +421,14 @@ describe('reads', () => {
     const item = { id: TPL, name: 'A', description: '', status: 'active', current_version: 2, updated_at: new Date('2026-03-01T00:00:00Z'), created_by_name: 'Anne', last_edited_by_name: 'Bo', last_edited_at: '2026-03-02T00:00:00.000Z' };
     const bare = { ...item, id: OTHER, created_by_name: null, last_edited_by_name: null, last_edited_at: null };
     const fake = makeFakeRunner((sql) => {
-      if (sql.startsWith('SELECT template_id')) return [{ template_id: TPL, org_unit_uuid: CHILD, include_descendants: true }];
+      if (sql.startsWith('SELECT tg.template_id')) return [{ template_id: TPL, org_unit_uuid: CHILD, include_descendants: true, name: 'Børn' }];
       if (sql.startsWith('SELECT pt.template_id')) return [{ template_id: TPL, kind: 'role', identifier: 'r', name: 'Rolle R', active: false, holders: 0 }];
       return [item, bare];
     });
     const out = await listManageableTemplates(manager, {}, { schema: 'public', runner: fake.runner });
     expect(out[0]).toEqual({
       id: TPL, name: 'A', description: '', status: 'active', currentVersion: 2,
-      targets: [{ orgUnitUuid: CHILD, includeDescendants: true }],
+      targets: [{ orgUnitUuid: CHILD, includeDescendants: true, name: 'Børn' }],
       principalTargets: [{ kind: 'role', identifier: 'r', name: 'Rolle R', status: 'inactive', holders: 0 }],
       updatedAt: '2026-03-01T00:00:00.000Z', createdByName: 'Anne', lastEditedByName: 'Bo', lastEditedAt: '2026-03-02T00:00:00.000Z',
     });

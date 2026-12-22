@@ -52,7 +52,7 @@ describe('planMirror', () => {
   it('a first sync inserts everything, parents first, carries the mapper counts and removes nothing', () => {
     const mirror = fixtureMirror();
     mirror.stats = { ...mirror.stats, usersSkippedInvalid: 2, membershipsSkippedInvalid: 4 };
-    const plan = planMirror(EMPTY, mirror);
+    const plan = planMirror(EMPTY, mirror, 'full');
     expect(plan.orgUnits.insert.map((u) => u.uuid)).toEqual([O(1), O(2), O(4), O(3), O(5)]);
     expect(plan.counts).toMatchObject({ usersUpserted: 9, orgUnitsUpserted: 5, assignmentsUpserted: 11, assignmentsRemoved: 0, usersSkippedInvalid: 2, membershipsSkippedInvalid: 4 });
     expect(Object.values(plan.removal).every((r) => r.removed === 0 && r.base === 0)).toBe(true);
@@ -62,30 +62,30 @@ describe('planMirror', () => {
     const mirror = fixtureMirror();
     const existing = existingFrom(mirror);
     const snapshot = JSON.stringify({ mirror, existing });
-    const plan = planMirror(existing, mirror);
+    const plan = planMirror(existing, mirror, 'full');
     expect([plan.users, plan.orgUnits, plan.members, plan.assignments]).toEqual([
       { insert: [], update: [], disable: [], releaseExt: [] },
       { insert: [], update: [] },
       { insert: [], remove: [] },
       { insert: [], remove: [] },
     ]);
-    planMirror(existing, { ...mirror, users: mirror.users.slice(2) });
+    planMirror(existing, { ...mirror, users: mirror.users.slice(2) }, 'full');
     expect(JSON.stringify({ mirror, existing })).toBe(snapshot);
   });
 
   it.each([[{ name: 'Nyt' }], [{ email: null }], [{ extUserId: 'ny' }], [{ extUuid: E(77) }]])('a changed user field %j is an update', (change) => {
     const mirror = fixtureMirror();
-    expect(planMirror(existingFrom(mirror), withUser(mirror, 1, change)).users.update.map((u) => u.uuid)).toEqual([U(1)]);
+    expect(planMirror(existingFrom(mirror), withUser(mirror, 1, change), 'full').users.update.map((u) => u.uuid)).toEqual([U(1)]);
   });
 
   it('a user missing upstream is disabled once (one already disabled is not counted); turning disabled counts, re-enabling does not', () => {
     const mirror = fixtureMirror();
-    const gone = planMirror(existingFrom(mirror), { ...mirror, users: mirror.users.filter((u) => u.uuid !== U(9) && u.uuid !== U(5)) });
+    const gone = planMirror(existingFrom(mirror), { ...mirror, users: mirror.users.filter((u) => u.uuid !== U(9) && u.uuid !== U(5)) }, 'full');
     expect([gone.users.disable, gone.counts.usersDisabled, gone.removal.users]).toEqual([[U(9)], 1, { removed: 1, base: 8 }]);
     const off = withUser(mirror, 7, { disabled: true });
-    const plan = planMirror(existingFrom(mirror), off);
+    const plan = planMirror(existingFrom(mirror), off, 'full');
     expect([plan.counts.usersUpserted, plan.counts.usersDisabled, plan.removal.users.removed]).toEqual([1, 1, 1]);
-    const back = planMirror(existingFrom(off), mirror);
+    const back = planMirror(existingFrom(off), mirror, 'full');
     expect([back.counts.usersUpserted, back.counts.usersDisabled, back.removal.users.removed]).toEqual([1, 0, 0]);
   });
 
@@ -93,9 +93,9 @@ describe('planMirror', () => {
     const mirror = fixtureMirror();
     for (const change of [{ name: 'Nyt' }, { parentUuid: O(4) }]) {
       const fetched = { ...mirror, orgUnits: mirror.orgUnits.map((u) => (u.uuid === O(1) ? { ...u, ...change } : u)) };
-      expect(planMirror(existingFrom(mirror), fetched).orgUnits.update.map((u) => u.uuid)).toEqual([O(1)]);
+      expect(planMirror(existingFrom(mirror), fetched, 'full').orgUnits.update.map((u) => u.uuid)).toEqual([O(1)]);
     }
-    expect(planMirror(existingFrom(mirror), { ...mirror, orgUnits: mirror.orgUnits.slice(1) }).orgUnits).toEqual({ insert: [], update: [] });
+    expect(planMirror(existingFrom(mirror), { ...mirror, orgUnits: mirror.orgUnits.slice(1) }, 'full').orgUnits).toEqual({ insert: [], update: [] });
   });
 
   it('assignments and members are diffed both ways; elevated removals are judged apart from the bruger rows', () => {
@@ -105,23 +105,23 @@ describe('planMirror', () => {
     const elevated = mirror.assignments.filter((a) => a.roleKey !== 'bruger');
     const bruger = mirror.assignments.filter((a) => a.roleKey === 'bruger');
     const fetched = { ...mirror, members: mirror.members.slice(1), assignments: [...bruger, ...elevated.slice(3), { directoryUserUuid: U(7), roleKey: 'bruger' as const }] };
-    const plan = planMirror(existing, fetched);
+    const plan = planMirror(existing, fetched, 'full');
     expect([plan.members.remove.length, plan.members.insert.length]).toEqual([2, 0]);
     expect([plan.assignments.insert.length, plan.assignments.remove.length]).toEqual([1, 3]);
     // 3 of 11 is within 30 %, 3 of 8 elevated rows is not.
     expect(plan.removal.assignments).toEqual({ removed: 3, base: 11 });
     expect(plan.removal.elevatedAssignments).toEqual({ removed: 3, base: 8 });
-    expect(planMirror(existing, { ...mirror, assignments: elevated }).removal.elevatedAssignments).toEqual({ removed: 0, base: 8 });
+    expect(planMirror(existing, { ...mirror, assignments: elevated }, 'full').removal.elevatedAssignments).toEqual({ removed: 0, base: 8 });
   });
 
   it('ext_uuid (UNIQUE): a local holder keeps it, a rollekatalog holder under another uuid releases it, the owner is left alone', () => {
     const mirror = fixtureMirror();
     const holder = (uuid: string, source: string) => ({ ...EMPTY, extHolders: [{ uuid, extUuid: E(1), source }] });
-    const local = planMirror(holder('local-1', 'local'), mirror);
+    const local = planMirror(holder('local-1', 'local'), mirror, 'full');
     expect([local.users.insert.find((u) => u.uuid === U(1))?.extUuid, local.users.releaseExt]).toEqual([null, []]);
-    const moved = planMirror(holder('old-uuid', 'rollekatalog'), mirror);
+    const moved = planMirror(holder('old-uuid', 'rollekatalog'), mirror, 'full');
     expect([moved.users.insert.find((u) => u.uuid === U(1))?.extUuid, moved.users.releaseExt]).toEqual([E(1), ['old-uuid']]);
-    const own = planMirror({ ...existingFrom(mirror), extHolders: holder(U(1), 'rollekatalog').extHolders }, mirror);
+    const own = planMirror({ ...existingFrom(mirror), extHolders: holder(U(1), 'rollekatalog').extHolders }, mirror, 'full');
     expect([own.users.releaseExt, own.users.update]).toEqual([[], []]);
   });
 });
@@ -162,7 +162,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 const run = (env: SyncEnv, force = false) =>
-  runSync({ trigger: 'cron', force }, { env, now: () => new Date('2026-10-05T10:00:00Z'), client: createRollekatalogClient({ backoffMs: 1, sleep: async () => {} }) });
+  runSync({ trigger: 'cron', kind: 'full', force }, { env, now: () => new Date('2026-10-05T10:00:00Z'), client: createRollekatalogClient({ backoffMs: 1, sleep: async () => {} }) });
 const finished = (f: ReturnType<typeof fake>) => f.log.find((l) => l.sql.includes(FINISH));
 
 describe('organisation only (claims mode: roles come from the login)', () => {
@@ -182,29 +182,30 @@ describe('organisation only (claims mode: roles come from the login)', () => {
     const full = fixtureMirror();
     const existing = existingFrom(full);
     const org = orgOnlyMirror({ ...full, users: full.users.filter((u) => u.uuid !== U(9)) });
-    const plan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) }, { orgOnly: true });
+    const plan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) }, 'org_only');
     expect(plan.users.disable).toEqual([]);
     expect(plan.counts.usersDisabled).toBe(0);
     expect(plan.assignments).toEqual({ insert: [], remove: [] });
     expect(plan.counts).toMatchObject({ assignmentsUpserted: 0, assignmentsRemoved: 0 });
-    expect(plan.removal.users.removed).toBe(0);
-    expect(plan.removal.assignments.base).toBe(0);
+    // Two of everybody who sat in a unit now sit in none: U(9), and U(5), disabled upstream.
+    expect(plan.removal.users).toEqual({ removed: 2, base: new Set(existing.members.map((m) => m.directoryUserUuid)).size });
+    expect(plan.removal.assignments.removed).toBe(0);
     const removed = plan.members.remove.map((m) => m.directoryUserUuid);
     // U(9) is gone upstream; any other removal belongs to a user Rollekatalog marks disabled.
     const disabledUpstream = new Set(full.users.filter((u) => u.disabled).map((u) => u.uuid));
     expect(removed).toContain(U(9));
     expect(removed.every((u) => u === U(9) || disabledUpstream.has(u))).toBe(true);
     // The same input in a full sync disables the user and removes every assignment.
-    const fullPlan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) });
+    const fullPlan = planMirror(existing, { ...org, members: org.members.filter((m) => m.directoryUserUuid !== U(9)) }, 'full');
     expect(fullPlan.users.disable).toEqual([U(9)]);
     expect(fullPlan.assignments.remove.length).toBe(existing.assignments.length);
   });
 
-  it('runSync orgOnly needs only the URL and the ORG key, fetches the organisation only, and writes no role or session', async () => {
+  it('runSync org_only needs only the URL and the ORG key, fetches the organisation only, and writes no role or session', async () => {
     vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
     const f = fake((s) => (s.startsWith('DELETE FROM "public".sessions') ? { rows: [], rowCount: 3 } : undefined));
     const r = await runSync(
-      { trigger: 'cron', orgOnly: true },
+      { trigger: 'cron', kind: 'org_only' },
       { env: f.env, now: () => new Date('2026-10-05T10:00:00Z'), client: createRollekatalogClient({ backoffMs: 1, sleep: async () => {} }) },
     );
     expect(r).toMatchObject({ status: 'success', errorCode: null });

@@ -84,6 +84,19 @@ describe('claims mode: Rollekatalog supplies the organisation only', () => {
     expect(await screen.findByRole('button', { name: 'Synkroniser nu' })).toBeDisabled();
   });
 
+  it('a sync and a status reload that both fail keep the panel, the dialog and its error', async () => {
+    let gets = 0;
+    installFetch({
+      [`GET ${SYNC}`]: () => (++gets === 1 ? claimsLatest(run())() : json({ error: 'x' }, 503)),
+      [`POST ${SYNC}`]: () => Promise.reject(new TypeError('offline')),
+    });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
+    await start(await screen.findByRole('dialog'));
+    await waitFor(() => expect(gets).toBe(2));
+    expect(within(await screen.findByRole('dialog')).getByRole('alert')).toHaveTextContent('Netværksfejl. Prøv igen.');
+  });
+
   it('the dialog describes the organisation-only sync', async () => {
     installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
     render(<SyncStatus me={CLAIMS_ME} />);

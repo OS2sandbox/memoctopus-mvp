@@ -59,7 +59,7 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
   it('a body-less POST runs a manual, unforced sync with the session user as actor', async () => {
     const res = await POST(new NextRequest(URL, { method: 'POST' }), NO_PARAMS);
     expect(await res.json()).toEqual({ status: 'success', counts, errorCode: null });
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', orgOnly: false });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', kind: 'full' });
   });
 
   it('claims mode with a blank URL or ORG key: 409, nothing runs or is audited', async () => {
@@ -81,7 +81,7 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
     vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
     const res = await POST(new NextRequest(URL, { method: 'POST' }), NO_PARAMS);
     expect(res.status).toBe(200);
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', orgOnly: true });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', kind: 'org_only' });
   });
 
   it('force=true is passed through, the run is audited, and the result mapped (502 removal_threshold)', async () => {
@@ -89,7 +89,7 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
     const res = await post({ force: true });
     expect(res.status).toBe(502);
     expect((await res.json()).code).toBe('removal_threshold');
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: true, actorUserId: 'admin-123', orgOnly: false });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: true, actorUserId: 'admin-123', kind: 'full' });
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'org_sync', trigger: 'manual', result: RESULT, actorUserId: 'admin-123' }),
     );

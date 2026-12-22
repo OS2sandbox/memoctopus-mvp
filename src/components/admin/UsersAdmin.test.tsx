@@ -240,14 +240,18 @@ describe('UsersAdmin — Organisation section', () => {
   });
 
   it.each([
-    ['claims mode without units', false, CLAIMS_ME, []],
-    ['claims mode with units (from the organisation-only sync)', true, CLAIMS_ME, UNITS.orgUnits],
+    ['claims mode without units', false, CLAIMS_ME, [], 'org_only'],
+    ['claims mode with units (from the organisation-only sync)', true, CLAIMS_ME, UNITS.orgUnits, 'org_only'],
+    ['claims mode, sync switched off, units left over', false, CLAIMS_ME, UNITS.orgUnits, null],
     ['rollekatalog mode without units', false, ROLLEKATALOG_ME, []],
     ['locked local mode without units', false, LOCKED_LOCAL_ME, []],
     ['local mode without units (the first can be created)', true, ADMIN_ME, []],
     ['rollekatalog mode with units', true, ROLLEKATALOG_ME, UNITS.orgUnits],
-  ])('%s: section shown = %s', async (_n, shown, me, orgUnits) => {
-    setup(me, { 'GET /api/admin/access/org-units': () => json({ orgUnits }) });
+  ])('%s: section shown = %s', async (_n, shown, me, orgUnits, syncKind?) => {
+    setup(me, {
+      'GET /api/admin/access/org-units': () => json({ orgUnits }),
+      ...(syncKind !== undefined && { 'GET /api/admin/access/sync': () => json({ run: null, source: 'claims', syncKind, configIssue: null }) }),
+    });
     await renderPage();
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByRole('region', { name: 'Organisation' }) !== null).toBe(shown);

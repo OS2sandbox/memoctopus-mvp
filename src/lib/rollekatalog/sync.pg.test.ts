@@ -57,7 +57,7 @@ const withHarness = (fn: (h: Harness) => Promise<void>) =>
     const run = (opts: Partial<RunSyncOptions> = {}) => {
       clock.t += 1000;
       const client = createRollekatalogClient({ backoffMs: 1, sleep: async () => {} });
-      return runSync({ trigger: 'cron', ...opts }, { env, now: () => new Date(clock.t), client });
+      return runSync({ trigger: 'cron', kind: 'full', ...opts }, { env, now: () => new Date(clock.t), client });
     };
     await fn({ c, schema, env, clock, run });
   });
@@ -200,7 +200,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
     it('writes units and memberships but no role rows, disables nobody and ends no session; claims roles stay', () =>
       withHarness(async (h) => {
         vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
-        const r = await h.run({ orgOnly: true });
+        const r = await h.run({ kind: 'org_only' });
         expect(r).toMatchObject({ status: 'success', counts: { usersUpserted: 9, orgUnitsUpserted: 5, assignmentsUpserted: 0, usersDisabled: 0 } });
         expect(mock.requests.map((q) => q.path)).toEqual(['/api/organisation/v3']);
         expect(await count(h.c, 'role_assignments')).toBe(0);
@@ -214,7 +214,7 @@ describe.skipIf(!hasPg)('Rollekatalog sync (real Postgres)', () => {
         await h.c.query(`INSERT INTO role_assignments (directory_user_uuid, role_key, source, synced_at) VALUES ($1, 'bygger', 'claims', now())`, [U(9)]);
         without('rune.a');
         mock.setData({ users: mock.getData().users.map((u) => (u.userId === 'ida.l' ? { ...u, disabled: true } : u)) });
-        const second = await h.run({ orgOnly: true });
+        const second = await h.run({ kind: 'org_only' });
         expect(second.counts).toMatchObject({ usersDisabled: 0, sessionsRevoked: 0, assignmentsRemoved: 0 });
         expect([await disabled(h.c, 9), await disabled(h.c, 7)]).toEqual([false, false]);
         expect([await sessionCount(h.c, 'app-rune'), await sessionCount(h.c, 'app-ida')]).toEqual([2, 2]);

@@ -1,10 +1,10 @@
 // Links a logged-in SSO user to a Rollekatalog-synced directory_users row. In rollekatalog mode the row carries the
-// roles; in claims mode (with the organisation-only sync configured) it carries only the person's units, and the
+// roles; in claims mode (with the organisation-only sync switched on) it carries only the person's units, and the
 // claims step then writes the login's roles onto it. Never in local mode: links are made explicitly by an admin
 // (directory_users.app_user_id) and never inferred from claims.
 import { singleTenantId } from '@/lib/auth/providers';
 import { UUID_RE } from '@/lib/ids';
-import { directoryConfigIssue, orgSyncConfigIssue, transformUserId } from '@/lib/rollekatalog/config';
+import { directoryConfigIssue, syncKindFor, transformUserId } from '@/lib/rollekatalog/config';
 import { accessSource, directoryMatchMode, directoryUserIdClaim, type DirectoryMatchMode } from './config';
 import type { ExternalIdentity } from './identity';
 import { defaultRunner, type SqlQueryable, type SqlRunner } from './pg-runner';
@@ -72,7 +72,7 @@ export async function matchDirectoryUser(
   mode: DirectoryMatchMode = directoryMatchMode(),
   runner: SqlRunner = defaultRunner(),
 ): Promise<MatchResult> {
-  if (!directoryLinkingActive()) return { status: 'skipped' };
+  if (syncKindFor(accessSource()) === null) return { status: 'skipped' };
   if (!identity.providerId || identity.providerId === 'credential') return { status: 'refused' };
 
   // Entra's preferred_username/upn/email are mutable and any tenant can sign in: a Microsoft login links
@@ -138,12 +138,6 @@ export async function matchDirectoryUser(
     }
     throw err;
   }
-}
-
-/** Rollekatalog mode, or claims mode with the organisation-only sync configured (else no row could match). */
-function directoryLinkingActive(): boolean {
-  const mode = accessSource();
-  return mode === 'rollekatalog' || (mode === 'claims' && orgSyncConfigIssue() === null);
 }
 
 function linkRow(tx: SqlQueryable, directoryUuid: string, userId: string) {

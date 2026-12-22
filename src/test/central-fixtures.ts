@@ -16,7 +16,7 @@ const content: CentralTemplateContent = {
 const targets = [{ orgUnitUuid: CHILD, includeDescendants: true }];
 
 export const ADMIN_TEMPLATE: CentralTemplateAdmin = {
-  ...content, id: T1, status: 'active', currentVersion: 3, targets, principalTargets: [], createdAt: '2026-06-01T08:00:00.000Z',
+  ...content, id: T1, status: 'active', currentVersion: 3, targets: [{ ...targets[0], name: 'Børn' }], principalTargets: [], createdAt: '2026-06-01T08:00:00.000Z',
   updatedAt: '2026-06-02T08:00:00.000Z', createdByName: 'Anne Admin', lastEditedByName: 'Bo Beslutter', lastEditedAt: '2026-06-02T08:00:00.000Z',
 };
 

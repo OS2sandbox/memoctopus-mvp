@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import type { MeResponse } from '@/lib/authz/me';
+import type { SyncKind } from '@/lib/rollekatalog/config';
 import { syncCountLabels, syncErrorMessage, syncStatusLabels } from '@/lib/rollekatalog/labels.da';
 import { SYNC_COUNT_KEYS, type SyncCounts } from '@/lib/rollekatalog/types';
 import { apiRequest } from './api';
@@ -24,7 +25,7 @@ export interface SyncRunView {
 interface SyncResponse {
   run: SyncRunView | null;
   /** 'full' (Rollekatalog mode), 'org_only' (claims mode, once URL and ORG key are set: the organisation only) or null. */
-  syncKind?: 'full' | 'org_only' | null;
+  syncKind?: SyncKind | null;
   configIssue: string | null;
   /** The Rollekatalog IT system the roles are assigned under; null outside Rollekatalog mode. */
   itSystem?: string | null;
@@ -55,7 +56,8 @@ export function useSyncRun(enabled: boolean): SyncRunState {
   });
   const reload = useCallback(async () => {
     const res = await apiRequest<SyncResponse>('/api/admin/access/sync');
-    setState(res.ok ? { data: res.data, loading: false, error: null } : { data: null, loading: false, error: res.message });
+    // A failed reload keeps the last answer: "unknown" must not look like "switched off" and close the panel.
+    setState((s) => (res.ok ? { data: res.data, loading: false, error: null } : { data: s.data, loading: false, error: res.message }));
   }, []);
   useEffect(() => {
     if (enabled) void reload();

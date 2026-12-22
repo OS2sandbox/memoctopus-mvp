@@ -22,7 +22,7 @@ export const POST = withHandler('internal/rollekatalog/sync POST', async (req: N
   const issue = syncConfigIssue(kind);
   if (issue) return NextResponse.json({ error: 'not_configured', code: issue }, { status: 409 });
 
-  const result = await runSync({ trigger: 'cron', orgOnly: kind === 'org_only' });
+  const result = await runSync({ trigger: 'cron', kind });
   await recordIntegrationRun({ kind: 'org_sync', trigger: 'cron', result });
   return syncResultResponse(result, false);
 });

@@ -63,6 +63,9 @@ describe('mode', () => {
     vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
     const on = db([D1]);
     expect(await matchDirectoryUser(identity(), 'email', on.runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    // An unusable URL stops the sync, not the linking to what is already synced (the own-unit rule applies too).
+    vi.stubEnv('ROLLEKATALOG_URL', 'http://rk.example.dk');
+    expect(await matchDirectoryUser(identity(), 'email', db([D1]).runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
     vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', '');
     expect(await matchDirectoryUser(identity(), 'email', off.runner)).toEqual({ status: 'skipped' });
   });

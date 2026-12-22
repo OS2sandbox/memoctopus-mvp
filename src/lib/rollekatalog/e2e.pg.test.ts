@@ -74,7 +74,7 @@ const withWorld = (fn: (w: World) => Promise<void>) =>
     const client = createRollekatalogClient({ backoffMs: 1, sleep: async () => {} });
     await fn({
       c,
-      sync: () => runSync({ trigger: 'cron' }, { env, now: () => new Date(base + ++tick), client }),
+      sync: () => runSync({ trigger: 'cron', kind: 'full' }, { env, now: () => new Date(base + ++tick), client }),
       principalOf: async (n) => {
         await c.query('INSERT INTO users (id, name, email) VALUES ($1, $1, $2) ON CONFLICT DO NOTHING', [app(n), `${app(n)}@example.dk`]);
         await c.query('UPDATE directory_users SET app_user_id = $1 WHERE uuid = $2', [app(n), U(n)]);

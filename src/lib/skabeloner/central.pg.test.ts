@@ -203,6 +203,11 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       await c.query(`UPDATE org_unit_members SET org_unit_uuid = $1 WHERE directory_user_uuid = (SELECT uuid FROM directory_users WHERE app_user_id = 'mgr')`, [other]);
       await expect(create(mgr, { ...BASE, targets: [{ orgUnitUuid: afd }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
       await expect(update(mgr, tpl.id, { baseVersion: 1, changeNote: NOTE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: other }] }, env)).resolves.toMatchObject({ currentVersion: 2 });
+      // Units outside their tree are named for the editor and the list; the changelog snapshot holds no names.
+      const named = [expect.objectContaining({ orgUnitUuid: afd, name: 'Afdeling' }), expect.objectContaining({ orgUnitUuid: other, name: 'Anden afdeling' })];
+      expect((await service.getManageableTemplate(mgr, tpl.id, env)).targets).toEqual(expect.arrayContaining(named));
+      expect((await service.listManageableTemplates(mgr, {}, env))[0].targets).toEqual(expect.arrayContaining(named));
+      expect((await service.listVersions(mgr, tpl.id, env))[0].targets.every((t) => !('name' in t))).toBe(true);
     }));
 
   it('two concurrent updates with the same baseVersion: exactly one succeeds, the other conflicts', () =>

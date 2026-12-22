@@ -12,6 +12,7 @@ import type {
   CentralPrincipalTargetView,
   CentralScopeOrgUnit,
   CentralTarget,
+  CentralTargetView,
   CentralTemplateAdmin,
   CentralTemplateContent,
   CentralTemplateListItem,
@@ -56,6 +57,8 @@ export function parseParams(params: unknown): Parsed<typeof idParamsSchema> {
 
 const target = (t: CentralTarget): CentralTarget => ({ orgUnitUuid: t.orgUnitUuid, includeDescendants: t.includeDescendants });
 
+const targetView = (t: CentralTargetView): CentralTargetView => ({ ...target(t), name: t.name });
+
 const principalView = (t: CentralPrincipalTargetView): CentralPrincipalTargetView => ({
   kind: t.kind,
   identifier: t.identifier,
@@ -94,7 +97,7 @@ export function listItemDto(t: CentralTemplateListItem): CentralTemplateListItem
     description: t.description,
     status: t.status,
     currentVersion: t.currentVersion,
-    targets: t.targets.map(target),
+    targets: t.targets.map(targetView),
     principalTargets: t.principalTargets.map(principalView),
     updatedAt: t.updatedAt,
     createdByName: t.createdByName ?? null,

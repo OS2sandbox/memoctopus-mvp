@@ -3,7 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { OrgUnitTargetPicker } from './OrgUnitTargetPicker';
-import type { CentralTarget } from '@/lib/skabeloner/central-types';
+import type { CentralTarget, CentralTargetView } from '@/lib/skabeloner/central-types';
 
 const ROOT = '11111111-1111-4111-8111-111111111111';
 const CHILD = '22222222-2222-4222-8222-222222222222';
@@ -20,9 +20,9 @@ const UNITS = [
   { uuid: OTHER, name: 'Andet', parentUuid: null },
 ];
 
-function setup(value: CentralTarget[] = []) {
+function setup(value: CentralTarget[] = [], savedTargets?: CentralTargetView[]) {
   const onChange = vi.fn();
-  render(<OrgUnitTargetPicker units={UNITS} value={value} onChange={onChange} />);
+  render(<OrgUnitTargetPicker units={UNITS} value={value} savedTargets={savedTargets} onChange={onChange} />);
   return onChange;
 }
 
@@ -51,9 +51,12 @@ describe('OrgUnitTargetPicker', () => {
     expect(chosen).toHaveBeenLastCalledWith([]);
   });
 
-  it('keeps a target whose unit no longer exists removable', async () => {
-    const onChange = setup([{ orgUnitUuid: GONE, includeDescendants: true }]);
-    expect(screen.getByText('Enhed, der ikke findes længere')).toBeInTheDocument();
+  it.each([
+    ['a unit that no longer exists', undefined, 'Enhed, der ikke findes længere'],
+    ["a unit outside a bygger's own, by its name", [{ orgUnitUuid: GONE, includeDescendants: true, name: 'Økonomi' }], 'Økonomi'],
+  ])('keeps a target the list does not offer removable: %s', async (_n, saved, label) => {
+    const onChange = setup([{ orgUnitUuid: GONE, includeDescendants: true }], saved);
+    expect(screen.getByText(label)).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Fjern' }));
     expect(onChange).toHaveBeenCalledWith([]);
   });
