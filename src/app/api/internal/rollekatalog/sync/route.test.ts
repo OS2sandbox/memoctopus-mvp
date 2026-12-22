@@ -73,13 +73,18 @@ describe('POST /api/internal/rollekatalog/sync', () => {
     expect(audit).toHaveBeenCalledWith({ kind: 'org_sync', trigger: 'cron', result: result() });
   });
 
-  it('claims mode without the org key: 409 not_configured, nothing runs', async () => {
+  it.each([
+    ['a blank ORG key: switched off', 'ROLLEKATALOG_ORG_API_KEY', '', { error: 'not_rollekatalog_mode', code: 'not_rollekatalog_mode' }],
+    ['a blank URL: switched off', 'ROLLEKATALOG_URL', '', { error: 'not_rollekatalog_mode', code: 'not_rollekatalog_mode' }],
+    ['an unusable URL: switched on but misconfigured', 'ROLLEKATALOG_URL', 'http://rk.example.dk', { error: 'not_configured', code: 'insecure_url' }],
+  ])('claims mode with %s: 409, nothing runs or is audited', async (_l, name, value, body) => {
     vi.stubEnv('ACCESS_SOURCE', 'claims');
-    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', '');
+    vi.stubEnv(name, value);
     const res = await POST(post());
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: 'not_configured', code: 'not_configured' });
+    expect(await res.json()).toEqual(body);
     expect(mockRun).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
   });
 
   it('audits the run as a cron org_sync with its result', async () => {

@@ -5,6 +5,7 @@ import {
   globalRoles,
   itSystemId,
   maxResponseBytes,
+  organisationFromRollekatalog,
   orgKey,
   readKey,
   rollekatalogConfigIssue,
@@ -13,6 +14,7 @@ import {
   roleGroupsPath,
   roleStaleMaxSeconds,
   rolesPath,
+  syncKindFor,
   syncMaxRemovalPercent,
   timeoutMs,
   transformUserId,
@@ -145,5 +147,20 @@ describe('role catalogue paths', () => {
     expect(warn).toHaveBeenCalledTimes(2);
     expect(String(warn.mock.calls[0][0])).toContain('ROLLEKATALOG_ROLES_PATH');
     expect(warn.mock.calls.flat().join(' ')).not.toContain(bad);
+  });
+});
+
+describe('organisationFromRollekatalog and syncKindFor (the switch of the organisation-only sync)', () => {
+  it.each([
+    ['', '', false],
+    ['https://rk.example.dk', '', false],
+    ['', 'org-key', false],
+    ['https://rk.example.dk', '  ', false],
+    ['https://rk.example.dk', 'org-key', true],
+    ['http://rk.example.dk', 'org-key', true], // unusable, but switched on: syncConfigIssue says why, nothing is lifted
+  ])('URL %j, ORG key %j -> %s', (url, key, on) => {
+    env({ ROLLEKATALOG_URL: url, ROLLEKATALOG_ORG_API_KEY: key, ROLLEKATALOG_READ_API_KEY: '' });
+    expect([organisationFromRollekatalog('claims'), organisationFromRollekatalog('rollekatalog'), organisationFromRollekatalog('local')]).toEqual([on, on, false]);
+    expect([syncKindFor('claims'), syncKindFor('rollekatalog'), syncKindFor('local')]).toEqual([on ? 'org_only' : null, 'full', null]);
   });
 });

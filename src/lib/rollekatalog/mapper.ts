@@ -44,6 +44,8 @@ export interface MirrorSet {
   members: MirrorMember[];
   assignments: MirrorAssignment[];
   stats: MapperStats;
+  /** Organisation only (orgOnlyMirror): the users Rollekatalog lists as active, the only ones a sync stamps. */
+  listed?: string[];
 }
 
 export interface MapperConfig {

@@ -3,9 +3,10 @@
 //  - A template belongs to its creator (created_by_user_id): a bygger manages their own, template.manage_all
 //    every one. Anybody else's template is NotFound (existence is not revealed), also without template.manage.
 //  - The audience: org units and catalogue roles/groups. With template.manage_all (admin) any existing unit,
-//    and roles/groups, which can only be ADDED in claims mode and must then be active entries. A bygger may
-//    only ADD their own units (org_unit_members of their directory row) and units below them, and no
-//    roles/groups at all (a role such as "bruger" would reach past their part of the organisation).
+//    and roles/groups, which can only be ADDED in claims mode and must then be active entries. Once
+//    Rollekatalog supplies the organisation (organisationFromRollekatalog) a bygger may only ADD their own
+//    units (org_unit_members of their directory row) and units below them, and no roles/groups at all (a role
+//    such as "bruger" would reach past their part of the organisation). Without it a bygger picks as an admin.
 //  - Every write is ONE transaction (row, targets, version with the mandatory note, audit event via
 //    recordEvent with `tx`). Optimistic concurrency: the row is locked FOR UPDATE, a stale baseVersion is a
 //    409; the UPDATE also filters on current_version as a tripwire (a miss is a bug, 500).
@@ -24,6 +25,7 @@ import { hasCapability } from '@/lib/authz/permissions';
 import { defaultRunner, type SqlQueryable, type SqlRunner } from '@/lib/authz/pg-runner';
 import { accessSource, claimsFreshnessSeconds, type AccessSource } from '@/lib/authz/config';
 import type { Principal } from '@/lib/authz/types';
+import { organisationFromRollekatalog } from '@/lib/rollekatalog/config';
 import { isUuid } from '@/lib/ids';
 import { MAX_ORG_DEPTH } from '@/lib/authz/scope';
 import { heldRoleSql, qualifyTable } from './audience-sql';
@@ -41,9 +43,15 @@ export interface CentralEnv {
   /** Test seams; omitted: ACCESS_SOURCE and ROLE_CLAIMS_MAX_SECONDS (claims mode only), read at call time. */
   accessSource?: AccessSource;
   claimsMaxSeconds?: number | null;
+  /** Test seam: does Rollekatalog supply the organisation. Omitted: from the environment, read at call time. */
+  rollekatalogOrganisation?: boolean;
 }
 
 const sourceOf = (env: CentralEnv): AccessSource => env.accessSource ?? accessSource();
+
+/** Is this manager bound to their own units: a bygger, once Rollekatalog says who sits where. */
+const ownUnitsOnly = (env: CentralEnv, principal: Principal): boolean =>
+  !hasCapability(principal, 'template.manage_all') && (env.rollekatalogOrganisation ?? organisationFromRollekatalog(sourceOf(env)));
 
 const claimsMaxOf = (env: CentralEnv): number | null => claimsFreshnessSeconds(env.claimsMaxSeconds, sourceOf(env));
 
@@ -221,7 +229,7 @@ async function replacePrincipalTargets(env: CentralEnv, q: SqlQueryable, id: str
 }
 
 /**
- * NEWLY added role/group targets: an administrator only (template.manage_all), claims mode only, and active
+ * NEWLY added role/group targets: never by a bygger bound to their own units, claims mode only, and active
  * catalogue entries (a kept one may be inactive).
  */
 async function assertPrincipalTargetsAllowed(
@@ -231,7 +239,7 @@ async function assertPrincipalTargetsAllowed(
   added: readonly CentralPrincipalTarget[],
 ): Promise<void> {
   if (added.length === 0) return;
-  if (!hasCapability(principal, 'template.manage_all')) {
+  if (ownUnitsOnly(env, principal)) {
     throw new ForbiddenError('Kun en administrator kan gøre en skabelon tilgængelig for roller og grupper', 'principal_targets_admin_only');
   }
   if (sourceOf(env) !== 'claims') {
@@ -312,14 +320,14 @@ function widenedTargets(current: readonly CentralTarget[], next: readonly Centra
   );
 }
 
-/** A bygger may only widen the audience within their own unit tree; template.manage_all may target any unit. */
+/** A bygger bound to their own units may only widen the audience within that tree; everybody else may target any unit. */
 async function assertTargetsWithinOwnUnits(
   env: CentralEnv,
   q: SqlQueryable,
   principal: Principal,
   added: readonly CentralTarget[],
 ): Promise<void> {
-  if (added.length === 0 || hasCapability(principal, 'template.manage_all')) return;
+  if (added.length === 0 || !ownUnitsOnly(env, principal)) return;
   const own = await ownUnitTree(env, q, principal.userId);
   if (added.some((t) => !own.has(t.orgUnitUuid.toLowerCase()))) {
     throw new ForbiddenError('Du kan kun gøre skabelonen tilgængelig for din egen enhed og enhederne under den', 'target_outside_own_units');
@@ -590,8 +598,8 @@ export async function listVersions(principal: Principal, id: string, env: Centra
 }
 
 /**
- * The org units for the audience picker: every unit with template.manage_all, else (a bygger) only their own
- * units and those below them, the same set the writes accept. A parent outside the set becomes null, so the
+ * The org units for the audience picker: every unit, or for a bygger bound to their own units only those and
+ * the ones below them, the same set the writes accept. A parent outside the set becomes null, so the
  * bygger's own units are the roots of their tree.
  */
 export async function listAudienceOrgUnits(principal: Principal, env: CentralEnv = defaultCentralEnv()): Promise<CentralScopeOrgUnit[]> {
@@ -601,7 +609,7 @@ export async function listAudienceOrgUnits(principal: Principal, env: CentralEnv
     [],
   );
   let rows = all.rows;
-  if (!hasCapability(principal, 'template.manage_all')) {
+  if (ownUnitsOnly(env, principal)) {
     const own = await ownUnitTree(env, env.runner, principal.userId);
     rows = rows.filter((r) => own.has(String(r.uuid).toLowerCase()));
   }

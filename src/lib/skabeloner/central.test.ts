@@ -74,6 +74,8 @@ interface World {
   accessSource?: 'local' | 'rollekatalog' | 'claims';
   /** The bygger's own unit tree (their units and those below); default: every unit the tests use. */
   ownUnits?: string[];
+  /** Does Rollekatalog supply the organisation (default: yes, the bygger is bound to their own units). */
+  rollekatalogOrganisation?: boolean;
 }
 
 function setup(w: World = {}) {
@@ -89,7 +91,7 @@ function setup(w: World = {}) {
     if (sql.includes('FROM "public".users')) return [{ name: 'Mikkel Manager' }];
     return [];
   });
-  const env: CentralEnv = { schema: 'public', runner: fake.runner, accessSource: w.accessSource ?? 'claims', claimsMaxSeconds: 28_800 };
+  const env: CentralEnv = { schema: 'public', runner: fake.runner, accessSource: w.accessSource ?? 'claims', claimsMaxSeconds: 28_800, rollekatalogOrganisation: w.rollekatalogOrganisation ?? true };
   const writes = () => fake.calls.filter((c) => /^(INSERT|UPDATE|DELETE)/.test(c.sql));
   const versionRow = () => fake.calls.find((c) => c.sql.includes('INSERT INTO "public".central_template_versions'))!.params;
   return { ...fake, env, writes, versionRow };
@@ -314,6 +316,38 @@ describe('a bygger shares within their own unit tree', () => {
     else await expect(run).resolves.toMatchObject({ id: TPL });
   });
 
+  // The settings themselves, not the seam: this is what an installation without the organisation runs.
+  it.each([
+    ['both blank', '', '', true],
+    ['the URL alone (role catalogue only)', 'https://rk.example.dk', '', true],
+    ['both set', 'https://rk.example.dk', 'org-key', false],
+    ['both set, the URL with a typo (the restriction must not lift)', 'htps:/rk.example', 'org-key', false],
+  ])('ROLLEKATALOG_URL and ORG key: %s', async (_l, url, key, free) => {
+    vi.stubEnv('ROLLEKATALOG_URL', url);
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', key);
+    try {
+      const real = (w: World = {}) => {
+        const s = setup({ ownUnits: [], ...w });
+        return { ...s, env: { ...s.env, rollekatalogOrganisation: undefined } };
+      };
+      const unit = real();
+      const byUnit = create(manager, { ...input, targets: [{ orgUnitUuid: OTHER }] }, unit.env);
+      const byRole = create(manager, { ...input, principalTargets: [ROLE] }, real().env);
+      if (free) {
+        await expect(byUnit).resolves.toMatchObject({ id: TPL });
+        await expect(byRole).resolves.toMatchObject({ id: TPL });
+        expect(unit.calls.some((c) => c.sql.includes('WITH RECURSIVE tree'))).toBe(false);
+      } else {
+        await expect(byUnit).rejects.toMatchObject({ code: 'target_outside_own_units' });
+        await expect(byRole).rejects.toMatchObject({ code: 'principal_targets_admin_only' });
+      }
+      // Local mode keeps its own organisation, whatever the Rollekatalog settings say.
+      await expect(create(manager, { ...input, targets: [{ orgUnitUuid: OTHER }] }, real({ accessSource: 'local' }).env)).resolves.toMatchObject({ id: TPL });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('an administrator may target any unit: the own-tree query is never run', async () => {
     const s = setup({ ownUnits: [] });
     await create(admin, { ...input, targets: [{ orgUnitUuid: OTHER }] }, s.env);
@@ -457,7 +491,7 @@ describe('reads', () => {
       { uuid: CHILD, name: 'Team', parentUuid: PARENT },
     ]);
     // The bygger's own unit is the root of what they see (its parent is outside their tree).
-    expect(await listAudienceOrgUnits(manager, { schema: 'public', runner: fake.runner })).toEqual([
+    expect(await listAudienceOrgUnits(manager, { schema: 'public', runner: fake.runner, rollekatalogOrganisation: true })).toEqual([
       { uuid: PARENT, name: 'Afdeling', parentUuid: null },
       { uuid: CHILD, name: 'Team', parentUuid: PARENT },
     ]);

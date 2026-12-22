@@ -88,15 +88,25 @@ export function orgSyncConfigIssue(): RollekatalogConfigIssue | null {
 }
 
 /**
+ * Whether Rollekatalog supplies this installation's organisation: URL and ORG key both filled in, outside
+ * local mode. This is the switch for the organisation-only sync and for the rule that a bygger shares with
+ * their own units only; blank means neither exists. Deliberately NOT a validity check: a typo in the URL
+ * stops the sync, but must not lift the bygger's restriction.
+ */
+export function organisationFromRollekatalog(source: AccessSource): boolean {
+  return source !== 'local' && clean('ROLLEKATALOG_URL') !== '' && orgKey() !== null;
+}
+
+/**
  * Which Rollekatalog sync an access mode runs: the full one (users, units, roles) in rollekatalog mode,
  * the organisation only (units and who sits where, for the template audience) in claims mode, where
- * the roles come from the login. Local mode has none.
+ * the roles come from the login, once it is switched on. Otherwise none.
  */
 export type SyncKind = 'full' | 'org_only';
 
 export function syncKindFor(source: AccessSource): SyncKind | null {
   if (source === 'rollekatalog') return 'full';
-  if (source === 'claims') return 'org_only';
+  if (source === 'claims' && organisationFromRollekatalog(source)) return 'org_only';
   return null;
 }
 

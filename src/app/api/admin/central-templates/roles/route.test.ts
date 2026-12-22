@@ -48,7 +48,16 @@ describe('GET /api/admin/central-templates/roles (template.manage)', () => {
     expect(await res.json()).toEqual({ roles: ENTRIES, canTarget: true, reason: null, source: 'claims', canRefresh: true, lastRefreshedAt: '2026-06-02T08:00:00.000Z' });
   });
 
-  it('a bygger sees the catalogue but may not target roles or groups (admin_only), in any mode', async () => {
+  it.each([['ROLLEKATALOG_ORG_API_KEY'], ['ROLLEKATALOG_URL']])('a bygger may target roles while %s is blank (no organisation from Rollekatalog)', async (blank) => {
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    vi.stubEnv(blank, '');
+    expect(await body()).toMatchObject({ canTarget: true, reason: null });
+    vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
+    expect(await body()).toMatchObject({ canTarget: false, reason: 'needs_claims' });
+  });
+
+  it('once Rollekatalog supplies the organisation a bygger sees the catalogue but may not target roles or groups (admin_only)', async () => {
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
     expect(await body()).toMatchObject({ roles: ENTRIES, canTarget: false, reason: 'admin_only', canRefresh: false });
     vi.stubEnv('ACCESS_SOURCE', 'rollekatalog');
     expect(await body()).toMatchObject({ canTarget: false, reason: 'admin_only' });

@@ -53,11 +53,15 @@ describe('visibility', () => {
 });
 
 describe('claims mode: Rollekatalog supplies the organisation only', () => {
-  const claimsLatest = (r: SyncRunView | null, configIssue: string | null = null) => () =>
-    json({ run: r, source: 'claims', syncKind: 'org_only', configIssue });
+  const claimsLatest = (r: SyncRunView | null, configIssue: string | null = null, syncKind: 'org_only' | null = 'org_only') => () =>
+    json({ run: r, source: 'claims', syncKind, configIssue });
 
-  it('without a configured Rollekatalog (and no run) neither the panel nor the line is shown', async () => {
-    const mock = installFetch({ [`GET ${SYNC}`]: claimsLatest(null, 'not_configured') });
+  it.each([
+    ['no run', claimsLatest(null, 'not_configured', null)],
+    ['a run from before it was switched off', claimsLatest(run(), 'not_configured', null)],
+    ['a failing status route', () => json({ error: 'x' }, 500)],
+  ])('switched off (blank URL or ORG key), with %s: neither the panel nor the line is shown, as without the feature', async (_l, answer) => {
+    const mock = installFetch({ [`GET ${SYNC}`]: answer });
     const { container } = render(
       <>
         <SyncStatus me={CLAIMS_ME} />
@@ -72,6 +76,12 @@ describe('claims mode: Rollekatalog supplies the organisation only', () => {
     installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
     render(<LastSyncLine me={CLAIMS_ME} />);
     expect(await screen.findByText(/Organisationen hentes fra Rollekatalog\. Sidst synkroniseret/)).toBeInTheDocument();
+  });
+
+  it('switched on with an unusable URL: the panel is there and says why nothing syncs', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(null, 'insecure_url') });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    expect(await screen.findByRole('button', { name: 'Synkroniser nu' })).toBeDisabled();
   });
 
   it('the dialog describes the organisation-only sync', async () => {

@@ -179,6 +179,7 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       await placeIn(c, 'mgr', [afd]);
       await placeIn(c, 'off', [afd], true);
       const mgr = bygger('mgr');
+      env = { ...env, rollekatalogOrganisation: true };
 
       // Own unit and the one below it: allowed. The parent and a sibling: refused, audited, nothing written.
       const tpl = await create(mgr, { ...BASE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: team }] }, env);
@@ -198,6 +199,10 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       // A disabled directory user sits nowhere; an admin may pick any unit.
       await expect(create(bygger('off'), { ...BASE, targets: [{ orgUnitUuid: team }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
       await expect(create(admin('adm'), { ...BASE, targets: [{ orgUnitUuid: top }, { orgUnitUuid: other }] }, env)).resolves.toMatchObject({ currentVersion: 1 });
+      // Moved to another department in Rollekatalog: the old unit is no longer theirs to add, but stays on the template.
+      await c.query(`UPDATE org_unit_members SET org_unit_uuid = $1 WHERE directory_user_uuid = (SELECT uuid FROM directory_users WHERE app_user_id = 'mgr')`, [other]);
+      await expect(create(mgr, { ...BASE, targets: [{ orgUnitUuid: afd }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
+      await expect(update(mgr, tpl.id, { baseVersion: 1, changeNote: NOTE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: other }] }, env)).resolves.toMatchObject({ currentVersion: 2 });
     }));
 
   it('two concurrent updates with the same baseVersion: exactly one succeeds, the other conflicts', () =>

@@ -58,7 +58,7 @@ export async function startMockIdp(getPersonas: () => Persona[]): Promise<MockId
       name: p.name,
       email: p.email,
       email_verified: p.emailVerified,
-      preferred_username: p.username,
+      preferred_username: SIM.upnDomain ? `${p.username}@${SIM.upnDomain}` : p.username,
     };
   }
 

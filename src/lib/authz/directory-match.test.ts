@@ -216,13 +216,12 @@ describe('links', () => {
   });
 
   it.each([
-    ['the target belongs to another app user', [{ uuid: 'd1', app_user_id: 'someone-else' }], [{ uuid: 'old-local', source: 'local' }]],
-    ['the own link is an ENABLED rollekatalog row', [D1], [{ uuid: 'other-rk', source: 'rollekatalog', disabled: false }]],
-    ['the own link is a row of unknown source', [D1], [{ uuid: 'other' }]],
-  ])('is a conflict and updates nothing when %s', async (_n, candidates, own) => {
-    const { runner, calls } = db(candidates, own);
+    ['the target belongs to another app user', [{ uuid: 'd1', app_user_id: 'someone-else' }], []],
+    ['the own row may not be released (the guarded update finds nothing)', [D1], [{ uuid: 'other-rk' }]],
+  ])('is a conflict and links nothing when %s', async (_n, candidates, own) => {
+    const { runner, calls } = db(candidates, own, undefined, []);
     expect((await matchDirectoryUser(identity(), 'userid-claim', runner)).status).toBe('conflict');
-    expect(updates(calls)).toHaveLength(0);
+    expect(updates(calls).some((c) => c.sql.includes('SET app_user_id = $1'))).toBe(false);
   });
 
   it.each([

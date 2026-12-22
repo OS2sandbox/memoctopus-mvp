@@ -62,8 +62,23 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
     expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', orgOnly: false });
   });
 
+  it('claims mode with a blank URL or ORG key: 409, nothing runs or is audited', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    for (const [url, key] of [['', 'org-key'], ['https://rk.example.dk', ''], ['', '']]) {
+      vi.stubEnv('ROLLEKATALOG_URL', url);
+      vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', key);
+      const res = await post();
+      expect([res.status, (await res.json()).code]).toEqual([409, 'not_rollekatalog_mode']);
+      expect((await (await get()).json()).syncKind).toBeNull();
+    }
+    expect(mockRun).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+  });
+
   it('claims mode runs the organisation-only sync (roles come from the login)', async () => {
     vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
     const res = await POST(new NextRequest(URL, { method: 'POST' }), NO_PARAMS);
     expect(res.status).toBe(200);
     expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', orgOnly: true });

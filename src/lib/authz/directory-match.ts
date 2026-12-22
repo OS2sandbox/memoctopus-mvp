@@ -32,12 +32,21 @@ interface Candidate {
 
 type Lookup = { sql: string; param: string } | null;
 
-function lookupFor(identity: ExternalIdentity, mode: DirectoryMatchMode): Lookup | 'refused' {
+/**
+ * Claims mode: is the row one Rollekatalog listed as active in the LATEST organisation sync (sync.ts stamps
+ * exactly those)? That sync never disables anybody, so without this a person who left, or whose entry was
+ * re-created, would keep a row that makes a reused userId ambiguous for good.
+ */
+const LISTED_IN_LATEST_SYNC = `synced_at = (SELECT max(synced_at) FROM public.directory_users WHERE source = 'rollekatalog')`;
+
+function lookupFor(identity: ExternalIdentity, mode: DirectoryMatchMode, claimsMode: boolean): Lookup | 'refused' {
   const claims = identity.claims as Record<string, unknown>;
   const clean = (v: unknown) => (typeof v === 'string' && v.trim() !== '' ? v.trim() : null);
 
   // Only enabled rows Rollekatalog synced are targets (a disabled row may hold a reused userId).
-  const base = `SELECT uuid, app_user_id FROM public.directory_users WHERE source = 'rollekatalog' AND disabled = false AND `;
+  const base = `SELECT uuid, app_user_id FROM public.directory_users WHERE source = 'rollekatalog' AND disabled = false AND ${
+    claimsMode ? `${LISTED_IN_LATEST_SYNC} AND ` : ''
+  }`;
 
   if (mode === 'userid-claim') {
     // The transform yields null (no match) for a foreign domain, a guest or a missing domain setting.
@@ -78,7 +87,8 @@ export async function matchDirectoryUser(
     if (typeof tid !== 'string' || tid.trim().toLowerCase() !== tenant) return { status: 'refused' };
   }
 
-  const lookup = lookupFor(identity, mode);
+  const claimsMode = accessSource() === 'claims';
+  const lookup = lookupFor(identity, mode, claimsMode);
   if (lookup === 'refused') return { status: 'refused' };
   if (!lookup) return { status: 'no_match' };
 
@@ -96,23 +106,21 @@ export async function matchDirectoryUser(
       if (target.app_user_id !== null) return conflict('target_linked_to_other_user');
 
       // app_user_id is unique. Only a stale own link moves, in this transaction: a local/claims row left from
-      // another mode, or a DISABLED rollekatalog row (the person was re-created there).
-      const own = await tx.query<{ uuid: string; source: string; disabled: boolean }>(
-        'SELECT uuid, source, disabled FROM public.directory_users WHERE app_user_id = $1',
-        [identity.userId],
-      );
+      // another mode or from before the first sync, or a rollekatalog row whose person was re-created there
+      // (rollekatalog mode: the old row is DISABLED; claims mode: it is no longer listed). In claims mode a
+      // disabled row never moves: it is the operator's block, and the target is enabled.
+      const stale = claimsMode
+        ? `disabled = false AND (source IN ('local', 'claims') OR (source = 'rollekatalog' AND (${LISTED_IN_LATEST_SYNC}) IS NOT TRUE))`
+        : `(source IN ('local', 'claims') OR (source = 'rollekatalog' AND disabled = true))`;
+      const own = await tx.query<{ uuid: string }>('SELECT uuid FROM public.directory_users WHERE app_user_id = $1', [
+        identity.userId,
+      ]);
       const ownRow = own.rows[0];
       if (ownRow) {
-        const releasable =
-          ownRow.source === 'local' ||
-          ownRow.source === 'claims' ||
-          (ownRow.source === 'rollekatalog' && ownRow.disabled === true);
-        if (!releasable) return conflict('user_linked_to_other_entry');
-        // Re-checked on the row lock: a concurrent move or re-enable makes this a no-op => conflict.
+        // Decided on the row lock, so a concurrent move, disable or re-enable makes this a no-op => conflict.
         const released = await tx.query(
           `UPDATE public.directory_users SET app_user_id = NULL, updated_at = now()
-            WHERE uuid = $1 AND app_user_id = $2
-              AND (source IN ('local', 'claims') OR (source = 'rollekatalog' AND disabled = true))
+            WHERE uuid = $1 AND app_user_id = $2 AND ${stale}
             RETURNING uuid`,
           [ownRow.uuid, identity.userId],
         );

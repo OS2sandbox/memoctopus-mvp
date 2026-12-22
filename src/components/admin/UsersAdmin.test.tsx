@@ -139,7 +139,7 @@ describe('UsersAdmin — write controls by mode', () => {
 
   it('claims mode without Rollekatalog: no sync panel and no source line', async () => {
     setup(CLAIMS_ME, {
-      'GET /api/admin/access/sync': () => json({ run: null, source: 'claims', syncKind: 'org_only', configIssue: 'not_configured' }),
+      'GET /api/admin/access/sync': () => json({ run: null, source: 'claims', syncKind: null, configIssue: 'not_configured' }),
       'GET /api/admin/access/org-units': () => json({ orgUnits: [] }),
     });
     await renderPage();

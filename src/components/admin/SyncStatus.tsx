@@ -23,7 +23,7 @@ export interface SyncRunView {
 
 interface SyncResponse {
   run: SyncRunView | null;
-  /** 'full' (Rollekatalog mode), 'org_only' (claims mode: the organisation only) or null. */
+  /** 'full' (Rollekatalog mode), 'org_only' (claims mode, once URL and ORG key are set: the organisation only) or null. */
   syncKind?: 'full' | 'org_only' | null;
   configIssue: string | null;
   /** The Rollekatalog IT system the roles are assigned under; null outside Rollekatalog mode. */
@@ -71,8 +71,8 @@ export function LastSyncLine({ me, sync }: { me: MeResponse | null; sync?: SyncR
   const own = useSyncRun(showTime && !sync);
   const { data, loading } = sync ?? own;
   if (!me || !syncsFromRollekatalog(me)) return null;
-  // Claims mode reads only the organisation, and only once it is configured (no run, no issue = nothing to say).
-  if (me.source === 'claims' && (!data || (!data.run && data.configIssue))) return null;
+  // Claims mode reads only the organisation, and only once it is switched on (the server's syncKind).
+  if (me.source === 'claims' && data?.syncKind !== 'org_only') return null;
 
   let freshness: string | null = null;
   if (showTime && !loading && data) {
@@ -135,8 +135,8 @@ function SyncPanel({ sync, orgOnly }: { sync?: SyncRunState; orgOnly: boolean })
   }
 
   const counts = run?.counts ?? null;
-  // Claims mode works without Rollekatalog; the panel appears once its URL and org key are set (or a run exists).
-  if (orgOnly && (loading || (!error && !run && configIssue === 'not_configured'))) return null;
+  // Claims mode works without Rollekatalog; the panel appears only once the server says the sync is switched on.
+  if (orgOnly && data?.syncKind !== 'org_only') return null;
 
   return (
     <section aria-labelledby="sync-heading" className="flex flex-col gap-3">

@@ -17,7 +17,7 @@ There are three roles, matching the OS2ai roles Admin / Bygger / Bruger. They ar
 | Role (label) | Key | Capabilities | Notes |
 |---|---|---|---|
 | Admin | `admin` | all seven: everything `bygger` can, plus `template.manage_all`, `audit.read`, `audit.export`, `access.manage`, `sync.run` | manages every central template; the only role that can read the log |
-| Bygger | `bygger` | `template.use`, `template.manage` | creates central templates, shares them with any unit (or role/group), and manages the templates they created (`templates.md`) |
+| Bygger | `bygger` | `template.use`, `template.manage` | creates central templates, shares them with their own units and those below (with any unit, role or group when the organisation does not come from Rollekatalog), and manages the templates they created (`templates.md`) |
 | Bruger | `bruger` | `template.use` | no Administration area |
 
 **No role is tied to org units.** `role_assignments` has no unit column, and in Rollekatalog mode a constraint on a role is ignored. Org units exist for the audience of a central template only. `role_assignments.role_key` is free text on purpose: a row with an unknown key grants nothing.

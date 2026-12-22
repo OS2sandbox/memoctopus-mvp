@@ -13,8 +13,10 @@
 //
 // Claims mode runs the same pipeline with `orgOnly` (orgOnlyMirror): units and memberships only, with
 // the ORG key. The roles come from the login there, so no role assignment is fetched or written, no
-// user is disabled and no session is deleted; a person missing upstream (or disabled there) keeps
-// their login and only loses their unit memberships.
+// user is disabled (or re-enabled) and no session is deleted; a person missing upstream (or disabled
+// there) keeps their login and only loses their unit memberships. `synced_at` tells them apart: only the
+// people Rollekatalog lists as active are stamped, and login matching (directory-match.ts) picks only
+// from the latest stamp. The removal guard counts the people who would lose that stamp.
 import { createRunner, errorLabel, type SqlQueryable } from '@/lib/authz/pg-runner';
 import { createRollekatalogClient, type RollekatalogClient } from './client';
 import { globalRoles, syncConfigIssue, syncMaxRemovalPercent } from './config';
@@ -36,7 +38,8 @@ import { emptySyncCounts, type RunSyncOptions, type SyncCounts, type SyncResult 
 
 /** What is in the mirror now, restricted to source='rollekatalog' data. */
 export interface ExistingMirror {
-  users: MirrorUser[];
+  /** `listed`: stamped by the latest sync that stamped anybody. */
+  users: Array<MirrorUser & { listed?: boolean }>;
   orgUnits: MirrorOrgUnit[];
   assignments: Array<{ id: string; directoryUserUuid: string; roleKey: string }>;
   members: MirrorMember[];
@@ -76,6 +79,7 @@ export function orgOnlyMirror(mirror: MirrorSet): MirrorSet {
     users: mirror.users.map((u) => (u.disabled ? { ...u, disabled: false } : u)),
     members: mirror.members.filter((m) => !disabledUpstream.has(m.directoryUserUuid)),
     assignments: [],
+    listed: mirror.users.filter((u) => !u.disabled).map((u) => u.uuid),
   };
 }
 
@@ -104,8 +108,10 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { 
   const existingUsers = new Map(existing.users.map((u) => [u.uuid, u]));
   const userInsert: MirrorUser[] = [];
   const userUpdate: MirrorUser[] = [];
-  for (const u of users) {
-    const old = existingUsers.get(u.uuid);
+  for (const fetched of users) {
+    const old = existingUsers.get(fetched.uuid);
+    // Organisation only: a row somebody disabled (the operator's block) is never re-enabled by the sync.
+    const u = orgOnly && old ? { ...fetched, disabled: old.disabled } : fetched;
     if (!old) {
       userInsert.push(u);
     } else if (
@@ -163,12 +169,19 @@ export function planMirror(existing: ExistingMirror, mirror: MirrorSet, opts: { 
     assignments: { insert: aInsert, remove: aRemove },
     counts,
     removal: {
-      users: {
-        // Everything that goes from enabled to disabled, whichever way it got there.
-        removed: disable.length + userUpdate.filter((u) => u.disabled && existingUsers.get(u.uuid)?.disabled === false).length,
-        // Only enabled users can be taken away, so only they are the base (stricter than counting already disabled ones).
-        base: existing.users.filter((u) => !u.disabled).length,
-      },
+      users: orgOnly
+        ? // Nobody is disabled, but a truncated answer would empty the units: count who stops being listed.
+          (() => {
+            const listed = new Set(mirror.listed ?? []);
+            const before = existing.users.filter((u) => u.listed);
+            return { removed: before.filter((u) => !listed.has(u.uuid)).length, base: before.length };
+          })()
+        : {
+            // Everything that goes from enabled to disabled, whichever way it got there.
+            removed: disable.length + userUpdate.filter((u) => u.disabled && existingUsers.get(u.uuid)?.disabled === false).length,
+            // Only enabled users can be taken away, so only they are the base (stricter than counting already disabled ones).
+            base: existing.users.filter((u) => !u.disabled).length,
+          },
       assignments: { removed: aRemove.length, base: orgOnly ? 0 : existing.assignments.length },
       elevatedAssignments: {
         // Rows skipped as invalid are never in the fetch, so they already count as removals here.
@@ -203,7 +216,8 @@ async function loadExisting(tx: SqlQueryable, env: SyncEnv, fetchedExtUuids: str
   type Rows<K extends keyof ExistingMirror> = ExistingMirror[K][number];
   // One statement at a time: a pg client does not support overlapping queries.
   const users = await tx.query<Rows<'users'>>(
-    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", ext_user_id AS "extUserId", name, email, disabled
+    `SELECT uuid::text AS uuid, ext_uuid::text AS "extUuid", ext_user_id AS "extUserId", name, email, disabled,
+            COALESCE(synced_at = max(synced_at) OVER (), false) AS listed
        FROM ${t('directory_users')} WHERE source = 'rollekatalog'`,
   );
   const orgUnits = await tx.query<Rows<'orgUnits'>>(
@@ -261,7 +275,8 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
        SELECT v.uuid, v.ext_uuid, v.ext_user_id, v.name, v.email, v.disabled, 'rollekatalog', $7::timestamptz
          FROM ${UNNEST_USERS}
        ON CONFLICT (uuid) DO NOTHING`,
-      [...userCols(plan.users.insert), now],
+      // Organisation only: a new row counts as listed only through the stamp below.
+      [...userCols(plan.users.insert), orgOnly ? null : now],
     );
   }
   if (plan.users.update.length > 0) {
@@ -278,7 +293,7 @@ async function writePlan(tx: SqlQueryable, env: SyncEnv, plan: MirrorPlan, mirro
   await tx.query(
     `UPDATE ${t('directory_users')} SET synced_at = $2::timestamptz
       WHERE source = 'rollekatalog' AND uuid = ANY($1::uuid[])`,
-    [mirror.users.map((u) => u.uuid), now],
+    [mirror.listed ?? mirror.users.map((u) => u.uuid), now],
   );
 
   // Org units, parents first (the plan keeps the mapper's order), so a chunk never points at a later one.
