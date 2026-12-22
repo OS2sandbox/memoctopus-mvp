@@ -21,7 +21,7 @@ const UNITS: CentralScopeOrgUnit[] = [
 const FLAGS_OFF = { includeDeltagere: false, includeBeslutningspunkter: false, includeDagsorden: false, includeDato: false, allowUserInstruction: false, allowToggleOverrides: false };
 const TEMPLATE: CentralTemplateAdmin = {
   ...FLAGS_OFF, id: ID, name: 'Bestyrelse', description: 'Standard', prompt: 'Linje A\nLinje B', includeDeltagere: true,
-  status: 'active', currentVersion: 3, targets: [{ orgUnitUuid: CHILD, includeDescendants: true }], principalTargets: [],
+  status: 'active', currentVersion: 3, targets: [{ orgUnitUuid: CHILD, includeDescendants: true, name: 'Børn' }], principalTargets: [],
   createdAt: '2026-10-01T10:00:00.000Z', updatedAt: '2026-10-02T10:00:00.000Z', createdByName: 'Anne Admin',
   lastEditedByName: 'Bo Beslutter', lastEditedAt: '2026-10-02T11:30:00.000Z',
 };

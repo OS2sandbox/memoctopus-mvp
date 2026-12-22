@@ -72,13 +72,18 @@ interface World {
   orgUnitsFound?: number;
   updated?: Rows;
   accessSource?: 'local' | 'rollekatalog' | 'claims';
+  /** The bygger's own unit tree (their units and those below); default: every unit the tests use. */
+  ownUnits?: string[];
+  /** Does Rollekatalog supply the organisation (default: yes, the bygger is bound to their own units). */
+  rollekatalogOrganisation?: boolean;
 }
 
 function setup(w: World = {}) {
   const fake = makeFakeRunner((sql, params) => {
+    if (sql.includes('WITH RECURSIVE tree')) return (w.ownUnits ?? [PARENT, CHILD, OTHER]).map((uuid) => ({ uuid }));
     if (sql.includes('INSERT INTO "public".central_templates')) return [{ id: TPL }];
     if (sql.includes('UPDATE "public".central_templates')) return w.updated ?? [{ current_version: 4 }];
-    if (sql.startsWith('SELECT org_unit_uuid')) return w.targets ?? [];
+    if (sql.startsWith('SELECT tg.org_unit_uuid')) return w.targets ?? [];
     if (sql.includes('FROM "public".central_template_principal_targets pt')) return w.principals ?? [];
     if (sql.includes('FROM "public".external_roles e')) return Array.from({ length: w.catalogueHits ?? (params[0] as unknown[]).length }, () => ({}));
     if (sql.startsWith('SELECT uuid FROM "public".org_units')) return Array.from({ length: w.orgUnitsFound ?? (params[0] as unknown[]).length }, () => ({}));
@@ -86,14 +91,14 @@ function setup(w: World = {}) {
     if (sql.includes('FROM "public".users')) return [{ name: 'Mikkel Manager' }];
     return [];
   });
-  const env: CentralEnv = { schema: 'public', runner: fake.runner, accessSource: w.accessSource ?? 'claims', claimsMaxSeconds: 28_800 };
+  const env: CentralEnv = { schema: 'public', runner: fake.runner, accessSource: w.accessSource ?? 'claims', claimsMaxSeconds: 28_800, rollekatalogOrganisation: w.rollekatalogOrganisation ?? true };
   const writes = () => fake.calls.filter((c) => /^(INSERT|UPDATE|DELETE)/.test(c.sql));
   const versionRow = () => fake.calls.find((c) => c.sql.includes('INSERT INTO "public".central_template_versions'))!.params;
   return { ...fake, env, writes, versionRow };
 }
 
 const event = (i = 0) => recordEvent.mock.calls[i][0] as Record<string, unknown>;
-const denied = (reason: string) => ({ actorUserId: 'mgr-1', required: 'template.manage', reason, entityType: 'central_template', entityId: TPL });
+const denied = (reason: string, actorUserId = 'mgr-1') => ({ actorUserId, required: 'template.manage', reason, entityType: 'central_template', entityId: TPL });
 
 beforeEach(() => {
   recordEvent.mockReset();
@@ -136,8 +141,8 @@ describe('createCentralTemplate', () => {
         { kind: 'role', identifier: 'sagsbehandler', name: 'Sagsbehandler', active: true },
       ],
     });
-    await create(manager, { ...input, targets: [], principalTargets: [ROLE, { kind: 'group', identifier: 'social' }, ROLE] }, s.env);
-    expect(s.calls.some((c) => c.sql.includes('org_units'))).toBe(false);
+    await create(admin, { ...input, targets: [], principalTargets: [ROLE, { kind: 'group', identifier: 'social' }, ROLE] }, s.env);
+    expect(s.calls.some((c) => c.sql.startsWith('SELECT uuid FROM "public".org_units'))).toBe(false);
     expect(s.calls.find((c) => c.sql.includes('INSERT INTO "public".central_template_principal_targets'))!.params).toEqual([TPL, ['group', 'role'], ['social', 'sagsbehandler']]);
     expect(JSON.parse(String(s.versionRow()[8]))).toEqual([
       { kind: 'group', identifier: 'social', name: 'Socialforvaltningen' },
@@ -148,7 +153,7 @@ describe('createCentralTemplate', () => {
   });
 
   it.each([
-    ['an unknown or inactive role/group (400)', { catalogueHits: 1 }, manager, { principalTargets: [ROLE, { kind: 'group', identifier: 'g' }] }, { code: 'principal_target_unknown' }],
+    ['an unknown or inactive role/group (400)', { catalogueHits: 1 }, admin, { principalTargets: [ROLE, { kind: 'group', identifier: 'g' }] }, { code: 'principal_target_unknown' }],
     ['an unknown unit (400)', { orgUnitsFound: 1 }, manager, { targets: [{ orgUnitUuid: PARENT }, { orgUnitUuid: OTHER }] }, { code: 'target_unknown' }],
     ['no template.manage (403; the route guard is not the only check)', {}, makePrincipal(), {}, { name: 'ForbiddenError' }],
   ] as const)('refuses %s and writes nothing', async (_l, w, who, extra, err) => {
@@ -205,7 +210,8 @@ describe('updateCentralTemplate', () => {
     ['keeping a withdrawn role while renaming', { principals: kept }, { name: 'Nyt navn', principalTargets: [{ kind: 'group', identifier: 'gammel' }] }, 'update', { version: 4, changedFields: ['name'] }, false],
   ] as const)('%s: the type, the audit details and the catalogue lookup', async (_l, w, input, type, details, lookup) => {
     const s = setup(w as World);
-    await update(manager, TPL, { ...base, ...input } as never, s.env);
+    // Adding a role or group (the catalogue lookup) is an administrator's; the rest a bygger may do.
+    await update(lookup ? admin : manager, TPL, { ...base, ...input } as never, s.env);
     expect(s.versionRow()[2]).toBe(type);
     expect(event()).toMatchObject({ type: `central_template.${type}`, details });
     // Only NEWLY added roles are checked against the catalogue.
@@ -257,9 +263,95 @@ describe('updateCentralTemplate', () => {
 
   it.each(['local', 'rollekatalog'] as const)('adding roles in %s mode is 409 principal_targets_need_claims, audited as a refusal', async (accessSource) => {
     const s = setup({ accessSource });
-    await expect(update(manager, TPL, { ...base, principalTargets: [ROLE] }, s.env)).rejects.toMatchObject({ name: 'ConflictError', code: 'principal_targets_need_claims' });
+    await expect(update(admin, TPL, { ...base, principalTargets: [ROLE] }, s.env)).rejects.toMatchObject({ name: 'ConflictError', code: 'principal_targets_need_claims' });
     expect(s.writes()).toEqual([]);
-    expect(recordAuthzDenied.mock.calls.map((c) => c[0])).toEqual([denied('principal_targets_need_claims')]);
+    expect(recordAuthzDenied.mock.calls.map((c) => c[0])).toEqual([denied('principal_targets_need_claims', 'adm-1')]);
+  });
+});
+
+describe('a bygger shares within their own unit tree', () => {
+  const input = { name: 'Dialogmøde', prompt: 'Skriv et kort referat.', changeNote: 'Første version til dialogmøder' };
+
+  it('adding a role or group is 403 principal_targets_admin_only, audited, nothing written (before the claims-mode check)', async () => {
+    const s = setup();
+    await expect(update(manager, TPL, { ...base, principalTargets: [ROLE] }, s.env)).rejects.toMatchObject({ name: 'ForbiddenError', code: 'principal_targets_admin_only' });
+    expect(s.writes()).toEqual([]);
+    expect(recordAuthzDenied.mock.calls.map((c) => c[0])).toEqual([denied('principal_targets_admin_only')]);
+    // Creating with a role is refused the same way (no template id yet, so no entity).
+    const c = setup({ accessSource: 'local' });
+    await expect(create(manager, { ...input, principalTargets: [ROLE] }, c.env)).rejects.toMatchObject({ code: 'principal_targets_admin_only' });
+    expect(c.writes()).toEqual([]);
+  });
+
+  it('a unit outside the tree is 403 target_outside_own_units, audited; one inside it is written', async () => {
+    const out = setup({ ownUnits: [PARENT, CHILD] });
+    await expect(create(manager, { ...input, targets: [{ orgUnitUuid: CHILD }, { orgUnitUuid: OTHER }] }, out.env)).rejects.toMatchObject({
+      name: 'ForbiddenError',
+      code: 'target_outside_own_units',
+    });
+    expect(out.writes()).toEqual([]);
+    expect(recordAuthzDenied.mock.calls.map((c) => (c[0] as { reason: string }).reason)).toEqual(['target_outside_own_units']);
+    // The tree is the bygger's own: the query is keyed on their user id.
+    expect(out.calls.find((c) => c.sql.includes('WITH RECURSIVE tree'))!.params[0]).toBe('mgr-1');
+
+    const ok = setup({ ownUnits: [PARENT, CHILD] });
+    await create(manager, { ...input, targets: [{ orgUnitUuid: PARENT }, { orgUnitUuid: CHILD }] }, ok.env);
+    expect(event()).toMatchObject({ type: 'central_template.create', details: { targetCount: 2 } });
+  });
+
+  it('a bygger with no unit can add no unit at all', async () => {
+    const s = setup({ ownUnits: [] });
+    await expect(create(manager, { ...input, targets: [{ orgUnitUuid: CHILD }] }, s.env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
+  });
+
+  it.each([
+    ['keeps an outside unit while renaming', [{ org_unit_uuid: OTHER, include_descendants: true }], { name: 'Nyt navn', targets: [{ orgUnitUuid: OTHER }] }, null],
+    ['narrows an outside unit to the unit itself', [{ org_unit_uuid: OTHER, include_descendants: true }], { targets: [{ orgUnitUuid: OTHER, includeDescendants: false }] }, null],
+    ['removes an outside unit', [{ org_unit_uuid: OTHER, include_descendants: true }, { org_unit_uuid: CHILD, include_descendants: true }], { targets: [{ orgUnitUuid: CHILD }] }, null],
+    ['widens an outside unit to its sub-units', [{ org_unit_uuid: OTHER, include_descendants: false }], { targets: [{ orgUnitUuid: OTHER, includeDescendants: true }] }, 'target_outside_own_units'],
+  ] as const)('on update only what WIDENS the audience is checked: a bygger %s', async (_l, current, input, code) => {
+    const s = setup({ targets: [...current], ownUnits: [CHILD] });
+    const run = update(manager, TPL, { ...base, ...input } as never, s.env);
+    if (code) await expect(run).rejects.toMatchObject({ code });
+    else await expect(run).resolves.toMatchObject({ id: TPL });
+  });
+
+  // The settings themselves, not the seam: this is what an installation without the organisation runs.
+  it.each([
+    ['both blank', '', '', true],
+    ['the URL alone (role catalogue only)', 'https://rk.example.dk', '', true],
+    ['both set', 'https://rk.example.dk', 'org-key', false],
+    ['both set, the URL with a typo (the restriction must not lift)', 'htps:/rk.example', 'org-key', false],
+  ])('ROLLEKATALOG_URL and ORG key: %s', async (_l, url, key, free) => {
+    vi.stubEnv('ROLLEKATALOG_URL', url);
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', key);
+    try {
+      const real = (w: World = {}) => {
+        const s = setup({ ownUnits: [], ...w });
+        return { ...s, env: { ...s.env, rollekatalogOrganisation: undefined } };
+      };
+      const unit = real();
+      const byUnit = create(manager, { ...input, targets: [{ orgUnitUuid: OTHER }] }, unit.env);
+      const byRole = create(manager, { ...input, principalTargets: [ROLE] }, real().env);
+      if (free) {
+        await expect(byUnit).resolves.toMatchObject({ id: TPL });
+        await expect(byRole).resolves.toMatchObject({ id: TPL });
+        expect(unit.calls.some((c) => c.sql.includes('WITH RECURSIVE tree'))).toBe(false);
+      } else {
+        await expect(byUnit).rejects.toMatchObject({ code: 'target_outside_own_units' });
+        await expect(byRole).rejects.toMatchObject({ code: 'principal_targets_admin_only' });
+      }
+      // Local mode keeps its own organisation, whatever the Rollekatalog settings say.
+      await expect(create(manager, { ...input, targets: [{ orgUnitUuid: OTHER }] }, real({ accessSource: 'local' }).env)).resolves.toMatchObject({ id: TPL });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('an administrator may target any unit: the own-tree query is never run', async () => {
+    const s = setup({ ownUnits: [] });
+    await create(admin, { ...input, targets: [{ orgUnitUuid: OTHER }] }, s.env);
+    expect(s.calls.some((c) => c.sql.includes('WITH RECURSIVE tree'))).toBe(false);
   });
 });
 
@@ -329,14 +421,14 @@ describe('reads', () => {
     const item = { id: TPL, name: 'A', description: '', status: 'active', current_version: 2, updated_at: new Date('2026-03-01T00:00:00Z'), created_by_name: 'Anne', last_edited_by_name: 'Bo', last_edited_at: '2026-03-02T00:00:00.000Z' };
     const bare = { ...item, id: OTHER, created_by_name: null, last_edited_by_name: null, last_edited_at: null };
     const fake = makeFakeRunner((sql) => {
-      if (sql.startsWith('SELECT template_id')) return [{ template_id: TPL, org_unit_uuid: CHILD, include_descendants: true }];
+      if (sql.startsWith('SELECT tg.template_id')) return [{ template_id: TPL, org_unit_uuid: CHILD, include_descendants: true, name: 'Børn' }];
       if (sql.startsWith('SELECT pt.template_id')) return [{ template_id: TPL, kind: 'role', identifier: 'r', name: 'Rolle R', active: false, holders: 0 }];
       return [item, bare];
     });
     const out = await listManageableTemplates(manager, {}, { schema: 'public', runner: fake.runner });
     expect(out[0]).toEqual({
       id: TPL, name: 'A', description: '', status: 'active', currentVersion: 2,
-      targets: [{ orgUnitUuid: CHILD, includeDescendants: true }],
+      targets: [{ orgUnitUuid: CHILD, includeDescendants: true, name: 'Børn' }],
       principalTargets: [{ kind: 'role', identifier: 'r', name: 'Rolle R', status: 'inactive', holders: 0 }],
       updatedAt: '2026-03-01T00:00:00.000Z', createdByName: 'Anne', lastEditedByName: 'Bo', lastEditedAt: '2026-03-02T00:00:00.000Z',
     });
@@ -386,12 +478,20 @@ describe('reads', () => {
     expect(out.map((x) => [x.version, x.principalTargets.length, x.changedByName])).toEqual([[3, 1, null], [2, 0, null]]);
   });
 
-  it('audience org units: the whole tree with dangling parents cut; nothing without template.manage', async () => {
-    const fake = makeFakeRunner(() => [
+  it('audience org units: an administrator the whole tree, a bygger their own subtree, dangling parents cut; nothing without template.manage', async () => {
+    const units = [
+      { uuid: OTHER, name: 'Forvaltning', parent_uuid: null },
       { uuid: PARENT, name: 'Afdeling', parent_uuid: OTHER },
       { uuid: CHILD, name: 'Team', parent_uuid: PARENT },
+    ];
+    const fake = makeFakeRunner((sql) => (sql.includes('WITH RECURSIVE tree') ? [{ uuid: PARENT }, { uuid: CHILD }] : units));
+    expect(await listAudienceOrgUnits(admin, { schema: 'public', runner: fake.runner })).toEqual([
+      { uuid: OTHER, name: 'Forvaltning', parentUuid: null },
+      { uuid: PARENT, name: 'Afdeling', parentUuid: OTHER },
+      { uuid: CHILD, name: 'Team', parentUuid: PARENT },
     ]);
-    expect(await listAudienceOrgUnits(manager, { schema: 'public', runner: fake.runner })).toEqual([
+    // The bygger's own unit is the root of what they see (its parent is outside their tree).
+    expect(await listAudienceOrgUnits(manager, { schema: 'public', runner: fake.runner, rollekatalogOrganisation: true })).toEqual([
       { uuid: PARENT, name: 'Afdeling', parentUuid: null },
       { uuid: CHILD, name: 'Team', parentUuid: PARENT },
     ]);

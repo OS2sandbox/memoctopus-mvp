@@ -24,6 +24,11 @@ export const SIM = {
     metadataFile: path.join(os.tmpdir(), 'referat-dev-sim', 'saml-idp-metadata.xml'),
   },
   cronSecret: 'sim-cron-secret',
+  /**
+   * SIM_CLAIMS_ORG=1 (claims mode): the organisation-only Rollekatalog sync is on, and the OIDC stand-in sends
+   * `<userId>@<this domain>` as preferred_username, the way Entra sends the user principal name.
+   */
+  upnDomain: process.env.SIM_CLAIMS_ORG === '1' ? 'kommune.example' : null,
 } as const;
 
 export const idpUrl = `http://127.0.0.1:${SIM.idpPort}`;
@@ -63,9 +68,18 @@ export function appEnv(databaseUrl: string, mode?: string): Record<string, strin
       SIM_SAML_METADATA_FILE: SIM.saml.metadataFile,
       // EMAIL_PASSWORD_ENABLED is deliberately not set: password sign-in is hard-wired off in claims mode.
       INTERNAL_CRON_SECRET: SIM.cronSecret,
-      // Rollekatalog is only the role CATALOGUE here (READ key; the user/organisation sync is off).
+      // Rollekatalog is only the role CATALOGUE here (READ key), unless SIM_CLAIMS_ORG=1 adds the organisation.
       ROLLEKATALOG_URL: rollekatalogUrl,
       ROLLEKATALOG_READ_API_KEY: 'mock-read-key-0000',
+      ...(SIM.upnDomain
+        ? {
+            ROLLEKATALOG_ORG_API_KEY: 'mock-org-key-0000',
+            DIRECTORY_MATCH: 'userid-claim',
+            DIRECTORY_USERID_CLAIM: 'preferred_username',
+            DIRECTORY_USERID_TRANSFORM: 'strip-upn-domain',
+            DIRECTORY_USERID_DOMAIN: SIM.upnDomain,
+          }
+        : {}),
       LLM_BASE_URL: llmUrl,
       LLM_MODEL: 'sim-model',
       OPENAI_API_KEY: '',

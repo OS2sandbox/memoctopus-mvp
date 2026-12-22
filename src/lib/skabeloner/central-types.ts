@@ -15,6 +15,9 @@ export const CENTRAL_LIMITS = {
 
 export interface CentralTarget { orgUnitUuid: string; includeDescendants: boolean }
 
+/** A saved target with the unit's current name: a bygger's unit list may not hold the unit. */
+export interface CentralTargetView extends CentralTarget { name: string }
+
 /** A role or group target: a value of the catalogue (public.external_roles). */
 export const PRINCIPAL_KINDS = ['role', 'group'] as const;
 export interface CentralPrincipalTarget {
@@ -84,7 +87,7 @@ export interface CentralTemplateListItem {
   description: string;
   status: CentralStatus;
   currentVersion: number;
-  targets: CentralTarget[];
+  targets: CentralTargetView[];
   principalTargets: CentralPrincipalTargetView[];
   updatedAt: string;
   /** Name snapshots (changelog) of whoever wrote version 1 / the current version. Manager-side only. */

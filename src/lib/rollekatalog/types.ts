@@ -1,5 +1,6 @@
 // Shared Rollekatalog types and pure helpers: no I/O, no server imports.
 import type { RoleKey } from '@/lib/authz/types';
+import type { SyncKind } from './config';
 
 /** Counters of one sync run, stored in sync_runs.counts (operators and the UI read these keys). Counts only, never data. */
 export const SYNC_COUNT_KEYS = [
@@ -60,6 +61,11 @@ export interface RunSyncOptions {
   trigger: 'cron' | 'manual';
   /** Bypass the removal threshold (admin button only). The empty-response guard still applies. */
   force?: boolean;
+  /**
+   * From syncKindFor(). 'org_only' (claims mode) mirrors units and memberships only, with the ORG key: role
+   * assignments are neither fetched nor written, and nobody is disabled or logged out (the login decides who gets in).
+   */
+  kind: SyncKind;
   /** Ignored by runSync: the audit actor is recorded by recordIntegrationRun (run-audit.ts). */
   actorUserId?: string | null;
 }

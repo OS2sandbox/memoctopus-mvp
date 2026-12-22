@@ -35,7 +35,6 @@ const start = (dialog: HTMLElement, name = 'Start synkronisering') => userEvent.
 describe('visibility', () => {
   it.each([
     ['local mode, even with sync.run', ADMIN_ME],
-    ['claims mode', CLAIMS_ME],
     ['local with the kill switch off', LOCKED_LOCAL_ME],
     ['a read-only viewer without sync.run', READ_ONLY_RK],
   ])('SyncStatus renders nothing and does not fetch in %s', (_n, me) => {
@@ -45,11 +44,66 @@ describe('visibility', () => {
     expect(mock).not.toHaveBeenCalled();
   });
 
-  it.each([['local', ADMIN_ME], ['claims', CLAIMS_ME], ['locked local', LOCKED_LOCAL_ME], ['unknown viewer', null]])('LastSyncLine is not shown for %s', (_n, me) => {
+  it.each([['local', ADMIN_ME], ['locked local', LOCKED_LOCAL_ME], ['unknown viewer', null]])('LastSyncLine is not shown for %s', (_n, me) => {
     const mock = installFetch({});
     const { container } = render(<LastSyncLine me={me} />);
     expect(container).toBeEmptyDOMElement();
     expect(mock).not.toHaveBeenCalled();
+  });
+});
+
+describe('claims mode: Rollekatalog supplies the organisation only', () => {
+  const claimsLatest = (r: SyncRunView | null, configIssue: string | null = null, syncKind: 'org_only' | null = 'org_only') => () =>
+    json({ run: r, source: 'claims', syncKind, configIssue });
+
+  it.each([
+    ['no run', claimsLatest(null, 'not_configured', null)],
+    ['a run from before it was switched off', claimsLatest(run(), 'not_configured', null)],
+    ['a failing status route', () => json({ error: 'x' }, 500)],
+  ])('switched off (blank URL or ORG key), with %s: neither the panel nor the line is shown, as without the feature', async (_l, answer) => {
+    const mock = installFetch({ [`GET ${SYNC}`]: answer });
+    const { container } = render(
+      <>
+        <SyncStatus me={CLAIMS_ME} />
+        <LastSyncLine me={CLAIMS_ME} />
+      </>,
+    );
+    await waitFor(() => expect(calls(mock, 'GET', SYNC).length).toBeGreaterThan(0));
+    await waitFor(() => expect(container).toBeEmptyDOMElement());
+  });
+
+  it('once configured, the line names the organisation and the sync dialog says the roles are untouched', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
+    render(<LastSyncLine me={CLAIMS_ME} />);
+    expect(await screen.findByText(/Organisationen hentes fra Rollekatalog\. Sidst synkroniseret/)).toBeInTheDocument();
+  });
+
+  it('switched on with an unusable URL: the panel is there and says why nothing syncs', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(null, 'insecure_url') });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    expect(await screen.findByRole('button', { name: 'Synkroniser nu' })).toBeDisabled();
+  });
+
+  it('a sync and a status reload that both fail keep the panel, the dialog and its error', async () => {
+    let gets = 0;
+    installFetch({
+      [`GET ${SYNC}`]: () => (++gets === 1 ? claimsLatest(run())() : json({ error: 'x' }, 503)),
+      [`POST ${SYNC}`]: () => Promise.reject(new TypeError('offline')),
+    });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
+    await start(await screen.findByRole('dialog'));
+    await waitFor(() => expect(gets).toBe(2));
+    expect(within(await screen.findByRole('dialog')).getByRole('alert')).toHaveTextContent('Netværksfejl. Prøv igen.');
+  });
+
+  it('the dialog describes the organisation-only sync', async () => {
+    installFetch({ [`GET ${SYNC}`]: claimsLatest(run()) });
+    render(<SyncStatus me={CLAIMS_ME} />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Synkroniser nu' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/Rollerne kommer fra login og ændres ikke/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/brugere og roller/)).toBeNull();
   });
 });
 

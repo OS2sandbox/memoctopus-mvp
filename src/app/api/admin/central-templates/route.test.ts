@@ -45,7 +45,7 @@ const ITEM = {
   description: 'Til fagmøder',
   status: 'active' as const,
   currentVersion: 3,
-  targets: [{ orgUnitUuid: CHILD, includeDescendants: true }],
+  targets: [{ orgUnitUuid: CHILD, includeDescendants: true, name: 'Børn' }],
   principalTargets: [{ kind: 'role' as const, identifier: 'sagsbehandler', name: 'Sagsbehandler', status: 'active' as const, holders: 2 }],
   updatedAt: '2026-06-02T08:00:00.000Z',
   createdByName: 'Anne Admin',

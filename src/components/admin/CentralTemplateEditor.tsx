@@ -34,8 +34,10 @@ import {
   diffTargets,
   formatTime,
   noteProblem,
+  NO_OWN_UNIT_TEXT,
   principalKindLabels,
   type SharingSource,
+  type TargetLockedReason,
   targetsEqual,
   unitNameLookup,
   viewAgainstCatalogue,
@@ -49,16 +51,19 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** null = create a new central template. */
   template: CentralTemplateAdmin | null;
-  /** Every org unit (the audience picker); empty in claims mode, which has none. */
-  units: CentralScopeOrgUnit[];
+  /**
+   * The org units the viewer may pick (the audience picker): every unit for an administrator, a bygger's own units
+   * and those below them; empty without an organisation (claims mode before the Rollekatalog organisation is synced); null when not loaded.
+   */
+  units: CentralScopeOrgUnit[] | null;
   /** The role/group catalogue for the role/group picker. */
   catalogue?: CentralCatalogueEntry[];
   /** false: the catalogue could not be loaded, so `catalogue` says nothing about a target (its server-side state is shown instead). Default true. */
   catalogueLoaded?: boolean;
-  /** May role/group targets be changed: only in claims mode (the server enforces the same). Default false. */
+  /** May role/group targets be changed: an administrator in claims mode (the server enforces the same). Default false. */
   canTargetPrincipals?: boolean;
-  /** Why role/group targets cannot be changed: roles only exist in claims mode. */
-  targetLockedReason?: 'needs_claims' | null;
+  /** Why role/group targets cannot be changed: roles only exist in claims mode, and only an administrator sets them. */
+  targetLockedReason?: TargetLockedReason | null;
   /** The server's access mode; makes the locked role/group picker say which sharing route applies. */
   accessSource?: SharingSource | null;
   onSaved: () => void;
@@ -141,6 +146,10 @@ const EMPTY: CentralTemplateContent = {
 const contentOf = (t: CentralTemplateAdmin | null): CentralTemplateContent =>
   t ? (Object.fromEntries(CENTRAL_CONTENT_FIELDS.map((f) => [f, t[f]])) as unknown as CentralTemplateContent) : EMPTY;
 
+/** Without the names, which belong to the view and not to what is saved. */
+const plainTargets = (t: CentralTemplateAdmin | null): CentralTarget[] =>
+  (t?.targets ?? []).map(({ orgUnitUuid, includeDescendants }) => ({ orgUnitUuid, includeDescendants }));
+
 const SWITCHES = [
   ['allowUserInstruction', 'ct-allow-instr-help', 'Tillad bruger at tilføje en egen instruktion',
     'Slået fra: prompten bruges uændret. Slået til: brugeren kan skrive en ekstra instruktion, som lægges efter din prompt.'],
@@ -171,7 +180,7 @@ function EditorForm({
   // What the edit is based on. Replaced only by an explicit reload after a conflict.
   const [base, setBase] = useState<CentralTemplateAdmin | null>(template);
   const [content, setContent] = useState<CentralTemplateContent>(() => contentOf(template));
-  const [targets, setTargets] = useState<CentralTarget[]>(() => template?.targets ?? []);
+  const [targets, setTargets] = useState<CentralTarget[]>(() => plainTargets(template));
   const catalogueByKey = useMemo(() => new Map(catalogue.map((e) => [principalKey(e), e])), [catalogue]);
   // Names and states come from the catalogue when it knows the entry; a target it does not know is flagged.
   // When the catalogue itself failed to load it knows nothing, so the server's own state of the target
@@ -188,9 +197,10 @@ function EditorForm({
   const [reloading, setReloading] = useState(false);
 
   const editing = template !== null;
-  const unitName = useMemo(() => unitNameLookup(units), [units]);
+  const unitName = useMemo(() => unitNameLookup(units ?? [], base?.targets ?? []), [units, base]);
   // The unit picker is hidden without org units (claims mode); then it cannot warn about an empty audience.
-  const unitPickerShown = units.length > 0;
+  // A template already shared with units keeps it, so those can be seen and removed.
+  const unitPickerShown = (units ?? []).length > 0 || targets.length > 0;
 
   const set = <K extends keyof CentralTemplateContent>(key: K, value: CentralTemplateContent[K]) =>
     setContent((c) => ({ ...c, [key]: value }));
@@ -275,7 +285,7 @@ function EditorForm({
   function discardMine() {
     if (!latest) return;
     setContent(contentOf(latest));
-    setTargets(latest.targets);
+    setTargets(plainTargets(latest));
     setPrincipals(asViews(latest.principalTargets));
     setNote('');
     setConflict(false);
@@ -407,14 +417,22 @@ function EditorForm({
       {/* Without org units (claims mode) there is nothing to pick; the roles and groups below carry the audience. */}
       {unitPickerShown && (
         <OrgUnitTargetPicker
-          units={units}
+          units={units ?? []}
+          savedTargets={base?.targets}
           value={targets}
           onChange={setTargets}
           hasOtherAudience={principals.length > 0}
         />
       )}
 
-      {(canTargetPrincipals || principals.length > 0 || catalogue.length > 0) && (
+      {/* A bygger shares with their own units only: no role picker, and a plain note when they have no unit at all. */}
+      {units?.length === 0 && targetLockedReason === 'admin_only' && principals.length === 0 && (
+        <p role="status" className="text-[13px]" style={{ color: 'var(--warn)' }}>
+          {NO_OWN_UNIT_TEXT}
+        </p>
+      )}
+
+      {(canTargetPrincipals || principals.length > 0 || (catalogue.length > 0 && targetLockedReason !== 'admin_only')) && (
         <PrincipalTargetPicker
           catalogue={catalogue}
           value={principals}

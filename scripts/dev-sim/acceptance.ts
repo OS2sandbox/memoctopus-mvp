@@ -202,13 +202,17 @@ async function main() {
   const notOwner = await db.query("select 1 from public.audit_events where event_type = 'authz.denied' and details->>'reason' = 'not_owner' and entity_id = $1", [tid]);
   check('the refused change of another bygger’s template is logged (authz.denied, not_owner)', (notOwner.rowCount ?? 0) > 0);
 
-  // Audience: whoever manages a template may make it available to ANY unit, here one outside the creator's own.
+  // Audience: a bygger shares with their own units and those below. peter.d sits in Team Selvbetjening only,
+  // anne.p in Økonomi too.
   const otherName = `Økonomi-skabelon ${randomBytes(3).toString('hex')}`;
-  const forOkonomi = await peter.post<TemplateBody>('/api/admin/central-templates', { name: otherName, prompt: 'Skriv kort.', targets: [{ orgUnitUuid: U.okonomi, includeDescendants: true }], changeNote: NOTE });
-  want('peter.d (Team Selvbetjening) can make a template available to Økonomi', forOkonomi, 201);
+  const okonomiBody = { name: otherName, prompt: 'Skriv kort.', targets: [{ orgUnitUuid: U.okonomi, includeDescendants: true }], changeNote: NOTE };
+  const outside = await peter.post<{ code?: string }>('/api/admin/central-templates', okonomiBody);
+  check('peter.d (Team Selvbetjening) cannot make a template available to Økonomi', outside.status === 403 && outside.json?.code === 'target_outside_own_units', brief(outside));
+  const forOkonomi = await anne.post<TemplateBody>('/api/admin/central-templates', okonomiBody);
+  want('anne.p (also in Økonomi) can', forOkonomi, 201);
   const oid = forOkonomi.json?.template?.id as string;
-  check('lars.f (in Økonomi) sees peter.d’s template', (await lars.get('/api/skabeloner')).text.includes(oid));
-  want('the administrator (mette.e) can archive peter.d’s template', await mette.post(`/api/admin/central-templates/${oid}/archive`, { baseVersion: 1, changeNote: 'Ryddet op efter testen af målgrupper.' }), 200);
+  check('lars.f (in Økonomi) sees that template', (await lars.get('/api/skabeloner')).text.includes(oid));
+  want('the administrator (mette.e) can archive it', await mette.post(`/api/admin/central-templates/${oid}/archive`, { baseVersion: 1, changeNote: 'Ryddet op efter testen af målgrupper.' }), 200);
   want('an unknown unit as audience is refused (400)', await peter.post('/api/admin/central-templates', { name: 'x', prompt: 'p', targets: [{ orgUnitUuid: '5a1b0000-0000-4000-8000-000000000099', includeDescendants: true }], changeNote: NOTE }), 400);
   want('a plain user cannot read the admin view', await bruger.get(`/api/admin/central-templates/${tid}`), [403, 404]);
   want('a plain user cannot list admin templates', await bruger.get('/api/admin/central-templates'), 403);

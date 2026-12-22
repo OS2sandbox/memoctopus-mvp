@@ -1,7 +1,7 @@
 // Pure helpers shared by the central template admin UI.
 import { CHANGE_NOTE_MESSAGE, changeNoteLength, stripInvisible } from '@/lib/skabeloner/change-note';
 import { CENTRAL_CONTENT_FIELDS, CENTRAL_LIMITS, principalKey } from '@/lib/skabeloner/central-types';
-import type { CentralCatalogueEntry, CentralChangeType, CentralContentField, CentralPrincipalTarget, CentralPrincipalTargetView, CentralTarget, CentralTemplateContent } from '@/lib/skabeloner/central-types';
+import type { CentralCatalogueEntry, CentralChangeType, CentralContentField, CentralPrincipalTarget, CentralPrincipalTargetView, CentralTarget, CentralTargetView, CentralTemplateContent } from '@/lib/skabeloner/central-types';
 import { formatDateTime } from './format';
 import type { TreeUnit } from './org-tree';
 
@@ -90,6 +90,26 @@ export const holdersLabel = (n: number): string => (n === 0 ? NO_HOLDERS_TEXT : 
 /** The access mode the server runs in (from the role catalogue endpoint); the sharing route differs per mode. */
 export type SharingSource = 'local' | 'rollekatalog' | 'claims';
 
+/**
+ * Why roles and groups cannot be picked (the role catalogue endpoint's `reason`): 'admin_only' = the viewer is a
+ * bygger, who shares with their own units only; 'needs_claims' = roles only come with the login in claims mode.
+ */
+export type TargetLockedReason = 'needs_claims' | 'admin_only';
+
+/** What the screens need to say how sharing works for this viewer. */
+export interface SharingContext {
+  source: SharingSource | null;
+  /** The viewer has units to pick (an administrator: any; a bygger: their own tree); null while the unit list is not loaded. */
+  hasUnits: boolean | null;
+  /** The viewer is a bygger: their own units and those below, never roles or groups. */
+  ownUnitsOnly: boolean;
+}
+
+export const ADMIN_ONLY_ROLES_TEXT = 'Kun en administrator kan gøre en skabelon tilgængelig for roller og grupper.';
+
+export const NO_OWN_UNIT_TEXT =
+  'Du er ikke placeret i en enhed i Rollekatalog, så du kan ikke gøre skabeloner tilgængelige for andre endnu. Kontakt en administrator.';
+
 /** Why roles and groups cannot be picked (they only reach a person with the login, in claims mode) and what to do instead. */
 export function rolesLockedText(source?: SharingSource | null): string {
   const how =
@@ -102,8 +122,12 @@ export function rolesLockedText(source?: SharingSource | null): string {
   return `Roller og grupper kan kun vælges, når rollerne kommer fra brugernes login (ACCESS_SOURCE=claims). Uden login-claims har ingen en rolle, som skabelonen kan matche. ${how}`;
 }
 
-/** One line on the central templates screen: how a template is shared in the current mode. */
-export function sharingModeNote(source?: SharingSource | null): string | null {
+/** One line on the central templates screen: how a template is shared in the current mode, for this viewer. */
+export function sharingModeNote({ source, hasUnits, ownUnitsOnly }: SharingContext): string | null {
+  if (ownUnitsOnly && hasUnits === null) return null;
+  if (ownUnitsOnly) return hasUnits ? 'Du kan gøre skabeloner tilgængelige for din egen enhed og enhederne under den.' : NO_OWN_UNIT_TEXT;
+  if (source === 'claims' && hasUnits)
+    return 'Her deles skabeloner med enheder og med roller og grupper, som følger med brugernes login fra kommunens identitetsudbyder.';
   if (source === 'claims')
     return 'Her deles skabeloner med roller og grupper, som følger med brugernes login fra kommunens identitetsudbyder.';
   if (source === 'rollekatalog' || source === 'local')
@@ -112,7 +136,10 @@ export function sharingModeNote(source?: SharingSource | null): string | null {
 }
 
 /** The hint under "Ikke til rådighed for nogen": which route makes a template available in the current mode. */
-export function emptyAudienceHint(source?: SharingSource | null): string | null {
+export function emptyAudienceHint({ source, hasUnits, ownUnitsOnly }: SharingContext): string | null {
+  if (ownUnitsOnly && hasUnits === null) return null;
+  if (ownUnitsOnly) return hasUnits ? 'Vælg din egen enhed eller en enhed under den i skabelonen.' : NO_OWN_UNIT_TEXT;
+  if (source === 'claims' && hasUnits) return 'Vælg mindst én enhed, rolle eller gruppe i skabelonen.';
   if (source === 'claims') return 'Vælg mindst én rolle eller gruppe i skabelonen.';
   if (source === 'rollekatalog' || source === 'local')
     return 'Vælg mindst én enhed i skabelonen. Deling efter rolle eller gruppe kræver, at rollerne kommer med login (ACCESS_SOURCE=claims).';
@@ -156,8 +183,9 @@ export function truncateAudience(entries: readonly AudienceEntry[], max = 3): { 
   return { shown: ordered.slice(0, max), more: ordered.slice(max) };
 }
 
-export function unitNameLookup(units: readonly TreeUnit[]): (uuid: string) => string {
-  const names = new Map(units.map((u) => [u.uuid, u.name]));
+/** Names from the pickable units and from saved targets: a bygger's template may be shared outside their own units. */
+export function unitNameLookup(units: readonly TreeUnit[], targets: readonly CentralTargetView[]): (uuid: string) => string {
+  const names = new Map([...targets.map((t) => [t.orgUnitUuid, t.name] as const), ...units.map((u) => [u.uuid, u.name] as const)]);
   return (uuid) => names.get(uuid) ?? 'Ukendt enhed';
 }
 

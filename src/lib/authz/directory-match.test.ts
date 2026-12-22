@@ -52,6 +52,33 @@ describe('mode', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('claims mode links only once the organisation-only sync is configured (URL and ORG key; the READ key is not needed)', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', '');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+    const off = db([D1]);
+    expect(await matchDirectoryUser(identity(), 'email', off.runner)).toEqual({ status: 'skipped' });
+    expect(off.calls).toHaveLength(0);
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    const on = db([D1]);
+    expect(await matchDirectoryUser(identity(), 'email', on.runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    // An unusable URL stops the sync, not the linking to what is already synced (the own-unit rule applies too).
+    vi.stubEnv('ROLLEKATALOG_URL', 'http://rk.example.dk');
+    expect(await matchDirectoryUser(identity(), 'email', db([D1]).runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', '');
+    expect(await matchDirectoryUser(identity(), 'email', off.runner)).toEqual({ status: 'skipped' });
+  });
+
+  it('claims mode moves a stale claims row (from logins before the first sync) to the Rollekatalog entry', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    const { runner, calls } = db([D1], [{ uuid: 'c1', source: 'claims', disabled: false }]);
+    expect(await matchDirectoryUser(identity(), 'email', runner)).toEqual({ status: 'linked', directoryUserUuid: 'd1' });
+    expect(updates(calls).map((c) => c.params[0])).toEqual(['c1', 'u1']);
+  });
+
   it.each(['userid-claim', 'extuuid-claim', 'email'] as const)('refuses the self-asserted credential provider in %s mode', async (mode) => {
     const { runner, calls } = db([D1]);
     expect((await matchDirectoryUser(identity({ providerId: 'credential' }), mode, runner)).status).toBe('refused');
@@ -190,13 +217,12 @@ describe('links', () => {
   });
 
   it.each([
-    ['the target belongs to another app user', [{ uuid: 'd1', app_user_id: 'someone-else' }], [{ uuid: 'old-local', source: 'local' }]],
-    ['the own link is an ENABLED rollekatalog row', [D1], [{ uuid: 'other-rk', source: 'rollekatalog', disabled: false }]],
-    ['the own link is a row of unknown source', [D1], [{ uuid: 'other' }]],
-  ])('is a conflict and updates nothing when %s', async (_n, candidates, own) => {
-    const { runner, calls } = db(candidates, own);
+    ['the target belongs to another app user', [{ uuid: 'd1', app_user_id: 'someone-else' }], []],
+    ['the own row may not be released (the guarded update finds nothing)', [D1], [{ uuid: 'other-rk' }]],
+  ])('is a conflict and links nothing when %s', async (_n, candidates, own) => {
+    const { runner, calls } = db(candidates, own, undefined, []);
     expect((await matchDirectoryUser(identity(), 'userid-claim', runner)).status).toBe('conflict');
-    expect(updates(calls)).toHaveLength(0);
+    expect(updates(calls).some((c) => c.sql.includes('SET app_user_id = $1'))).toBe(false);
   });
 
   it.each([

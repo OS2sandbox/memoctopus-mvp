@@ -327,8 +327,20 @@ describe('runLoginHooks in claims mode', () => {
     await runLoginHooks('u1', oidcCtx);
     expect(accountQuery.mock.calls[0][1]).toEqual(['u1', 'keycloak']);
     expect(applyClaims).toHaveBeenCalledWith({ userId: 'u1', providerId: 'keycloak', claims: { roles: ['admin'] } });
-    expect(match).not.toHaveBeenCalled();
+    // The link to the person's Rollekatalog entry (their units) comes first, so the roles land on that row.
+    expect(match).toHaveBeenCalledWith(ID);
+    expect(match.mock.invocationCallOrder[0]).toBeLessThan(applyClaims.mock.invocationCallOrder[0]);
     expect(clearClaims).not.toHaveBeenCalled();
+  });
+
+  it('a failing link is logged by label and the claims are still applied', async () => {
+    match.mockRejectedValue(new Error('boom secret@example.dk'));
+    accountQuery.mockResolvedValue({ rows: [{ account_id: 'acct-1' }] });
+    stashLoginClaims('keycloak', 'acct-1', { roles: ['admin'] });
+    await runLoginHooks('u1', oidcCtx);
+    expect(errorsLogged()).toContain('match_directory_user');
+    expect(errorsLogged()).not.toContain('secret@example.dk');
+    expect(applyClaims).toHaveBeenCalledWith({ userId: 'u1', providerId: 'keycloak', claims: { roles: ['admin'] } });
   });
 
   it('applies "no claims" (which clears) when there is no hand-over: no fallback to a stored id token', async () => {
@@ -409,16 +421,18 @@ describe('SAML', () => {
 describe('runSamlLoginHooks', () => {
   const attrs = { id: 'ola01', email: 'ola@k.dk', roles: ['admin'] };
 
-  it('claims mode: captures the identity, bootstraps, then applies the attributes as claims', async () => {
+  it('claims mode: captures the identity, bootstraps, links it to its Rollekatalog entry, then applies the attributes as claims', async () => {
     vi.stubEnv('ACCESS_SOURCE', 'claims');
     const order: string[] = [];
     captureAttrs.mockImplementation(async () => (order.push('capture'), ID));
     bootstrap.mockImplementation(async () => (order.push('bootstrap'), { granted: false, reason: 'no_qualifying_identity' }));
+    match.mockImplementation(async () => (order.push('match'), { status: 'skipped' }));
+    applyClaims.mockImplementation(async () => void order.push('claims'));
     await runSamlLoginHooks('u1', 'kommune', attrs);
-    expect(order).toEqual(['capture', 'bootstrap']);
+    expect(order).toEqual(['capture', 'bootstrap', 'match', 'claims']);
     expect(captureAttrs).toHaveBeenCalledWith('u1', 'kommune', attrs);
+    expect(match).toHaveBeenCalledWith(ID);
     expect(applyClaims).toHaveBeenCalledWith({ userId: 'u1', providerId: 'kommune', claims: attrs });
-    expect(match).not.toHaveBeenCalled();
   });
 
   it('rollekatalog mode matches the captured identity; local mode only snapshots', async () => {

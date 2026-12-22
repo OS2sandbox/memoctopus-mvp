@@ -22,7 +22,9 @@ import {
   truncateAudience,
   emptyAudienceHint,
   sharingModeNote,
+  type SharingContext,
   type SharingSource,
+  type TargetLockedReason,
   unitNameLookup,
 } from './central-template-utils';
 import { TemplateVersionHistory } from './TemplateVersionHistory';
@@ -34,11 +36,12 @@ export function CentralTemplatesAdmin() {
   const { data: me, loading: meLoading, error: meError } = useMe();
   const [filter, setFilter] = useState<Filter>('active');
   const [templates, setTemplates] = useState<CentralTemplateListItem[]>([]);
-  const [units, setUnits] = useState<CentralScopeOrgUnit[]>([]);
+  // null until a scope request has succeeded: "not loaded" must not read as "no units".
+  const [units, setUnits] = useState<CentralScopeOrgUnit[] | null>(null);
   const [catalogue, setCatalogue] = useState<CentralCatalogueEntry[]>([]);
   // From the catalogue endpoint: can roles and groups be targeted (claims mode), and may this caller
   // refresh the catalogue from Rollekatalog.
-  const [catalogueInfo, setCatalogueInfo] = useState({ canTarget: false, reason: null as 'needs_claims' | null, source: null as SharingSource | null, canRefresh: false });
+  const [catalogueInfo, setCatalogueInfo] = useState({ canTarget: false, reason: null as TargetLockedReason | null, source: null as SharingSource | null, canRefresh: false });
   // false when the catalogue request failed: the editor then shows each target's server-side state.
   const [catalogueLoaded, setCatalogueLoaded] = useState(true);
   // Set by a refresh that aborted on the removal threshold: the manager may confirm and force it.
@@ -79,7 +82,7 @@ export function CentralTemplatesAdmin() {
   const loadCatalogue = useCallback(async () => {
     const seq = ++catalogueSeq.current;
     const roles = await apiRequest<{
-      roles: CentralCatalogueEntry[]; canTarget: boolean; reason?: 'needs_claims' | null; source?: SharingSource | null; canRefresh: boolean;
+      roles: CentralCatalogueEntry[]; canTarget: boolean; reason?: TargetLockedReason | null; source?: SharingSource | null; canRefresh: boolean;
     }>('/api/admin/central-templates/roles');
     if (seq !== catalogueSeq.current) return;
     if (roles.ok) {
@@ -100,7 +103,12 @@ export function CentralTemplatesAdmin() {
     loadCatalogue();
   };
 
-  const unitName = useMemo(() => unitNameLookup(units), [units]);
+  const unitName = useMemo(() => unitNameLookup(units ?? [], templates.flatMap((t) => t.targets)), [units, templates]);
+  const sharing: SharingContext = {
+    source: catalogueInfo.source,
+    hasUnits: units && units.length > 0,
+    ownUnitsOnly: catalogueInfo.reason === 'admin_only',
+  };
 
   // The page gate guarantees template.manage; the controls only wait for /api/me. The server decides on every write.
   const canManage = !!me;
@@ -152,9 +160,7 @@ export function CentralTemplatesAdmin() {
       <ErrorBanner message={meError} />
       <ErrorBanner message={loadError ?? catalogueError} onRetry={retry} />
       <ErrorBanner message={actionError} />
-      {sharingModeNote(catalogueInfo.source) && (
-        <p className="text-[13px] text-[var(--ink-2)]">{sharingModeNote(catalogueInfo.source)}</p>
-      )}
+      {sharingModeNote(sharing) && <p className="text-[13px] text-[var(--ink-2)]">{sharingModeNote(sharing)}</p>}
 
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="central-templates-filter">Vis</Label>
@@ -222,7 +228,7 @@ export function CentralTemplatesAdmin() {
                   </TableCell>
                   <TableCell>{t.currentVersion}</TableCell>
                   <TableCell>
-                    <Audience template={t} unitName={unitName} source={catalogueInfo.source} />
+                    <Audience template={t} unitName={unitName} sharing={sharing} />
                   </TableCell>
                   <TableCell>{t.createdByName ?? <span className="text-[var(--muted)]">Ukendt</span>}</TableCell>
                   <TableCell>
@@ -311,10 +317,10 @@ export function CentralTemplatesAdmin() {
 }
 
 /** Who the template is made available to, by name: roles, groups and units, a few shown and "+N" for the rest. */
-function Audience({ template, unitName, source }: { template: CentralTemplateListItem; unitName: (uuid: string) => string; source: SharingSource | null }) {
+function Audience({ template, unitName, sharing }: { template: CentralTemplateListItem; unitName: (uuid: string) => string; sharing: SharingContext }) {
   const { shown, more } = truncateAudience(audienceEntries(template, unitName));
   if (shown.length === 0) {
-    const hint = emptyAudienceHint(source);
+    const hint = emptyAudienceHint(sharing);
     return (
       <div className="flex flex-col items-start gap-1">
         <Badge variant="warning">Ikke til rådighed for nogen</Badge>

@@ -39,6 +39,11 @@ const admin = (userId: string): Principal =>
 const unit = async (c: Client, name: string, parent: string | null = null): Promise<string> =>
   (await c.query(`INSERT INTO org_units (name, parent_uuid, source) VALUES ($1, $2, 'local') RETURNING uuid`, [name, parent])).rows[0].uuid;
 const user = (c: Client, id: string, name = id) => c.query('INSERT INTO users (id, name, email) VALUES ($1, $2, $3)', [id, name, `${id}@example.dk`]);
+/** A linked directory user for `id` who sits in `units` (a bygger may publish to those units and the units below). */
+const placeIn = async (c: Client, id: string, units: string[], disabled = false) => {
+  const d = await c.query(`INSERT INTO directory_users (name, source, disabled, app_user_id) VALUES ($1, 'rollekatalog', $2, $1) RETURNING uuid`, [id, disabled]);
+  for (const u of units) await c.query('INSERT INTO org_unit_members (directory_user_uuid, org_unit_uuid) VALUES ($1, $2)', [d.rows[0].uuid, u]);
+};
 const role = (c: Client, kind: 'role' | 'group', identifier: string, name = identifier, active = true) =>
   c.query(`INSERT INTO external_roles (kind, identifier, name, source, active) VALUES ($1, $2, $3, 'rollekatalog', $4)`, [kind, identifier, name, active]);
 const count = async (c: Client, table: string, where = 'true') => (await c.query(`SELECT count(*)::int AS n FROM ${table} WHERE ${where}`)).rows[0].n as number;
@@ -72,7 +77,8 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       const a = await unit(c, 'A');
       const a1 = await unit(c, 'A1', a);
       await user(c, 'mgr', 'Mikkel Manager');
-      await expect(create(bygger('mgr'), { ...BASE, targets: [{ orgUnitUuid: MISSING }] }, env)).rejects.toMatchObject({ code: 'target_unknown' });
+      await placeIn(c, 'mgr', [a]);
+      await expect(create(admin('mgr'), { ...BASE, targets: [{ orgUnitUuid: MISSING }] }, env)).rejects.toMatchObject({ code: 'target_unknown' });
       expect(await count(c, 'central_templates')).toBe(0);
 
       const out = await create(bygger('mgr'), { ...BASE, targets: [{ orgUnitUuid: a1 }, { orgUnitUuid: a, includeDescendants: false }], changeNote: `  ${NOTE}  ` }, env);
@@ -94,7 +100,10 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
         transaction: (fn) =>
           env.runner.transaction((tx) => fn({ query: (sql, params) => (sql.includes('audit_events') ? Promise.reject(new Error('audit down')) : tx.query(sql, params)) })),
       };
-      await expect(create(bygger('mgr'), { ...BASE, targets: [{ orgUnitUuid: await unit(c, 'A') }] }, { ...env, runner: failing })).rejects.toThrow('audit down');
+      const a = await unit(c, 'A');
+      await user(c, 'mgr');
+      await placeIn(c, 'mgr', [a]);
+      await expect(create(bygger('mgr'), { ...BASE, targets: [{ orgUnitUuid: a }] }, { ...env, runner: failing })).rejects.toThrow('audit down');
       for (const t of ['central_templates', 'central_template_targets', 'central_template_versions']) expect(await count(c, t)).toBe(0);
     }));
 
@@ -135,6 +144,7 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       const a = await unit(c, 'A');
       const a1 = await unit(c, 'A1', a);
       await user(c, 'mgr', 'Mikkel Manager');
+      await placeIn(c, 'mgr', [a]);
       const mgr = bygger('mgr');
       const tpl = await create(mgr, { ...BASE, targets: [{ orgUnitUuid: a }] }, env);
       const v1 = (await listVersions(mgr, tpl.id, env))[0].content;
@@ -155,6 +165,49 @@ describe.skipIf(!hasPg)('central templates (real Postgres)', () => {
       await c.query('DELETE FROM org_units WHERE uuid = $1', [a1]);
       expect(await count(c, 'central_template_targets')).toBe(0);
       expect((await listVersions(mgr, tpl.id, env))[0].targets).toEqual([{ orgUnitUuid: a1, includeDescendants: true }]);
+    }));
+
+  it('a bygger publishes to their own unit and the units below it, never elsewhere; an admin anywhere', () =>
+    withEnv(async (c, env) => {
+      const top = await unit(c, 'Kommune');
+      const afd = await unit(c, 'Afdeling', top);
+      const team = await unit(c, 'Team', afd);
+      const other = await unit(c, 'Anden afdeling', top);
+      await user(c, 'mgr', 'Mikkel Manager');
+      await user(c, 'off', 'Otto Ophørt');
+      await user(c, 'adm', 'Anne Admin');
+      await placeIn(c, 'mgr', [afd]);
+      await placeIn(c, 'off', [afd], true);
+      const mgr = bygger('mgr');
+      env = { ...env, rollekatalogOrganisation: true };
+
+      // Own unit and the one below it: allowed. The parent and a sibling: refused, audited, nothing written.
+      const tpl = await create(mgr, { ...BASE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: team }] }, env);
+      for (const outside of [top, other]) {
+        await expect(create(mgr, { ...BASE, targets: [{ orgUnitUuid: outside }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
+        await expect(update(mgr, tpl.id, { baseVersion: 1, changeNote: NOTE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: outside }] }, env)).rejects.toMatchObject({
+          code: 'target_outside_own_units',
+        });
+      }
+      expect(await count(c, 'central_templates')).toBe(1);
+      expect(recordAuthzDenied).toHaveBeenCalledWith(expect.objectContaining({ reason: 'target_outside_own_units' }));
+
+      // The audience list shows the bygger their own tree only, with its root as a root.
+      const units = await service.listAudienceOrgUnits(mgr, env);
+      expect(units.map((u) => [u.uuid, u.parentUuid]).sort()).toEqual([[afd, null], [team, afd]].sort());
+
+      // A disabled directory user sits nowhere; an admin may pick any unit.
+      await expect(create(bygger('off'), { ...BASE, targets: [{ orgUnitUuid: team }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
+      await expect(create(admin('adm'), { ...BASE, targets: [{ orgUnitUuid: top }, { orgUnitUuid: other }] }, env)).resolves.toMatchObject({ currentVersion: 1 });
+      // Moved to another department in Rollekatalog: the old unit is no longer theirs to add, but stays on the template.
+      await c.query(`UPDATE org_unit_members SET org_unit_uuid = $1 WHERE directory_user_uuid = (SELECT uuid FROM directory_users WHERE app_user_id = 'mgr')`, [other]);
+      await expect(create(mgr, { ...BASE, targets: [{ orgUnitUuid: afd }] }, env)).rejects.toMatchObject({ code: 'target_outside_own_units' });
+      await expect(update(mgr, tpl.id, { baseVersion: 1, changeNote: NOTE, targets: [{ orgUnitUuid: afd }, { orgUnitUuid: other }] }, env)).resolves.toMatchObject({ currentVersion: 2 });
+      // Units outside their tree are named for the editor and the list; the changelog snapshot holds no names.
+      const named = [expect.objectContaining({ orgUnitUuid: afd, name: 'Afdeling' }), expect.objectContaining({ orgUnitUuid: other, name: 'Anden afdeling' })];
+      expect((await service.getManageableTemplate(mgr, tpl.id, env)).targets).toEqual(expect.arrayContaining(named));
+      expect((await service.listManageableTemplates(mgr, {}, env))[0].targets).toEqual(expect.arrayContaining(named));
+      expect((await service.listVersions(mgr, tpl.id, env))[0].targets.every((t) => !('name' in t))).toBe(true);
     }));
 
   it('two concurrent updates with the same baseVersion: exactly one succeeds, the other conflicts', () =>

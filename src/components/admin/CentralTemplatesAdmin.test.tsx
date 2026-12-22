@@ -14,14 +14,14 @@ const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
 const item = (over: Partial<CentralTemplateListItem>): CentralTemplateListItem => ({
   id: A, name: 'Bestyrelse', description: 'Standard referat', status: 'active', currentVersion: 3, principalTargets: [],
-  targets: [{ orgUnitUuid: ROOT, includeDescendants: true }, { orgUnitUuid: CHILD, includeDescendants: false }],
+  targets: [{ orgUnitUuid: ROOT, includeDescendants: true, name: 'Kommune' }, { orgUnitUuid: CHILD, includeDescendants: false, name: 'Børn' }],
   updatedAt: '2026-10-02T10:00:00.000Z', createdByName: 'Anne Admin', lastEditedByName: 'Bo Beslutter', lastEditedAt: '2026-10-02T10:00:00.000Z',
   ...over,
 });
 
 const ACTIVE = [
   item({}),
-  item({ id: B, name: 'Tom skabelon', description: '', targets: [{ orgUnitUuid: CHILD, includeDescendants: false }] }),
+  item({ id: B, name: 'Tom skabelon', description: '', targets: [{ orgUnitUuid: CHILD, includeDescendants: false, name: 'Børn' }] }),
 ];
 const ARCHIVED = [item({ id: B, name: 'Gammel', status: 'archived', currentVersion: 7 })];
 
@@ -84,14 +84,57 @@ describe('CentralTemplatesAdmin — list', () => {
     expect(screen.queryByRole('button', { name: 'Opdatér rollekatalog' })).toBeNull();
   });
 
-  it('a bygger sees their own templates and gets the same editor, with any unit and the roles', async () => {
-    setup(READER_ME);
+  it('a bygger sees their own templates and gets the same editor, with their own units and no roles or groups', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+    });
     render();
     expect(await screen.findByText(/Du ser og ændrer de skabeloner, du selv har oprettet/)).toBeInTheDocument();
+    expect(await screen.findByText('Du kan gøre skabeloner tilgængelige for din egen enhed og enhederne under den.')).toBeInTheDocument();
     await openNew();
     expect(screen.getByLabelText('Navn')).toHaveValue('');
-    expect(screen.getByLabelText('Til rådighed for rolle: Sagsbehandler')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Til rådighed for rolle: Sagsbehandler')).toBeNull();
+    expect(screen.queryByLabelText('Søg i roller og grupper')).toBeNull();
     expect(screen.getByLabelText('Til rådighed for: Kommune')).toBeInTheDocument();
+  });
+
+  it('a bygger outside every unit is told why they cannot share yet', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/scope': () => json({ orgUnits: [] }),
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+    });
+    render();
+    expect(await screen.findByText(/Du er ikke placeret i en enhed i Rollekatalog/)).toBeInTheDocument();
+    await openNew();
+    expect(screen.getByRole('status', { name: '' })).toHaveTextContent(/ikke placeret i en enhed/);
+    expect(screen.queryByLabelText('Søg i roller og grupper')).toBeNull();
+  });
+
+  it('a unit list that fails to load is not "no unit"', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/scope': () => json({ error: 'x' }, 500),
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+    });
+    render();
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    await openNew();
+    expect(screen.queryByText(/ikke placeret i en enhed/)).toBeNull();
+  });
+
+  it('a bygger outside every unit still sees, by name, and can remove the units a template is shared with', async () => {
+    setup(READER_ME, {
+      'GET /api/admin/central-templates/scope': () => json({ orgUnits: [] }),
+      'GET /api/admin/central-templates/roles': () => json({ ...ROLES, canTarget: false, reason: 'admin_only', source: 'claims' }),
+      [`GET /api/admin/central-templates/${B}`]: () => json({ template: { ...DETAIL, ...ACTIVE[1] } }),
+    });
+    render();
+    const row = (await screen.findByText('Tom skabelon')).closest('tr')!;
+    expect(within(row).getByText('Enhed: Børn')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Rediger Tom skabelon' }));
+    const shared = await screen.findByRole('list', { name: 'Øvrige enheder' });
+    expect(shared).toHaveTextContent('Børn');
+    await userEvent.click(within(shared).getByRole('button', { name: 'Fjern' }));
+    expect(screen.queryByRole('list', { name: 'Øvrige enheder' })).toBeNull();
   });
 
   it('filters by status through the server, offers restore instead of edit, and fetches the catalogue only on mount and when the editor opens', async () => {
@@ -222,7 +265,7 @@ describe('CentralTemplatesAdmin — audience by role, group and unit', () => {
   };
 
   it('lists a short audience in full: roles, groups, then units', async () => {
-    const { row } = await rowOf([item({ targets: [{ orgUnitUuid: CHILD, includeDescendants: true }], principalTargets: [P('role', 'a', 'Sagsbehandler'), P('group', 'g', 'Socialforvaltningen')] })]);
+    const { row } = await rowOf([item({ targets: [{ orgUnitUuid: CHILD, includeDescendants: true, name: 'Ukendt' }], principalTargets: [P('role', 'a', 'Sagsbehandler'), P('group', 'g', 'Socialforvaltningen')] })]);
     expect(within(within(row).getByRole('list', { name: 'Til rådighed for, Bestyrelse' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
       'Rolle: Sagsbehandler',
       'Gruppe: Socialforvaltningen',
@@ -256,7 +299,8 @@ describe('CentralTemplatesAdmin — audience by role, group and unit', () => {
     expect(await screen.findByText(/Vælg mindst én enhed i skabelonen/)).toBeInTheDocument();
     rk.view.unmount();
     await rowOf(empty, { ...ROLES, source: 'claims' } as typeof ROLES);
-    expect(await screen.findByText('Vælg mindst én rolle eller gruppe i skabelonen.')).toBeInTheDocument();
+    // Claims mode with units (from the organisation-only Rollekatalog sync): units, roles and groups.
+    expect(await screen.findByText('Vælg mindst én enhed, rolle eller gruppe i skabelonen.')).toBeInTheDocument();
   });
 
   it('in Rollekatalog mode the screen and the locked picker say units are the route and what roles need; units stay available', async () => {

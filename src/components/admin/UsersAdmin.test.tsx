@@ -124,13 +124,28 @@ describe('UsersAdmin — write controls by mode', () => {
     expect(screen.queryByRole('columnheader', { name: 'Handlinger' })).toBeNull();
   });
 
-  it('claims mode: the card says where roles come from, and nothing asks for a Rollekatalog sync', async () => {
-    const mock = setup(CLAIMS_ME);
+  it('claims mode: the card says where roles come from; the organisation-only sync is read once', async () => {
+    const mock = setup(CLAIMS_ME, {
+      'GET /api/admin/access/sync': () => json({ ...RUN, source: 'claims', syncKind: 'org_only', configIssue: null }),
+    });
     await renderPage();
     const card = screen.getByRole('region', { name: 'Roller følger med fra login' });
     expect(card).toHaveTextContent('identitetsudbyderen');
     expect(card).toHaveTextContent('næste gang personen logger ind');
-    expect(calls(mock, 'GET', '/api/admin/access/sync')).toHaveLength(0);
+    await screen.findByRole('button', { name: 'Synkroniser nu' });
+    expect(screen.getByText(/Organisationen hentes fra Rollekatalog\./)).toBeInTheDocument();
+    expect(calls(mock, 'GET', '/api/admin/access/sync')).toHaveLength(1);
+  });
+
+  it('claims mode without Rollekatalog: no sync panel and no source line', async () => {
+    setup(CLAIMS_ME, {
+      'GET /api/admin/access/sync': () => json({ run: null, source: 'claims', syncKind: null, configIssue: 'not_configured' }),
+      'GET /api/admin/access/org-units': () => json({ orgUnits: [] }),
+    });
+    await renderPage();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole('button', { name: 'Synkroniser nu' })).toBeNull();
+    expect(screen.queryByText(/hentes fra Rollekatalog/)).toBeNull();
   });
 
   it('rollekatalog mode: the card names the IT system and the three roles, with the last sync time; the sync route is read once', async () => {
@@ -225,13 +240,18 @@ describe('UsersAdmin — Organisation section', () => {
   });
 
   it.each([
-    ['claims mode, even with units', false, CLAIMS_ME, UNITS.orgUnits],
+    ['claims mode without units', false, CLAIMS_ME, [], 'org_only'],
+    ['claims mode with units (from the organisation-only sync)', true, CLAIMS_ME, UNITS.orgUnits, 'org_only'],
+    ['claims mode, sync switched off, units left over', false, CLAIMS_ME, UNITS.orgUnits, null],
     ['rollekatalog mode without units', false, ROLLEKATALOG_ME, []],
     ['locked local mode without units', false, LOCKED_LOCAL_ME, []],
     ['local mode without units (the first can be created)', true, ADMIN_ME, []],
     ['rollekatalog mode with units', true, ROLLEKATALOG_ME, UNITS.orgUnits],
-  ])('%s: section shown = %s', async (_n, shown, me, orgUnits) => {
-    setup(me, { 'GET /api/admin/access/org-units': () => json({ orgUnits }) });
+  ])('%s: section shown = %s', async (_n, shown, me, orgUnits, syncKind?) => {
+    setup(me, {
+      'GET /api/admin/access/org-units': () => json({ orgUnits }),
+      ...(syncKind !== undefined && { 'GET /api/admin/access/sync': () => json({ run: null, source: 'claims', syncKind, configIssue: null }) }),
+    });
     await renderPage();
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByRole('region', { name: 'Organisation' }) !== null).toBe(shown);

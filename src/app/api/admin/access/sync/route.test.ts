@@ -59,7 +59,29 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
   it('a body-less POST runs a manual, unforced sync with the session user as actor', async () => {
     const res = await POST(new NextRequest(URL, { method: 'POST' }), NO_PARAMS);
     expect(await res.json()).toEqual({ status: 'success', counts, errorCode: null });
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123' });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', kind: 'full' });
+  });
+
+  it('claims mode with a blank URL or ORG key: 409, nothing runs or is audited', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    for (const [url, key] of [['', 'org-key'], ['https://rk.example.dk', ''], ['', '']]) {
+      vi.stubEnv('ROLLEKATALOG_URL', url);
+      vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', key);
+      const res = await post();
+      expect([res.status, (await res.json()).code]).toEqual([409, 'not_rollekatalog_mode']);
+      expect((await (await get()).json()).syncKind).toBeNull();
+    }
+    expect(mockRun).not.toHaveBeenCalled();
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it('claims mode runs the organisation-only sync (roles come from the login)', async () => {
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    const res = await POST(new NextRequest(URL, { method: 'POST' }), NO_PARAMS);
+    expect(res.status).toBe(200);
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: false, actorUserId: 'admin-123', kind: 'org_only' });
   });
 
   it('force=true is passed through, the run is audited, and the result mapped (502 removal_threshold)', async () => {
@@ -67,7 +89,7 @@ describe('POST /api/admin/access/sync (sync.run, rollekatalog mode only)', () =>
     const res = await post({ force: true });
     expect(res.status).toBe(502);
     expect((await res.json()).code).toBe('removal_threshold');
-    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: true, actorUserId: 'admin-123' });
+    expect(mockRun).toHaveBeenCalledWith({ trigger: 'manual', force: true, actorUserId: 'admin-123', kind: 'full' });
     expect(audit).toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'org_sync', trigger: 'manual', result: RESULT, actorUserId: 'admin-123' }),
     );
@@ -94,9 +116,21 @@ describe('GET /api/admin/access/sync (sync.run or access.manage)', () => {
   it('returns the latest run, the mode, the config issue and only the IT system identifier (none outside rollekatalog)', async () => {
     vi.stubEnv('ROLLEKATALOG_ITSYSTEM_ID', 'mit-system');
     vi.stubEnv('ROLLEKATALOG_READ_API_KEY', 'secret-read-key');
-    expect(await (await get()).json()).toEqual({ run: null, source: 'rollekatalog', configIssue: 'not_configured', itSystem: 'mit-system' });
+    expect(await (await get()).json()).toEqual({
+      run: null,
+      source: 'rollekatalog',
+      syncKind: 'full',
+      configIssue: 'not_configured',
+      itSystem: 'mit-system',
+    });
     vi.stubEnv('ACCESS_SOURCE', 'local');
-    expect(await (await get()).json()).toMatchObject({ source: 'local', itSystem: null });
+    expect(await (await get()).json()).toMatchObject({ source: 'local', syncKind: null, itSystem: null });
+    // Claims mode syncs the organisation only, so its config issue is about the URL and the ORG key alone.
+    vi.stubEnv('ACCESS_SOURCE', 'claims');
+    vi.stubEnv('ROLLEKATALOG_URL', 'https://rk.example.dk');
+    vi.stubEnv('ROLLEKATALOG_ORG_API_KEY', 'org-key');
+    vi.stubEnv('ROLLEKATALOG_READ_API_KEY', '');
+    expect(await (await get()).json()).toMatchObject({ source: 'claims', syncKind: 'org_only', configIssue: null });
     vi.unstubAllEnvs();
   });
 });

@@ -2,12 +2,16 @@
 // their targets and the changelog central_template_versions (rules: docs/central-access/templates.md).
 //  - A template belongs to its creator (created_by_user_id): a bygger manages their own, template.manage_all
 //    every one. Anybody else's template is NotFound (existence is not revealed), also without template.manage.
-//  - The audience is any existing org unit, plus catalogue roles/groups, which can only be ADDED in claims
-//    mode and must then be active entries.
+//  - The audience: org units and catalogue roles/groups. With template.manage_all (admin) any existing unit,
+//    and roles/groups, which can only be ADDED in claims mode and must then be active entries. Once
+//    Rollekatalog supplies the organisation (organisationFromRollekatalog) a bygger may only ADD their own
+//    units (org_unit_members of their directory row) and units below them, and no roles/groups at all (a role
+//    such as "bruger" would reach past their part of the organisation). Without it a bygger picks as an admin.
 //  - Every write is ONE transaction (row, targets, version with the mandatory note, audit event via
 //    recordEvent with `tx`). Optimistic concurrency: the row is locked FOR UPDATE, a stale baseVersion is a
 //    409; the UPDATE also filters on current_version as a tripwire (a miss is a bug, 500).
-//  - A refused manager (not_owner, principal_targets_need_claims, version_conflict) leaves an authz.denied
+//  - A refused manager (not_owner, principal_targets_need_claims, principal_targets_admin_only,
+//    target_outside_own_units, version_conflict) leaves an authz.denied
 //    row written AFTER the rollback, ids and codes only; the answer is unchanged.
 // Every function returns the prompt: call them from manager-scoped routes only. Inputs are the PARSED
 // bodies (http.ts parseBody). Raw SQL through the SqlRunner seam with a configurable schema, so the
@@ -21,13 +25,15 @@ import { hasCapability } from '@/lib/authz/permissions';
 import { defaultRunner, type SqlQueryable, type SqlRunner } from '@/lib/authz/pg-runner';
 import { accessSource, claimsFreshnessSeconds, type AccessSource } from '@/lib/authz/config';
 import type { Principal } from '@/lib/authz/types';
+import { organisationFromRollekatalog } from '@/lib/rollekatalog/config';
 import { isUuid } from '@/lib/ids';
+import { MAX_ORG_DEPTH } from '@/lib/authz/scope';
 import { heldRoleSql, qualifyTable } from './audience-sql';
 import type { centralStateChangeSchema, createCentralTemplateSchema, updateCentralTemplateSchema, CentralStatusFilter } from './central-schemas';
 import { CENTRAL_CONTENT_FIELDS, principalKey, principalsEqual, sortPrincipal } from './central-types';
 import type {
   CentralChangeType, CentralContentField, CentralCatalogueEntry, CentralPrincipalTarget, CentralPrincipalTargetSnapshot, CentralPrincipalTargetView,
-  CentralScopeOrgUnit, CentralStatus, CentralTarget, CentralTemplateAdmin, CentralTemplateContent, CentralTemplateListItem, CentralTemplateVersion,
+  CentralScopeOrgUnit, CentralStatus, CentralTarget, CentralTargetView, CentralTemplateAdmin, CentralTemplateContent, CentralTemplateListItem, CentralTemplateVersion,
 } from './central-types';
 
 export interface CentralEnv {
@@ -37,9 +43,15 @@ export interface CentralEnv {
   /** Test seams; omitted: ACCESS_SOURCE and ROLE_CLAIMS_MAX_SECONDS (claims mode only), read at call time. */
   accessSource?: AccessSource;
   claimsMaxSeconds?: number | null;
+  /** Test seam: does Rollekatalog supply the organisation. Omitted: from the environment, read at call time. */
+  rollekatalogOrganisation?: boolean;
 }
 
 const sourceOf = (env: CentralEnv): AccessSource => env.accessSource ?? accessSource();
+
+/** Is this manager bound to their own units: a bygger, once Rollekatalog says who sits where. */
+const ownUnitsOnly = (env: CentralEnv, principal: Principal): boolean =>
+  !hasCapability(principal, 'template.manage_all') && (env.rollekatalogOrganisation ?? organisationFromRollekatalog(sourceOf(env)));
 
 const claimsMaxOf = (env: CentralEnv): number | null => claimsFreshnessSeconds(env.claimsMaxSeconds, sourceOf(env));
 
@@ -62,7 +74,12 @@ const column = (f: CentralContentField): string => f.replace(/[A-Z]/g, (c) => `_
 class NotOwnerError extends NotFoundError {}
 
 /** The refusals the log records; everything else is a validation or state problem. */
-const AUDITED_REFUSAL_CODES: ReadonlySet<string> = new Set(['principal_targets_need_claims', 'version_conflict']);
+const AUDITED_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  'principal_targets_need_claims',
+  'principal_targets_admin_only',
+  'target_outside_own_units',
+  'version_conflict',
+]);
 
 function refusalReason(err: unknown): string | null {
   if (err instanceof NotOwnerError) return 'not_owner';
@@ -103,7 +120,7 @@ async function inTx<T>(env: CentralEnv, fn: (tx: SqlQueryable) => Promise<T>, re
 
 const iso = (d: unknown): string => (d instanceof Date ? d.toISOString() : String(d));
 
-const sortTargets = (targets: readonly CentralTarget[]): CentralTarget[] =>
+const sortTargets = <T extends CentralTarget>(targets: readonly T[]): T[] =>
   [...targets].sort((a, b) => (a.orgUnitUuid < b.orgUnitUuid ? -1 : a.orgUnitUuid > b.orgUnitUuid ? 1 : 0));
 
 const sameTargets = (a: readonly CentralTarget[], b: readonly CentralTarget[]): boolean =>
@@ -137,13 +154,13 @@ const contentOf = (r: TemplateRow): CentralTemplateContent =>
   Object.fromEntries(CENTRAL_CONTENT_FIELDS.map((f) => [f, r[column(f) as keyof TemplateRow]])) as unknown as CentralTemplateContent;
 
 /** The list fields; the names are snapshots of the version rows, so they survive a rename or deletion of the user. */
-const summaryOf = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateListItem => ({
+const summaryOf = (r: TemplateRow, targets: CentralTargetView[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateListItem => ({
   id: r.id, name: r.name, description: r.description, status: r.status as CentralStatus, currentVersion: r.current_version,
   targets: sortTargets(targets), principalTargets, updatedAt: iso(r.updated_at), createdByName: r.created_by_name ?? null,
   lastEditedByName: r.last_edited_by_name ?? null, lastEditedAt: iso(r.last_edited_at ?? r.updated_at),
 });
 
-const adminView = (r: TemplateRow, targets: CentralTarget[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateAdmin =>
+const adminView = (r: TemplateRow, targets: CentralTargetView[], principalTargets: CentralPrincipalTargetView[]): CentralTemplateAdmin =>
   ({ ...summaryOf(r, targets, principalTargets), ...contentOf(r), createdAt: iso(r.created_at) });
 
 async function selectRow(env: CentralEnv, q: SqlQueryable, id: string, lock: boolean): Promise<TemplateRow | null> {
@@ -163,13 +180,18 @@ async function selectRow(env: CentralEnv, q: SqlQueryable, id: string, lock: boo
   return rows[0] ?? null;
 }
 
-async function selectTargets(env: CentralEnv, q: SqlQueryable, id: string): Promise<CentralTarget[]> {
-  const { rows } = await q.query<{ org_unit_uuid: string; include_descendants: boolean }>(
-    `SELECT org_unit_uuid, include_descendants FROM ${tbl(env, 'central_template_targets')}
-      WHERE template_id = $1::uuid ORDER BY org_unit_uuid`,
+interface TargetRow { org_unit_uuid: string; include_descendants: boolean; name: string }
+const targetView = (r: TargetRow): CentralTargetView => ({ orgUnitUuid: r.org_unit_uuid, includeDescendants: r.include_descendants, name: r.name });
+
+async function selectTargets(env: CentralEnv, q: SqlQueryable, id: string): Promise<CentralTargetView[]> {
+  const { rows } = await q.query<TargetRow>(
+    `SELECT tg.org_unit_uuid, tg.include_descendants, u.name
+       FROM ${tbl(env, 'central_template_targets')} tg
+       JOIN ${tbl(env, 'org_units')} u ON u.uuid = tg.org_unit_uuid
+      WHERE tg.template_id = $1::uuid ORDER BY tg.org_unit_uuid`,
     [id],
   );
-  return rows.map((r) => ({ orgUnitUuid: r.org_unit_uuid, includeDescendants: r.include_descendants }));
+  return rows.map(targetView);
 }
 
 interface PrincipalRow {
@@ -211,9 +233,20 @@ async function replacePrincipalTargets(env: CentralEnv, q: SqlQueryable, id: str
   );
 }
 
-/** NEWLY added role/group targets: claims mode only, and active catalogue entries (a kept one may be inactive). */
-async function assertPrincipalTargetsAllowed(env: CentralEnv, q: SqlQueryable, added: readonly CentralPrincipalTarget[]): Promise<void> {
+/**
+ * NEWLY added role/group targets: never by a bygger bound to their own units, claims mode only, and active
+ * catalogue entries (a kept one may be inactive).
+ */
+async function assertPrincipalTargetsAllowed(
+  env: CentralEnv,
+  q: SqlQueryable,
+  principal: Principal,
+  added: readonly CentralPrincipalTarget[],
+): Promise<void> {
   if (added.length === 0) return;
+  if (ownUnitsOnly(env, principal)) {
+    throw new ForbiddenError('Kun en administrator kan gøre en skabelon tilgængelig for roller og grupper', 'principal_targets_admin_only');
+  }
   if (sourceOf(env) !== 'claims') {
     throw new ConflictError(
       'Roller og grupper kan kun vælges, når rollerne kommer fra brugernes login (ACCESS_SOURCE=claims)',
@@ -259,6 +292,53 @@ async function assertTargetsExist(env: CentralEnv, q: SqlQueryable, targets: rea
   }
 }
 
+/**
+ * The org units a person may share with as a bygger: the units their (enabled) directory row is a member of,
+ * and every unit below them. Walks down at most MAX_ORG_DEPTH levels; UNION stops a cyclic tree.
+ */
+async function ownUnitTree(env: CentralEnv, q: SqlQueryable, userId: string): Promise<Set<string>> {
+  const { rows } = await q.query<{ uuid: string }>(
+    `WITH RECURSIVE tree(uuid, depth) AS (
+       SELECT m.org_unit_uuid, 0
+         FROM ${tbl(env, 'directory_users')} d
+         JOIN ${tbl(env, 'org_unit_members')} m ON m.directory_user_uuid = d.uuid
+        WHERE d.app_user_id = $1 AND d.disabled = false
+       UNION
+       SELECT c.uuid, t.depth + 1
+         FROM ${tbl(env, 'org_units')} c
+         JOIN tree t ON c.parent_uuid = t.uuid
+        WHERE t.depth < $2::int
+     )
+     SELECT DISTINCT uuid::text AS uuid FROM tree`,
+    [userId, MAX_ORG_DEPTH],
+  );
+  return new Set(rows.map((r) => r.uuid.toLowerCase()));
+}
+
+/** Targets in `next` that reach someone `current` did not: a new unit, or "inkl. underenheder" switched on. */
+function widenedTargets(current: readonly CentralTarget[], next: readonly CentralTarget[]): CentralTarget[] {
+  return next.filter(
+    (t) =>
+      !current.some(
+        (c) => c.orgUnitUuid.toLowerCase() === t.orgUnitUuid.toLowerCase() && (c.includeDescendants || !t.includeDescendants),
+      ),
+  );
+}
+
+/** A bygger bound to their own units may only widen the audience within that tree; everybody else may target any unit. */
+async function assertTargetsWithinOwnUnits(
+  env: CentralEnv,
+  q: SqlQueryable,
+  principal: Principal,
+  added: readonly CentralTarget[],
+): Promise<void> {
+  if (added.length === 0 || !ownUnitsOnly(env, principal)) return;
+  const own = await ownUnitTree(env, q, principal.userId);
+  if (added.some((t) => !own.has(t.orgUnitUuid.toLowerCase()))) {
+    throw new ForbiddenError('Du kan kun gøre skabelonen tilgængelig for din egen enhed og enhederne under den', 'target_outside_own_units');
+  }
+}
+
 async function replaceTargets(env: CentralEnv, q: SqlQueryable, id: string, targets: readonly CentralTarget[]): Promise<void> {
   await q.query(`DELETE FROM ${tbl(env, 'central_template_targets')} WHERE template_id = $1::uuid`, [id]);
   if (targets.length === 0) return;
@@ -292,7 +372,7 @@ async function appendVersion(env: CentralEnv, q: SqlQueryable, v: VersionInsert)
        (template_id, version, change_type, change_note, changed_by_user_id, changed_by_name, content, targets, principal_targets)
      VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb)`,
     [v.templateId, v.version, v.changeType, v.changeNote, v.actor.userId, name,
-      JSON.stringify(v.content), JSON.stringify(sortTargets(v.targets)), JSON.stringify(sortPrincipal(v.principalTargets))],
+      JSON.stringify(v.content), JSON.stringify(sortTargets(v.targets).map(({ orgUnitUuid, includeDescendants }) => ({ orgUnitUuid, includeDescendants }))), JSON.stringify(sortPrincipal(v.principalTargets))],
   );
 }
 
@@ -316,7 +396,8 @@ export async function createCentralTemplate(principal: Principal, input: z.outpu
   return inTx(env, async (tx) => {
     assertManager(principal);
     await assertTargetsExist(env, tx, targets);
-    await assertPrincipalTargetsAllowed(env, tx, principalTargets);
+    await assertTargetsWithinOwnUnits(env, tx, principal, targets);
+    await assertPrincipalTargetsAllowed(env, tx, principal, principalTargets);
 
     const inserted = await tx.query<{ id: string }>(
       `INSERT INTO ${tbl(env, 'central_templates')}
@@ -367,10 +448,13 @@ export async function updateCentralTemplate(principal: Principal, id: string, in
     if (changedFields.length === 0 && !targetsChanged && !principalChanged) {
       throw new ValidationError('Der er ingen ændringer at gemme', 'no_changes');
     }
-    if (targetsChanged) await assertTargetsExist(env, tx, nextTargets);
+    if (targetsChanged) {
+      await assertTargetsExist(env, tx, nextTargets);
+      await assertTargetsWithinOwnUnits(env, tx, principal, widenedTargets(currentTargets, nextTargets));
+    }
     if (principalChanged) {
       const had = new Set(currentPrincipal.map(principalKey));
-      await assertPrincipalTargetsAllowed(env, tx, nextPrincipal.filter((t) => !had.has(principalKey(t))));
+      await assertPrincipalTargetsAllowed(env, tx, principal, nextPrincipal.filter((t) => !had.has(principalKey(t))));
     }
 
     const newVersion = row.current_version + 1;
@@ -472,16 +556,18 @@ export async function listManageableTemplates(principal: Principal, opts: { stat
   );
   // The audience of every listed template, two statements for the whole page.
   const ids = rows.map((r) => r.id);
-  const orgTargets = new Map<string, CentralTarget[]>();
+  const orgTargets = new Map<string, CentralTargetView[]>();
   const principalTargets = new Map<string, CentralPrincipalTargetView[]>();
   const add = <T>(m: Map<string, T[]>, key: string, v: T) => m.set(key, [...(m.get(key) ?? []), v]);
   if (ids.length > 0) {
-    const org = await q.query<{ template_id: string; org_unit_uuid: string; include_descendants: boolean }>(
-      `SELECT template_id, org_unit_uuid, include_descendants FROM ${tbl(env, 'central_template_targets')}
-        WHERE template_id = ANY($1::uuid[]) ORDER BY org_unit_uuid`,
+    const org = await q.query<TargetRow & { template_id: string }>(
+      `SELECT tg.template_id, tg.org_unit_uuid, tg.include_descendants, u.name
+         FROM ${tbl(env, 'central_template_targets')} tg
+         JOIN ${tbl(env, 'org_units')} u ON u.uuid = tg.org_unit_uuid
+        WHERE tg.template_id = ANY($1::uuid[]) ORDER BY tg.org_unit_uuid`,
       [ids],
     );
-    for (const t of org.rows) add(orgTargets, t.template_id, { orgUnitUuid: t.org_unit_uuid, includeDescendants: t.include_descendants });
+    for (const t of org.rows) add(orgTargets, t.template_id, targetView(t));
     const pr = await q.query<PrincipalRow & { template_id: string }>(
       `SELECT pt.template_id, pt.kind, pt.identifier, er.name, er.active, ${holdersSql(env, 'pt', '$2')} AS holders
          FROM ${tbl(env, 'central_template_principal_targets')} pt
@@ -518,13 +604,22 @@ export async function listVersions(principal: Principal, id: string, env: Centra
   }));
 }
 
-/** Every org unit, for the audience picker: whoever manages a template may make it available to any unit. */
+/**
+ * The org units for the audience picker: every unit, or for a bygger bound to their own units only those and
+ * the ones below them, the same set the writes accept. A parent outside the set becomes null, so the
+ * bygger's own units are the roots of their tree.
+ */
 export async function listAudienceOrgUnits(principal: Principal, env: CentralEnv = defaultCentralEnv()): Promise<CentralScopeOrgUnit[]> {
   if (!hasCapability(principal, 'template.manage')) return [];
-  const { rows } = await env.runner.query<{ uuid: string; name: string; parent_uuid: string | null }>(
+  const all = await env.runner.query<{ uuid: string; name: string; parent_uuid: string | null }>(
     `SELECT uuid, name, parent_uuid FROM ${tbl(env, 'org_units')} ORDER BY lower(name), uuid`,
     [],
   );
+  let rows = all.rows;
+  if (ownUnitsOnly(env, principal)) {
+    const own = await ownUnitTree(env, env.runner, principal.userId);
+    rows = rows.filter((r) => own.has(String(r.uuid).toLowerCase()));
+  }
   const known = new Set(rows.map((r) => r.uuid));
   return rows.map((r) => ({ uuid: r.uuid, name: r.name, parentUuid: r.parent_uuid !== null && known.has(r.parent_uuid) ? r.parent_uuid : null }));
 }
