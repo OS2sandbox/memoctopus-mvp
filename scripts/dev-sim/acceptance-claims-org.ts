@@ -7,6 +7,7 @@
 //   ... stop the app and the stand-ins, start both again with SIM_CLAIMS_ORG=1 ...
 //   SIM_CLAIMS_ORG=1 npx tsx scripts/dev-sim/acceptance-claims-org.ts
 import pg from 'pg';
+import { z } from 'zod';
 import type { MeResponse } from '../../src/lib/authz/me';
 import type { CentralScopeOrgUnit, CentralTemplateListItem } from '../../src/lib/skabeloner/central-types';
 import { AppSession, type Reply, type SkabelonerBody, type TemplateBody } from './client';
@@ -29,9 +30,10 @@ function check(name: string, ok: boolean | undefined, detail = '') {
 }
 const control = (path: string, body: unknown = {}) =>
   fetch(controlUrl + path, { method: 'POST', body: JSON.stringify(body) }).then((r) => r.json().catch(() => null));
+const syncReply = z.object({ status: z.string().optional(), code: z.string().optional(), counts: z.record(z.string(), z.number()).optional() });
 const cronSync = async () => {
   const r = await fetch(`${SIM.appUrl}/api/internal/rollekatalog/sync`, { method: 'POST', headers: { 'X-Cron-Secret': SIM.cronSecret } });
-  return { http: r.status, body: (await r.json()) as { status?: string; code?: string; counts?: Record<string, number> } };
+  return { http: r.status, body: syncReply.parse(await r.json()) };
 };
 
 // Rollekatalog people whose ROLES come with the login, as at a municipality.

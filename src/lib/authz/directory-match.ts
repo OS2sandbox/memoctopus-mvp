@@ -141,7 +141,7 @@ export async function matchDirectoryUser(
 }
 
 /** Rollekatalog mode, or claims mode with the organisation-only sync configured (else no row could match). */
-export function directoryLinkingActive(): boolean {
+function directoryLinkingActive(): boolean {
   const mode = accessSource();
   return mode === 'rollekatalog' || (mode === 'claims' && orgSyncConfigIssue() === null);
 }

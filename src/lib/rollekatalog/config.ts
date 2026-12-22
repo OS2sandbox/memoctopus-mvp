@@ -102,7 +102,7 @@ export function organisationFromRollekatalog(source: AccessSource): boolean {
  * the organisation only (units and who sits where, for the template audience) in claims mode, where
  * the roles come from the login, once it is switched on. Otherwise none.
  */
-export type SyncKind = 'full' | 'org_only';
+type SyncKind = 'full' | 'org_only';
 
 export function syncKindFor(source: AccessSource): SyncKind | null {
   if (source === 'rollekatalog') return 'full';
